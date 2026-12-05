@@ -30,24 +30,11 @@ class TranscriptCaptureSpool:
         name = f"{request['request_id']}.json"
         return self._spool.write_json_once(name, request)
 
-    def _find_existing(self, name: str) -> Path | None:
-        return self._spool.find_existing(name)
-
     def claim_next(self) -> Path:
         return self._spool.claim_next(empty_message="no pending transcript capture requests")
 
     def ack(self, processing_path: Path | str) -> Path:
         return self._spool.ack(processing_path)
-
-    def bump_delivery_attempt(self, processing_path: Path | str) -> int:
-        path = Path(processing_path)
-        request = json.loads(path.read_text(encoding="utf-8"))
-        delivery = dict(request.get("delivery") or {})
-        attempts = int(delivery.get("attempts") or 0) + 1
-        delivery["attempts"] = attempts
-        request["delivery"] = delivery
-        self._spool.replace_json(path, request)
-        return attempts
 
     def checkpoint_delivery(self, processing_path: Path | str, *, snapshot_hash: str, next_part: int) -> None:
         source = Path(processing_path)
