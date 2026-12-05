@@ -14,12 +14,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-AdapterKind = Literal["jsonl", "hermes-sqlite", "opencode-sqlite", "omp-jsonl"]
+AdapterKind = Literal["jsonl", "hermes-sqlite", "opencode-sqlite", "omp-jsonl", "devin-sqlite"]
 
 # Adapters the registry knows how to instantiate. Unknown kinds are
 # rejected at import time by the _PROVIDERS table below via _build_registry.
 ADAPTER_KINDS: frozenset[str] = frozenset(
-    {"jsonl", "hermes-sqlite", "opencode-sqlite", "omp-jsonl"}
+    {"jsonl", "hermes-sqlite", "opencode-sqlite", "omp-jsonl", "devin-sqlite"}
 )
 
 PROVIDER_NAMES: tuple[str, ...] = (
@@ -57,6 +57,7 @@ def _build_registry(names: tuple[str, ...]) -> dict[str, ProviderEntry]:
     registry["hermes"] = ProviderEntry(name="hermes", adapter_kind="hermes-sqlite")
     registry["opencode"] = ProviderEntry(name="opencode", adapter_kind="opencode-sqlite")
     registry["omp"] = ProviderEntry(name="omp", adapter_kind="omp-jsonl")
+    registry["devin"] = ProviderEntry(name="devin", adapter_kind="devin-sqlite")
     return registry
 
 

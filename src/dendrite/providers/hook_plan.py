@@ -82,9 +82,11 @@ def _opposite_action(action: str) -> str:
 
 
 def _provider_config_plan(contract, *, action, dendrite_command, project, capture_spool):
-    if contract.provider not in {"claude", "antigravity", "grok", "opencode", "omp"}:
+    if contract.provider not in {"claude", "antigravity", "grok", "opencode", "omp", "devin"}:
         return {}
     planned_argv = _planned_argv(contract, dendrite_command=dendrite_command, project=project, capture_spool=capture_spool)
+    if contract.provider == "devin":
+        return {"provider_config": {"schema_version": "agent_knowledge_devin_hook_plan.v1", "provider": "devin", "action": action, "config_format": "devin_hooks_v1_json", "config_scope": "devin_project_hooks", "candidate_write_targets": ["<project>/.devin/hooks.v1.json"], "event": "Stop", "managed_entry": {"Stop": [{"hooks": [{"type": "command", "command": _shell_join(planned_argv) + " >/dev/null", "timeout": 10}]}]}, "merge_strategy": "append_only_to_project_devin_hooks_v1_without_rewriting_existing_entries", "install_performed": False, "provider_config_mutation_performed": False, "postcheck": [".devin/hooks.v1.json parses after adding the managed Stop entry", "Stop hook command matches the approved transcript-capture argv with stdout discarded", "hook writes locator-only capture requests to the private capture spool", "no backend credential or transcript body is present in the hook entry", "DEVIN_SESSIONS_DIR, when used, is the same absolute trusted setting for hook capture and drain"]}}
     if contract.provider == "omp":
         return {"provider_config": {"schema_version": "agent_knowledge_omp_hook_plan.v1", "provider": "omp", "action": action, "config_format": "omp_extension_ts", "config_scope": "omp_agent_extensions", "candidate_write_targets": ["~/.omp/agent/extensions/dendrite-capture.ts"], "event": contract.hook_event or "agent_end", "managed_entry": {"event": contract.hook_event or "agent_end", "plugin": "dendrite-capture.ts", "hooks": [{"type": "command", "command": _shell_join(planned_argv), "timeout": 10}]}, "merge_strategy": "add_extension_file_without_rewriting_existing_extensions", "install_performed": False, "provider_config_mutation_performed": False, "postcheck": ["extension file parses as a valid omp extension plugin", "agent_end handler command matches the approved transcript-capture argv", "hook writes locator-only capture requests to the private capture spool", "no backend credential or transcript body is present in the extension entry"]}}
     if contract.provider == "claude":

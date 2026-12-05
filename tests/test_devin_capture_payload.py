@@ -1,0 +1,605 @@
+"""Devin local CLI provider capture tests (synthetic fixtures only)."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+import stat
+from pathlib import Path
+
+import pytest
+
+from dendrite.cli import main
+from dendrite.capture_spool import TranscriptCaptureSpool
+from dendrite.drain_builder import adapter_for
+from dendrite.migrate_runner import MIGRATION_PROVIDERS, migrate
+from dendrite.providers.contracts import no_op_hook_response, normalize_provider_event
+from dendrite.providers.contracts_def import build_default_provider_source_contracts
+from dendrite.providers.doctor import build_provider_doctor_report
+from dendrite.providers.hook_plan import build_provider_hook_plan
+from dendrite.providers.locators import resolve_devin_session_locator
+from dendrite.providers.normalize import SUPPORTED_TRANSCRIPT_PROVIDERS, normalize_provider_capture_request
+from dendrite.providers.registry import adapter_kind_for
+from dendrite.source_adapters.devin import DevinSqliteSourceAdapter
+from dendrite.transcript_drain import drain_transcript_spool_once
+
+PROJECT = "dendrite"
+SESSION_ID = "devin-session-001"
+PROMPT_ID = "prompt-001"
+USER_ONE = "remember USER_ONE_MARKER"
+USER_TWO = "then USER_TWO_MARKER TOKEN_VALUE=secret-devin-123 at /Users/example/private/devin-note.txt"
+ANSWER_ONE = "ANSWER_ONE_MARKER"
+ANSWER_FINAL = "PUBLIC FINAL_ANSWER_MARKER"
+THINKING_SECRET = "THINKING_TOKEN=secret-thinking-123"
+EXCLUDED_MARKERS = [
+    "SYSTEM_EXCLUDED_MARKER",
+    "THINKING_EXCLUDED_MARKER",
+    "TOOL_EXCLUDED_MARKER",
+    "UNMARKED_USER_EXCLUDED_MARKER",
+    "TOOLCALL_EXCLUDED_MARKER",
+    "COMMENTARY_EXCLUDED_MARKER",
+    "BRANCH_EXCLUDED_MARKER",
+    "OTHER_SESSION_EXCLUDED_MARKER",
+    "UNPHASED_INTERNAL_EXCLUDED_MARKER",
+]
+
+
+def _message(role: str, content: str, *, phase="", marked=False, tool_calls=None, thinking=None) -> str:
+    payload = {"role": role, "content": content}
+    if role == "user":
+        payload["metadata"] = {"is_user_input": marked}
+    if phase:
+        payload["phase"] = phase
+    if tool_calls is not None:
+        payload["tool_calls"] = tool_calls
+    if thinking is not None:
+        payload["thinking"] = thinking
+    return json.dumps(payload)
+
+
+def _default_nodes() -> list[tuple[int, int | None, str]]:
+    return [
+        (0, None, _message("user", USER_ONE, marked=True)),
+        (1, 0, _message("system", "SYSTEM_EXCLUDED_MARKER")),
+        (2, 1, _message("assistant", "THINKING_EXCLUDED_MARKER", phase="thinking")),
+        (3, 2, _message("assistant", ANSWER_ONE, phase="final_answer")),
+        (4, 3, _message("tool", "TOOL_EXCLUDED_MARKER")),
+        (5, 4, _message("user", "UNMARKED_USER_EXCLUDED_MARKER", marked=False)),
+        (6, 5, _message("user", USER_TWO, marked=True)),
+        (7, 6, _message("assistant", "TOOLCALL_EXCLUDED_MARKER", phase="final_answer", tool_calls=[{"name": "exec"}])),
+        (8, 7, _message("assistant", "UNPHASED_INTERNAL_EXCLUDED_MARKER")),
+        (9, 8, _message("assistant", "COMMENTARY_EXCLUDED_MARKER", phase="commentary")),
+        (10, 9, _message("assistant", ANSWER_FINAL, thinking=THINKING_SECRET)),
+    ]
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,main_chain_id INTEGER)")
+    conn.execute(
+        "CREATE TABLE message_nodes("
+        "session_id TEXT,node_id INTEGER,parent_node_id INTEGER,chat_message TEXT,"
+        "UNIQUE(session_id,node_id))"
+    )
+
+
+def _insert_default_chain(conn: sqlite3.Connection, *, session_id: str = SESSION_ID) -> None:
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (session_id, 10))
+    for node_id, parent_id, message in _default_nodes():
+        conn.execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+            (session_id, node_id, parent_id, message),
+        )
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (session_id, 50, None, _message("user", "BRANCH_EXCLUDED_MARKER", marked=True)),
+    )
+    other = "other-devin-session"
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (other, 0))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (other, 0, None, _message("user", "OTHER_SESSION_EXCLUDED_MARKER", marked=True)),
+    )
+
+
+def _write_devin_db(path: Path, *, wal: bool = False, keep_writer_open: bool = False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    if wal:
+        conn.execute("PRAGMA journal_mode=WAL")
+    _create_schema(conn)
+    _insert_default_chain(conn)
+    conn.commit()
+    if keep_writer_open:
+        return conn
+    conn.close()
+    return None
+
+
+def _sessions_dir(tmp_path: Path) -> Path:
+    path = (tmp_path / "devin-sessions").resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _trusted_db(tmp_path: Path, monkeypatch, *, wal: bool = False) -> Path:
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_devin_db(db, wal=wal)
+    return db
+
+
+def _payload(**updates) -> dict:
+    payload = {
+        "hook_event_name": "Stop",
+        "session_id": SESSION_ID,
+        "prompt_id": PROMPT_ID,
+        "stop_hook_active": False,
+        "cwd": "/Users/example/should-not-be-project",
+        "workspacePaths": ["/Users/example/should-not-be-project"],
+        "text": "raw stdin text must not persist",
+        "last_assistant_message": "raw assistant text must not persist",
+        "transcript_path": "/tmp/stdin-is-not-path-authority.db",
+    }
+    payload.update(updates)
+    return payload
+
+
+def _capture_request(db: Path, **updates) -> dict:
+    return normalize_provider_capture_request("devin", _payload(**updates), project=PROJECT)
+
+
+class _RecordingIngress:
+    def __init__(self):
+        self.calls = []
+
+    def enqueue_document(self, *, source, packed, content_hash, target_profile, kind, idempotency_key):
+        self.calls.append({"source": source, "packed": packed, "content_hash": content_hash, "target_profile": target_profile, "kind": kind, "idempotency_key": idempotency_key})
+        return {"status": "queued", "job_id": "job-devin-1"}
+
+
+# --- registration, contract, and diagnostics -------------------------------
+
+
+def test_devin_is_registered_with_sqlite_adapter_but_not_backfill():
+    assert "devin" in SUPPORTED_TRANSCRIPT_PROVIDERS
+    assert adapter_kind_for("devin") == "devin-sqlite"
+    assert isinstance(adapter_for("devin"), DevinSqliteSourceAdapter)
+    assert "devin" not in MIGRATION_PROVIDERS
+    report = migrate(spool_root="/tmp/unused-devin-spool", providers=["devin"], dry_run=True)
+    assert report["by_provider"]["devin"]["status"] == "unsupported_provider"
+
+
+def test_devin_contract_doctor_and_noop_are_verified_but_install_deferred():
+    contracts = {contract.provider: contract for contract in build_default_provider_source_contracts()}
+    devin = contracts["devin"]
+    assert devin.hook_event == "Stop"
+    assert devin.hook_install_status == "deferred_not_installed"
+    assert devin.source_status == "source_locator_verified"
+    assert devin.native_parser_status == "native_parser_verified_devin_sqlite"
+    assert "migration/backfill stays unsupported" in devin.unsupported_reason
+    report = build_provider_doctor_report()
+    assert report["summary"]["devin"] == "source_locator_verified_current_smoke"
+    assert report["providers"]["devin"]["hook_install_status"] == "deferred_not_installed"
+    assert no_op_hook_response("devin") == ""
+
+
+def test_devin_hook_plan_project_file_only_nonmutating_exact_shape(tmp_path):
+    project_dir = tmp_path / "project"
+    plan = build_provider_hook_plan(provider="devin", action="install", project=str(project_dir))
+
+    assert plan["planned_status"] == "plan_only"
+    assert plan["live_mutation_allowed"] is False
+    assert plan["hook_mutation_performed"] is False
+    cfg = plan["provider_config"]
+    assert cfg["candidate_write_targets"] == ["<project>/.devin/hooks.v1.json"]
+    assert cfg["config_scope"] == "devin_project_hooks"
+    managed = cfg["managed_entry"]
+    assert list(managed) == ["Stop"]
+    assert len(managed["Stop"]) == 1
+    assert set(managed["Stop"][0]) == {"hooks"}
+    hook = managed["Stop"][0]["hooks"][0]
+    assert hook["type"] == "command"
+    assert hook["timeout"] == 10
+    assert hook["command"].endswith(" >/dev/null")
+    assert "transcript-capture" in hook["command"]
+    assert cfg["install_performed"] is False
+    assert cfg["provider_config_mutation_performed"] is False
+    assert not (project_dir / ".devin").exists()
+
+
+def test_devin_event_normalizer_returns_only_safe_keys_and_no_raw_text():
+    normalized = normalize_provider_event("devin", _payload(prompt_id="prompt-raw", text="private raw text"))
+
+    assert normalized["provider"] == "devin"
+    assert normalized["event_type"] == "session_end"
+    assert normalized["session_id"] == SESSION_ID
+    assert SESSION_ID not in normalized["dedupe_key"]
+    assert "prompt-raw" not in json.dumps(normalized, sort_keys=True)
+    assert "prompt_id" not in normalized
+    assert "prompt" not in normalized
+    assert "text" not in normalized
+    assert "cwd" not in normalized
+    assert "last_assistant_message" not in normalized
+    assert "private raw text" not in json.dumps(normalized, sort_keys=True)
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"hook_event_name": "SessionEnd"},
+        {"session_id": "bad token with spaces"},
+        {"prompt_id": "bad/token"},
+    ],
+)
+def test_devin_event_normalizer_rejects_wrong_event_or_invalid_ids(updates):
+    with pytest.raises(ValueError):
+        normalize_provider_event("devin", _payload(**updates))
+
+
+def test_devin_event_normalizer_uses_distinct_event_ids_for_distinct_prompts():
+    first = normalize_provider_event("devin", _payload(prompt_id="prompt-one"))
+    second = normalize_provider_event("devin", _payload(prompt_id="prompt-two"))
+
+    assert first["event_id"] != second["event_id"]
+    assert first["dedupe_key"] != second["dedupe_key"]
+
+
+# --- locator-only capture ---------------------------------------------------
+
+
+def test_devin_capture_uses_trusted_override_ignores_stdin_paths_and_redacts_public(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    request = _capture_request(db)
+
+    assert request["provider"] == "devin"
+    assert request["event_type"] == "session_end"
+    assert request["project"] == PROJECT
+    assert request["session_id"] == SESSION_ID
+    assert request["source_locator"]["runtime_handle"] == str(db)
+    assert request["source_locator"]["raw_path_present"] is True
+    blob = json.dumps(request, sort_keys=True)
+    assert PROMPT_ID not in blob
+    assert "raw stdin text must not persist" not in blob
+    assert "raw assistant text must not persist" not in blob
+    assert "/tmp/stdin-is-not-path-authority.db" not in blob
+    assert str(db) not in json.dumps(request["public_summary"], sort_keys=True)
+
+
+def test_devin_turn_identity_is_prompt_scoped_not_file_stat_scoped(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    first = _capture_request(db)
+    before = (db.stat().st_mtime_ns, db.stat().st_size)
+    second = _capture_request(db)
+    assert first["request_id"] == second["request_id"]
+    expected = "sha256:" + hashlib.sha256(f"devin-stop:{PROMPT_ID}".encode("utf-8")).hexdigest()
+    assert first["source_locator"]["locator_version_hash"] == expected
+    assert (db.stat().st_mtime_ns, db.stat().st_size) == before
+
+    other = _capture_request(db, prompt_id="prompt-002")
+    assert other["request_id"] != first["request_id"]
+    assert other["source_locator"]["locator_version_hash"] != first["source_locator"]["locator_version_hash"]
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"hook_event_name": "SessionEnd"},
+        {"session_id": ""},
+        {"session_id": "bad token with spaces"},
+        {"session_id": "x" * 161},
+        {"prompt_id": None},
+        {"prompt_id": "bad/token"},
+        {"prompt_id": "x" * 161},
+    ],
+)
+def test_devin_capture_rejects_non_stop_or_invalid_opaque_tokens(tmp_path, monkeypatch, updates):
+    _trusted_db(tmp_path, monkeypatch)
+    with pytest.raises(ValueError):
+        normalize_provider_capture_request("devin", _payload(**updates), project=PROJECT)
+
+
+def test_devin_capture_rejects_missing_trusted_source_locator(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    with pytest.raises(ValueError, match="source locator"):
+        normalize_provider_capture_request("devin", _payload(), project=PROJECT)
+
+
+def test_devin_sessions_dir_override_must_be_absolute(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", "relative-sessions")
+    with pytest.raises(ValueError, match="absolute"):
+        resolve_devin_session_locator()
+
+
+def test_devin_stdin_db_path_has_no_authority(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    attacker = tmp_path / "attacker-controlled.db"
+    _write_devin_db(attacker)
+    request = _capture_request(db, transcript_path=str(attacker), transcriptPath=str(attacker), source_locator=str(attacker))
+    assert request["source_locator"]["runtime_handle"] == str(db)
+
+
+# --- CLI capture and foreign Claude hook separation -------------------------
+
+
+def test_cli_transcript_capture_devin_spools_without_spool_file_or_raw_identifiers(tmp_path, monkeypatch, capsys):
+    db = _trusted_db(tmp_path, monkeypatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_payload())))
+
+    rc = main([
+        "transcript-capture", "--provider", "devin", "--project", PROJECT,
+        "--spool", str(tmp_path / "capture-spool"), "--stdin-json",
+    ])
+
+    assert rc == 0
+    output_text = capsys.readouterr().out
+    output = json.loads(output_text)
+    assert output["status"] == "spooled"
+    assert output["provider"] == "devin"
+    assert "spool_file" not in output
+    assert str(db) not in output_text
+    assert SESSION_ID not in output_text
+    assert PROMPT_ID not in output_text
+    pending = next((tmp_path / "capture-spool" / "pending").glob("*.json"))
+    assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+    stored = json.loads(pending.read_text(encoding="utf-8"))
+    assert PROMPT_ID not in json.dumps(stored, sort_keys=True)
+
+
+def test_claude_capture_skips_imported_devin_stop_without_spool_or_kick(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path / "project"))
+    kicked = []
+    monkeypatch.setattr("dendrite.cli_handlers.best_effort_kickstart_launchagent", lambda label: kicked.append(label))
+    payload = _payload()
+    payload.pop("transcript_path", None)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    rc = main([
+        "transcript-capture", "--provider", "claude", "--project", PROJECT,
+        "--spool", str(tmp_path / "capture-spool"), "--stdin-json", "--kickstart-label", "test-label",
+    ])
+
+    assert rc == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "skipped_foreign_hook"
+    assert output["provider"] == "claude"
+    assert kicked == []
+    spool = tmp_path / "capture-spool"
+    assert not spool.exists() or not list((spool / "pending").glob("*.json"))
+
+
+def test_claude_capture_with_transcript_path_remains_legitimate_when_devin_env_present(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path / "project"))
+    transcript = tmp_path / "claude-transcript.jsonl"
+    transcript.write_text('{"role":"user","content":"legitimate claude"}\n', encoding="utf-8")
+    payload = _payload(transcript_path=str(transcript))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    rc = main([
+        "transcript-capture", "--provider", "claude", "--project", PROJECT,
+        "--spool", str(tmp_path / "capture-spool"), "--stdin-json",
+    ])
+
+    assert rc == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "spooled"
+    assert output["provider"] == "claude"
+    assert len(list((tmp_path / "capture-spool" / "pending").glob("*.json"))) == 1
+
+
+# --- adapter extraction and WAL behavior ------------------------------------
+
+
+def test_devin_adapter_reads_only_marked_user_and_final_assistant_in_chain_order(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    text = DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+    lines = text.splitlines()
+    assert lines[0] == f"user: {USER_ONE}"
+    assert lines[1] == f"assistant: {ANSWER_ONE}"
+    assert lines[2].startswith("user: then USER_TWO_MARKER")
+    assert lines[3] == f"assistant: {ANSWER_FINAL}"
+    for marker in EXCLUDED_MARKERS:
+        assert marker not in text
+    assert "secret-devin-123" not in text
+    assert THINKING_SECRET not in text
+    assert "secret-thinking-123" not in text
+    assert "/Users/example/private/devin-note.txt" not in text
+
+
+def test_devin_adapter_does_not_admit_type_only_user_message(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    _create_schema(conn)
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (SESSION_ID, 2))
+    rows = [
+        (0, None, _message("user", "VALID_USER_MARKER", marked=True)),
+        (1, 0, json.dumps({"type": "user", "content": "TYPE_ONLY_USER_EXCLUDED_MARKER", "metadata": {"is_user_input": True}})),
+        (2, 1, _message("assistant", "TYPE_TEST_FINAL_MARKER", phase="final_answer")),
+    ]
+    for node_id, parent_id, message in rows:
+        conn.execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+            (SESSION_ID, node_id, parent_id, message),
+        )
+    conn.commit()
+    conn.close()
+
+    text = DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+    assert "VALID_USER_MARKER" in text
+    assert "TYPE_TEST_FINAL_MARKER" in text
+    assert "TYPE_ONLY_USER_EXCLUDED_MARKER" not in text
+
+
+def test_devin_adapter_sees_committed_wal_rows_while_writer_is_open(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    writer = _write_devin_db(db, wal=True, keep_writer_open=True)
+    try:
+        text = DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+        assert ANSWER_FINAL in text
+    finally:
+        writer.close()
+
+
+def test_devin_adapter_requires_user_and_final_assistant(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    _create_schema(conn)
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (SESSION_ID, 0))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 0, None, _message("user", "only user", marked=True)),
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+
+@pytest.mark.parametrize("mode", ["cyclic", "dangling", "corrupt-json"])
+def test_devin_adapter_fail_closed_for_bad_chains(tmp_path, monkeypatch, mode):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    _create_schema(conn)
+    head = {"cyclic": 0, "dangling": 1, "corrupt-json": 0}[mode]
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (SESSION_ID, head))
+    if mode == "cyclic":
+        rows = [
+            (0, 1, _message("user", "cycle user", marked=True)),
+            (1, 0, _message("assistant", "cycle answer", phase="final_answer")),
+        ]
+    elif mode == "dangling":
+        rows = [(1, 99, _message("assistant", "dangling", phase="final_answer"))]
+    else:
+        rows = [(0, None, "{not-json")]
+    for node_id, parent_id, message in rows:
+        conn.execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+            (SESSION_ID, node_id, parent_id, message),
+        )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+
+def test_devin_adapter_fail_closed_for_broken_db(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_text("not sqlite\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="source_unreadable"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+
+def test_devin_adapter_rejects_untrusted_locator_even_if_request_was_tampered(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    other = tmp_path / "other.db"
+    _write_devin_db(other)
+    request = _capture_request(db)
+    request["source_locator"]["runtime_handle"] = str(other)
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(request)
+
+
+def test_devin_locator_refuses_symlink_db_and_sidecars(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    real = tmp_path / "real.db"
+    _write_devin_db(real)
+    os_link = sessions_dir / "cli" / "sessions.db"
+    os_link.parent.mkdir(parents=True, exist_ok=True)
+    os_link.symlink_to(real)
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        resolve_devin_session_locator()
+    os_link.unlink()
+
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_devin_db(db)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(db) + suffix)
+        sidecar.symlink_to(tmp_path / f"sidecar-target{suffix}")
+        with pytest.raises(ValueError, match="source_policy_blocked"):
+            resolve_devin_session_locator()
+        sidecar.unlink()
+
+
+def test_devin_override_locator_refuses_symlinked_cli_parent(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    real_cli = tmp_path / "real-cli"
+    real_cli.mkdir()
+    _write_devin_db(real_cli / "sessions.db")
+    (sessions_dir / "cli").symlink_to(real_cli, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        resolve_devin_session_locator()
+
+
+def test_devin_default_xdg_locator_refuses_symlinked_store_parent(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEVIN_SESSIONS_DIR", raising=False)
+    xdg = (tmp_path / "xdg").resolve()
+    xdg.mkdir()
+    real = tmp_path / "real-devin"
+    (real / "cli").mkdir(parents=True)
+    _write_devin_db(real / "cli" / "sessions.db")
+    (xdg / "devin").symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        resolve_devin_session_locator()
+
+
+# --- spool -> drain integration ---------------------------------------------
+
+
+def test_devin_spool_to_drain_records_conversation_chunk_with_provider_and_markers(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    before = (db.stat().st_mtime_ns, db.stat().st_size)
+    request = _capture_request(db)
+    spool = TranscriptCaptureSpool(tmp_path / "capture-spool")
+    spool.enqueue(request)
+    ingress = _RecordingIngress()
+
+    report = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=5,
+    )
+
+    assert report["status"] == "queued"
+    assert len(ingress.calls) == 1
+    call = ingress.calls[0]
+    assert call["source"]["provider"] == "devin"
+    assert call["kind"] == "conversation_chunk"
+    body = call["packed"].body
+    assert USER_ONE in body
+    assert ANSWER_FINAL in body
+    for marker in EXCLUDED_MARKERS:
+        assert marker not in body
+    assert "secret-devin-123" not in body
+    assert THINKING_SECRET not in body
+    assert "secret-thinking-123" not in body
+    assert str(db) not in body
+    assert PROMPT_ID not in body
+    assert spool.depth_counts()["acked"] == 1
+    assert (db.stat().st_mtime_ns, db.stat().st_size) == before
+    assert not Path(str(db) + "-journal").exists()

@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 
+from .normalize import validate_devin_stop_payload
+
 SAFE_PAYLOAD_FIELDS = {
     "cwd",
     "dedupe_key",
@@ -20,16 +22,17 @@ SAFE_PAYLOAD_FIELDS = {
     "turn_id",
 }
 
-
 def no_op_hook_response(provider: str) -> str:
-    if provider not in {"codex", "claude", "gemini", "antigravity", "hermes", "grok", "opencode", "omp"}:
+    if provider not in {"codex", "claude", "gemini", "antigravity", "hermes", "grok", "opencode", "omp", "devin"}:
         raise ValueError(f"unsupported provider: {provider}")
     return ""
 
 
 def normalize_provider_event(provider: str, payload: dict) -> dict:
-    if provider not in {"codex", "claude", "gemini", "antigravity", "hermes", "grok", "opencode", "omp"}:
+    if provider not in {"codex", "claude", "gemini", "antigravity", "hermes", "grok", "opencode", "omp", "devin"}:
         raise ValueError(f"unsupported provider: {provider}")
+    if provider == "devin":
+        return _normalize_devin_hook_event(payload)
     normalized = {key: value for key, value in payload.items() if key in SAFE_PAYLOAD_FIELDS}
     normalized["provider"] = provider
     if provider == "codex":
@@ -58,6 +61,21 @@ def normalize_provider_event(provider: str, payload: dict) -> dict:
             if candidate in payload:
                 normalized[output_key] = _hash_value(payload[candidate])
                 break
+    return normalized
+
+
+def _normalize_devin_hook_event(payload: dict) -> dict:
+    session_id, prompt_id = validate_devin_stop_payload(payload)
+    normalized = {"provider": "devin", "hook_event_name": "Stop", "session_id": session_id}
+    turn_session_id = hashlib.sha256(f"devin:{session_id}:{prompt_id}".encode()).hexdigest()
+    _set_lifecycle_event(
+        normalized,
+        provider="devin",
+        hook_event_name="Stop",
+        session_id=turn_session_id,
+        event_type="session_end",
+        reason="",
+    )
     return normalized
 
 

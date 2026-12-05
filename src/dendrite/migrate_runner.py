@@ -19,7 +19,8 @@ from .migrate_roots import default_source_roots
 
 SESSION_GLOB = "**/*.jsonl"
 GROK_UPDATES_NAME = "updates.jsonl"
-MIGRATION_PROVIDERS = tuple(supported_names())
+MIGRATION_EXCLUDED_PROVIDERS = frozenset({"devin"})
+MIGRATION_PROVIDERS = tuple(name for name in supported_names() if name not in MIGRATION_EXCLUDED_PROVIDERS)
 SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset(supported_names())
 
 
@@ -80,7 +81,7 @@ def migrate(
     report = MigrationReport(dry_run=dry_run)
 
     for provider in providers:
-        if provider not in SUPPORTED_TRANSCRIPT_PROVIDERS:
+        if provider not in MIGRATION_PROVIDERS:
             report.by_provider[provider] = {"status": "unsupported_provider", "found": 0, "spooled": 0, "errors": 0}
             continue
         if provider == "hermes":

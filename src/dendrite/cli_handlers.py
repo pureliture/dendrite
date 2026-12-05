@@ -78,6 +78,19 @@ def capture_event_from_stdin(args) -> int:
         return 0 if args.non_fatal else 1
 
 
+def _is_imported_devin_stop_for_claude(payload: dict) -> bool:
+    return bool(
+        os.environ.get("DEVIN_PROJECT_DIR")
+        and payload.get("hook_event_name") == "Stop"
+        and isinstance(payload.get("session_id"), str)
+        and bool(payload.get("session_id"))
+        and isinstance(payload.get("prompt_id"), str)
+        and bool(payload.get("prompt_id"))
+        and "transcript_path" not in payload
+        and "transcriptPath" not in payload
+    )
+
+
 def capture_from_stdin(args) -> int:
     if not args.stdin_json:
         print_json({"status": "error", "error_class": "stdin_json_required"})
@@ -86,6 +99,15 @@ def capture_from_stdin(args) -> int:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("provider payload must be a JSON object")
+        if args.provider == "claude" and _is_imported_devin_stop_for_claude(payload):
+            print_json(
+                {
+                    "schema_version": "dendrite_transcript_capture_result.v1",
+                    "status": "skipped_foreign_hook",
+                    "provider": "claude",
+                }
+            )
+            return 0
         if args.require_workspace_path and not has_workspace_path(payload):
             print_json(
                 {
@@ -102,18 +124,18 @@ def capture_from_stdin(args) -> int:
         if args.kickstart_label:
             best_effort_kickstart_launchagent(args.kickstart_label)
         source_locator = request.get("source_locator") or {}
-        print_json(
-            {
-                "schema_version": "dendrite_transcript_capture_result.v1",
-                "status": "spooled",
-                "request_id": request["request_id"],
-                "provider": request["provider"],
-                "project": request["project"],
-                "event_type": request["event_type"],
-                "source_locator_hash": source_locator.get("locator_hash", ""),
-                "spool_file": str(path),
-            }
-        )
+        result = {
+            "schema_version": "dendrite_transcript_capture_result.v1",
+            "status": "spooled",
+            "request_id": request["request_id"],
+            "provider": request["provider"],
+            "project": request["project"],
+            "event_type": request["event_type"],
+            "source_locator_hash": source_locator.get("locator_hash", ""),
+        }
+        if request["provider"] != "devin":
+            result["spool_file"] = str(path)
+        print_json(result)
         return 0
     except Exception as exc:
         print_json(

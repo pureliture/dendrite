@@ -9,6 +9,7 @@ from .providers.registry import adapter_kind_for
 from .source_adapters.jsonl_adapter import JsonlSourceAdapter, OmpJsonlSourceAdapter
 from .source_adapters.hermes import HermesSqliteSourceAdapter
 from .source_adapters.opencode import OpenCodeSqliteSourceAdapter
+from .source_adapters.devin import DevinSqliteSourceAdapter
 
 MAX_TRANSCRIPT_BODY_CHARS = 180_000
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
@@ -22,6 +23,8 @@ def adapter_for(provider: str):
         return OpenCodeSqliteSourceAdapter()
     if kind == "omp-jsonl":
         return OmpJsonlSourceAdapter()
+    if kind == "devin-sqlite":
+        return DevinSqliteSourceAdapter()
     return JsonlSourceAdapter()
 
 
