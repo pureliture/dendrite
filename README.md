@@ -116,6 +116,8 @@ raw transcript body는 읽지도 옮기지도 않는다. 본문 권위는
 `POST 18080` 직전에 token·private path·`dataset_id`·
 `document_id`·transcript body를 차단한다.<br/>
 public/redacted enqueue payload만 wire에 올린다.
+JSONL escape(`\"`)/JSON key 형태의 secret 할당과 `sk-`·`ghp_`·`AKIA`·JWT·PEM private key 같은<br/>
+bare credential 형식도 egress 전에 `<redacted:secret>`로 치환한다.
 
 </td>
 </tr>
