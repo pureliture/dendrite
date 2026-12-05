@@ -12,8 +12,9 @@ import pytest
 
 from dendrite.cli import main
 from dendrite.capture_spool import TranscriptCaptureSpool
-from dendrite.drain_builder import adapter_for
+from dendrite.drain_builder import adapter_for, build_drain_document
 from dendrite.migrate_runner import MIGRATION_PROVIDERS, migrate
+from dendrite.migrate_requests import build_devin_migration_request
 from dendrite.providers.contracts import no_op_hook_response, normalize_provider_event
 from dendrite.providers.contracts_def import build_default_provider_source_contracts
 from dendrite.providers.doctor import build_provider_doctor_report
@@ -21,7 +22,12 @@ from dendrite.providers.hook_plan import build_provider_hook_plan
 from dendrite.providers.locators import resolve_devin_session_locator
 from dendrite.providers.normalize import SUPPORTED_TRANSCRIPT_PROVIDERS, normalize_provider_capture_request
 from dendrite.providers.registry import adapter_kind_for
-from dendrite.source_adapters.devin import DevinSqliteSourceAdapter
+from dendrite.source_adapters.devin import (
+    DevinSqliteSourceAdapter,
+    derive_devin_project_label,
+    enumerate_devin_sessions,
+    read_devin_session_text,
+)
 from dendrite.transcript_drain import drain_transcript_spool_once
 
 PROJECT = "dendrite"
@@ -75,10 +81,10 @@ def _default_nodes() -> list[tuple[int, int | None, str]]:
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,main_chain_id INTEGER)")
+    conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,main_chain_id INTEGER,working_directory TEXT,created_at INTEGER)")
     conn.execute(
         "CREATE TABLE message_nodes("
-        "session_id TEXT,node_id INTEGER,parent_node_id INTEGER,chat_message TEXT,"
+        "session_id TEXT,node_id INTEGER,parent_node_id INTEGER,chat_message TEXT,metadata TEXT,"
         "UNIQUE(session_id,node_id))"
     )
 
@@ -162,13 +168,11 @@ class _RecordingIngress:
 # --- registration, contract, and diagnostics -------------------------------
 
 
-def test_devin_is_registered_with_sqlite_adapter_but_not_backfill():
+def test_devin_is_registered_with_sqlite_adapter_and_backfill():
     assert "devin" in SUPPORTED_TRANSCRIPT_PROVIDERS
     assert adapter_kind_for("devin") == "devin-sqlite"
     assert isinstance(adapter_for("devin"), DevinSqliteSourceAdapter)
-    assert "devin" not in MIGRATION_PROVIDERS
-    report = migrate(spool_root="/tmp/unused-devin-spool", providers=["devin"], dry_run=True)
-    assert report["by_provider"]["devin"]["status"] == "unsupported_provider"
+    assert "devin" in MIGRATION_PROVIDERS
 
 
 def test_devin_contract_doctor_and_noop_are_verified_but_install_deferred():
@@ -603,3 +607,76 @@ def test_devin_spool_to_drain_records_conversation_chunk_with_provider_and_marke
     assert spool.depth_counts()["acked"] == 1
     assert (db.stat().st_mtime_ns, db.stat().st_size) == before
     assert not Path(str(db) + "-journal").exists()
+
+
+# --- phase 2: compaction summaries, project derivation, migration ----------
+
+
+def test_devin_summary_nodes_admitted_only_with_summarized_from(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE message_nodes SET metadata = ? WHERE session_id = ? AND node_id = 1",
+                 (json.dumps({"summarized_from": 7}), SESSION_ID))
+    conn.commit()
+    conn.close()
+    text = read_devin_session_text(db, SESSION_ID)
+    assert "summary: SYSTEM_EXCLUDED_MARKER" in text
+
+
+def test_devin_system_node_without_summarized_from_stays_excluded(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    text = read_devin_session_text(db, SESSION_ID)
+    assert "SYSTEM_EXCLUDED_MARKER" not in text
+    assert "summary:" not in text
+
+
+def test_derive_project_label_git_repo_worktree_nongit_and_fallback(tmp_path):
+    repo = tmp_path / "projects-full" / "dendrite"
+    (repo / ".git").mkdir(parents=True)
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    assert derive_devin_project_label(str(nested), "devin-cli") == "dendrite"
+
+    worktree = tmp_path / "workspace" / "dendrite-devin-backfill"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: /x/repos/dendrite/.git/worktrees/dendrite-devin-backfill\n")
+    assert derive_devin_project_label(str(worktree), "devin-cli") == "dendrite"
+
+    plain = tmp_path / "Downloads" / "scratch"
+    plain.mkdir(parents=True)
+    assert derive_devin_project_label(str(plain), "devin-cli") == "scratch"
+    assert derive_devin_project_label("", "devin-cli") == "devin-cli"
+    assert derive_devin_project_label("relative/path", "devin-cli") == "devin-cli"
+
+
+def test_devin_migrate_enumerates_and_builds_idempotent_requests(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    sessions = enumerate_devin_sessions(db)
+    ids = [sid for sid, _ in sessions]
+    assert SESSION_ID in ids
+    req1 = build_devin_migration_request(SESSION_ID, 10, project="devin-cli")
+    req2 = build_devin_migration_request(SESSION_ID, 10, project="devin-cli")
+    assert req1["request_id"] == req2["request_id"]
+    req3 = build_devin_migration_request(SESSION_ID, 11, project="devin-cli")
+    assert req3["request_id"] != req1["request_id"]
+    assert req1["provider"] == "devin"
+
+
+def test_devin_drain_derives_project_from_working_directory(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    repo = tmp_path / "repos" / "brainrepo"
+    (repo / ".git").mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE sessions SET working_directory = ? WHERE id = ?", (str(repo), SESSION_ID))
+    conn.commit()
+    conn.close()
+    request = _capture_request(db)
+    doc = build_drain_document(request)
+    assert doc.metadata.get("project") == "brainrepo"
+
+
+def test_devin_drain_keeps_fallback_label_when_directory_missing(tmp_path, monkeypatch):
+    db = _trusted_db(tmp_path, monkeypatch)
+    request = _capture_request(db)
+    doc = build_drain_document(request)
+    assert doc.metadata.get("project") == PROJECT

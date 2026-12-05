@@ -39,3 +39,12 @@ def build_opencode_migration_request(db_path: Path, session_id: str, *, project:
         "sessionID": session_id,
     }
     return normalize_provider_capture_request("opencode", payload, project=project)
+
+
+def build_devin_migration_request(session_id: str, main_chain_id: int, *, project: str = "") -> dict:
+    payload = {
+        "hook_event_name": "Stop",
+        "session_id": session_id,
+        "prompt_id": f"migration-{main_chain_id}",
+    }
+    return normalize_provider_capture_request("devin", payload, project=project)

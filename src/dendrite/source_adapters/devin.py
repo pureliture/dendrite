@@ -13,6 +13,7 @@ from ..transcript_source import readonly_wal_connection
 
 MAX_CHAIN_NODES = 10_000
 MAX_NODE_BYTES = 2 * 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
 MAX_ADMITTED_TEXT_BYTES = 8 * 1024 * 1024
 
 
@@ -82,22 +83,27 @@ def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[l
             row = conn.execute(
                 "SELECT parent_node_id, "
                 "CASE WHEN length(CAST(chat_message AS BLOB)) <= ? THEN chat_message ELSE NULL END, "
-                "length(CAST(chat_message AS BLOB)) "
+                "length(CAST(chat_message AS BLOB)), "
+                "CASE WHEN length(CAST(metadata AS BLOB)) <= ? THEN metadata ELSE NULL END "
                 "FROM message_nodes WHERE session_id = ? AND node_id = ?",
-                (MAX_NODE_BYTES, session_id, node_id),
+                (MAX_NODE_BYTES, MAX_METADATA_BYTES, session_id, node_id),
             ).fetchone()
         except sqlite3.Error as exc:
             raise ValueError("source_unreadable") from exc
         if row is None:
             raise ValueError("source_parse_failed")
-        parent_node_id, guarded_message, message_bytes = row
+        parent_node_id, guarded_message, message_bytes, guarded_metadata = row
         if parent_node_id is not None and not _valid_node_id(parent_node_id):
             raise ValueError("source_parse_failed")
         if not isinstance(message_bytes, int) or isinstance(message_bytes, bool):
             raise ValueError("source_parse_failed")
         if message_bytes > MAX_NODE_BYTES or guarded_message is None:
             raise ValueError("source_policy_blocked")
-        extracted = _devin_message_line(guarded_message, at_head=(node_id == session[0]))
+        extracted = _devin_message_line(
+            guarded_message,
+            at_head=(node_id == session[0]),
+            summarized_from=_node_summarized_from(guarded_metadata),
+        )
         if extracted is not None:
             role, content = extracted
             content_bytes = len(content.encode("utf-8"))
@@ -106,7 +112,7 @@ def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[l
             admitted_bytes += content_bytes
             if role == "user":
                 saw_user = True
-            else:
+            elif role == "assistant":
                 saw_assistant = True
             lines.append(f"{role}: {content}")
         node_id = parent_node_id
@@ -117,7 +123,27 @@ def _valid_node_id(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _devin_message_line(raw_message, *, at_head: bool) -> tuple[str, str] | None:
+def _node_summarized_from(raw_metadata) -> int | None:
+    if isinstance(raw_metadata, (bytes, bytearray)):
+        try:
+            raw_metadata = bytes(raw_metadata).decode("utf-8", errors="strict")
+        except (TypeError, UnicodeDecodeError):
+            return None
+    if not isinstance(raw_metadata, str) or not raw_metadata:
+        return None
+    try:
+        metadata = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("summarized_from")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | None = None) -> tuple[str, str] | None:
     if isinstance(raw_message, (bytes, bytearray)):
         try:
             raw_message = bytes(raw_message).decode("utf-8", errors="strict")
@@ -137,6 +163,8 @@ def _devin_message_line(raw_message, *, at_head: bool) -> tuple[str, str] | None
         return None
     kind = message.get("role")
     metadata = message.get("metadata")
+    if kind == "system" and summarized_from is not None:
+        return "summary", content
     if (
         kind == "user"
         and isinstance(metadata, dict)
@@ -153,3 +181,83 @@ def _devin_message_line(raw_message, *, at_head: bool) -> tuple[str, str] | None
     ):
         return "assistant", content
     return None
+
+
+def read_devin_session_working_directory(path: Path, session_id: str) -> str:
+    """Session working_directory for project labeling; empty when unavailable."""
+    if not session_id:
+        return ""
+    try:
+        conn = readonly_wal_connection(path)
+    except ValueError:
+        return ""
+    try:
+        try:
+            row = conn.execute(
+                "SELECT working_directory FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return ""
+    finally:
+        conn.close()
+    if row is None or not isinstance(row[0], str):
+        return ""
+    return row[0]
+
+
+def derive_devin_project_label(working_directory: str, fallback: str) -> str:
+    """Repo-aware project label; falls back to canonicalized path then fallback."""
+    from ..providers.normalize import canonicalize_project
+
+    value = str(working_directory or "").strip()
+    if not value or not value.startswith("/"):
+        return fallback
+    repo_name = _git_repo_name(Path(value))
+    if repo_name:
+        return repo_name
+    return canonicalize_project(value) or fallback
+
+
+def _git_repo_name(path: Path) -> str:
+    for candidate in (path, *path.parents):
+        try:
+            is_dir = (candidate / ".git").is_dir()
+            is_file = (candidate / ".git").is_file()
+        except OSError:
+            return ""
+        if is_dir:
+            return candidate.name
+        if is_file:
+            try:
+                content = (candidate / ".git").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return candidate.name
+            for line in content.splitlines():
+                if line.startswith("gitdir:"):
+                    gitdir = line.split(":", 1)[1].strip()
+                    if "/.git/" in gitdir:
+                        main_repo = gitdir.split("/.git/", 1)[0]
+                        name = main_repo.rstrip("/").rsplit("/", 1)[-1]
+                        if name:
+                            return name
+            return candidate.name
+    return ""
+
+
+def enumerate_devin_sessions(path: Path) -> list[tuple[str, int]]:
+    """(session_id, main_chain_id) for sessions with a valid chain head."""
+    conn = readonly_wal_connection(path)
+    try:
+        rows = conn.execute(
+            "SELECT id, main_chain_id FROM sessions WHERE main_chain_id IS NOT NULL ORDER BY created_at"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError("source_unreadable") from exc
+    finally:
+        conn.close()
+    found = []
+    for session_id, main_chain_id in rows:
+        if isinstance(session_id, str) and session_id and _valid_node_id(main_chain_id):
+            found.append((session_id, main_chain_id))
+    return found

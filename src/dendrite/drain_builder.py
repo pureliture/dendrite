@@ -45,6 +45,8 @@ def build_drain_document(request: dict) -> PackedTranscriptDocument:
 
 
 def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
+    if str(request["provider"]) == "devin":
+        request = _devin_project_derived_request(request)
     redacted_source = adapter_for(str(request["provider"])).read_redacted_transcript(request)
     observed_at = str(request.get("observed_at") or now_iso())
     source_hash = sha256(redacted_source)
@@ -243,3 +245,30 @@ def now_iso() -> str:
     from datetime import datetime, timezone
 
     return datetime.now(timezone.utc).isoformat()
+
+
+def _devin_project_derived_request(request: dict) -> dict:
+    """Best-effort repo-aware project label; never fails the drain."""
+    try:
+        from pathlib import Path
+
+        from .providers.locators import validate_trusted_devin_store_path
+        from .source_adapters.devin import (
+            derive_devin_project_label,
+            read_devin_session_working_directory,
+        )
+
+        locator = request.get("source_locator") or {}
+        raw_handle = locator.get("runtime_handle")
+        if not isinstance(raw_handle, str) or not raw_handle:
+            return request
+        trusted = validate_trusted_devin_store_path(Path(raw_handle))
+        working_directory = read_devin_session_working_directory(
+            Path(str(trusted)), str(request.get("session_id") or "")
+        )
+        derived = derive_devin_project_label(working_directory, str(request.get("project") or "devin-cli"))
+        if not derived or derived == request.get("project"):
+            return request
+        return {**request, "project": derived}
+    except Exception:  # noqa: BLE001
+        return request
