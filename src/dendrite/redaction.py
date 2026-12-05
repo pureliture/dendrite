@@ -47,7 +47,7 @@ _SECRET_VALUE = (
     # A bare value ends at whitespace, a delimiter or an escaped line break;
     # ``}`` ends it only before a delimiter or closing punctuation
     # (``{"tokens": 5}}``, ``{"tokens": 5}`.``), not inside ``PASSWORD=}-x``.
-    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?![\s,'"}\]\\`.;:)!?]|$))+"""
+    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?![\s,'"}\]\\`.;:)!?<>]|$))+"""
     r")"
 )
 _UPPER_SECRET_KEY = r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
@@ -125,14 +125,22 @@ def _redact_secret_assignment(match: re.Match) -> str:
     return "<redacted:secret>"
 
 
+_SWALLOWED_KEY_WINDOW = 256
+
+
 def _redact_secret_assignments(text: str, pattern: re.Pattern, escaped_pattern: re.Pattern) -> str:
     patterns = (pattern, escaped_pattern) if "\\'" in text else (pattern,)
-    spans = sorted(
-        match.span()
-        for pat in patterns
-        for match in pat.finditer(text)
-        if _redact_secret_assignment(match) != match.group(0)
-    )
+    spans = []
+    for pat in patterns:
+        # A bare value can swallow the key of a following quoted assignment
+        # (``A_TOKEN=x&&B_PASSWORD='y'``); that key ends the value, so resume
+        # in the value's tail to count the next span (bounded, so linear).
+        match = pat.search(text)
+        while match:
+            if _redact_secret_assignment(match) != match.group(0):
+                spans.append(match.span())
+            match = pat.search(text, max(match.start("value"), match.end() - _SWALLOWED_KEY_WINDOW))
+    spans.sort()
     parts = []
     pos = 0
     for start, end in spans:

@@ -287,3 +287,29 @@ def test_token_counter_before_inline_punctuation_is_preserved():
 @pytest.mark.parametrize("value", ["}-" + SHORT_VALUE, "}" + SHORT_VALUE, "a}/" + SHORT_VALUE])
 def test_unquoted_values_containing_closing_brace_are_redacted(value):
     assert redact_public_ingress_text("PASSWORD=" + value + " next") == "<redacted:secret> next"
+
+
+@pytest.mark.parametrize("joiner", ["}&&", "&&", ";"])
+def test_assignment_swallowed_by_bare_value_is_still_redacted(joiner):
+    text = "A_TOKEN=x" + joiner + "B_PASSWORD='" + SHORT_VALUE + "' next"
+
+    redacted = redact_public_ingress_text(text)
+
+    _assert_redacted(redacted, SHORT_VALUE)
+    assert redacted.endswith(" next")
+
+
+def test_token_counter_before_html_tag_is_preserved():
+    text = '<code>{"input_tokens": 5}</code>'
+
+    assert redact_public_ingress_text(text) == text
+
+
+def test_chained_bare_assignments_are_linear():
+    text = "A_TOKEN=" + "x&&B_TOKEN=" * 50000 + "'" + SHORT_VALUE + "'"
+
+    started = time.perf_counter()
+    redacted = redact_public_ingress_text(text)
+
+    assert time.perf_counter() - started < 2
+    _assert_redacted(redacted, SHORT_VALUE)
