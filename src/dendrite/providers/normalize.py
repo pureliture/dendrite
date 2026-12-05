@@ -62,8 +62,6 @@ def now_iso() -> str:
 
 
 def canonicalize_project(project: str) -> str:
-    import re
-
     value = str(project or "")
     if not value:
         return ""
@@ -131,7 +129,6 @@ def _usable_project_source_path(value) -> str:
 
 def _looks_like_provider_storage_path(value: str) -> bool:
     parts = [p.lower() for p in value.replace("\\", "/").split("/") if p]
-    needle = lambda ps, ns: any(p == ns[0] for p in ps)
     if _contains_subsequence(parts, [".codex", "sessions"]):
         return True
     if _contains_subsequence(parts, [".claude", "projects"]):
@@ -143,8 +140,6 @@ def _looks_like_provider_storage_path(value: str) -> bool:
     if ".hermes" in parts:
         return True
     if "opencode.db" in parts or ".opencode" in parts:
-        return True
-    if _contains_subsequence(parts, ["opencode", "opencode.db"]):
         return True
     return ".system_generated" in parts
 
