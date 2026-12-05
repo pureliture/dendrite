@@ -6,7 +6,6 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 from .helpers_workspace import usable_project_source_path, workspace_uri_to_path
 
@@ -24,16 +23,6 @@ def resolve_antigravity_project(conversation_id: str) -> str:
         project = resolve_antigravity_project_definition(project_id)
         if project:
             return project
-        workspace = resolve_antigravity_workspace_values(workspace_uris)
-        if workspace:
-            return workspace
-    return ""
-
-
-def resolve_antigravity_workspace(conversation_id: str) -> str:
-    if not conversation_id:
-        return ""
-    for _pid, workspace_uris in iter_antigravity_summary_rows(conversation_id):
         workspace = resolve_antigravity_workspace_values(workspace_uris)
         if workspace:
             return workspace
