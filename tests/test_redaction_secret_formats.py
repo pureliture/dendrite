@@ -125,3 +125,50 @@ def test_jsonl_adapter_redacts_env_file_tool_output(tmp_path):
 
     _assert_redacted(redacted, OPENAI_KEY, GITHUB_TOKEN, ANTHROPIC_KEY)
     assert "debug my script" in redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"c": json.dumps({"password": 'ab"cd' + SHORT_VALUE})}),
+        '{"password": "ab\\"cd' + SHORT_VALUE + '"}',
+        "password=abc\\def" + SHORT_VALUE + " next",
+        'export OPENAI_API_KEY=\\"' + SHORT_VALUE,
+    ],
+)
+def test_escaped_quotes_and_backslashes_inside_values_are_redacted(text):
+    _assert_redacted(redact_public_ingress_text(text), SHORT_VALUE)
+
+
+def test_credential_url_userinfo_is_redacted_when_it_contains_a_token_format():
+    text = f"git clone https://{OPENAI_KEY}:{SHORT_VALUE}@github.com/x"
+
+    redacted = redact_public_ingress_text(text)
+
+    _assert_redacted(redacted, OPENAI_KEY, SHORT_VALUE)
+    assert "github.com/x" in redacted
+
+
+def test_codex_token_usage_objects_and_json_literals_are_preserved():
+    line = json.dumps(
+        {
+            "payload": {
+                "info": {
+                    "total_token_usage": {"input_tokens": 5, "output_tokens": 2},
+                    "last_token_usage": {"input_tokens": 1},
+                    "token_usage": None,
+                }
+            }
+        }
+    )
+
+    assert redact_public_ingress_text(line) == line
+
+
+def test_pem_begin_marker_in_prose_keeps_following_text():
+    text = "The -----BEGIN PRIVATE KEY----- marker starts the block and is followed by base64"
+
+    redacted = redact_public_ingress_text(text)
+
+    assert "marker starts the block and is followed by base64" in redacted
+    assert "PRIVATE KEY" not in redacted

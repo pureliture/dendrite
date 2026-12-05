@@ -33,8 +33,12 @@ ACCESS_TOKEN_TERM_RE = re.compile(r"\baccess[_-]?token[A-Za-z0-9_-]*\b|\btoken\b
 # once or more. Opening/closing quotes may carry any number of backslashes,
 # and a quoted key (``"OPENAI_API_KEY": ...``) may sit before the separator.
 _SECRET_KEY_SEPARATOR = r"""(?:\\*["'])?\s*[:=]\s*"""
+# A quoted value closes on a quote carrying the same backslash run as the
+# opening one, so escaped quotes inside the value do not end it early.
 _SECRET_VALUE = (
-    r"""(\\*"(?:[^"\\\n]|\\(?!\\*"))*\\*"|\\*'(?:[^'\\\n]|\\(?!\\*'))*\\*'|[^ \n\t,'"}\\]+)"""
+    r'''((?P<dq>\\*)"(?:[^"\\\n]|\\.)*?(?<!\\)(?P=dq)"'''
+    r"""|(?P<sq>\\*)'(?:[^'\\\n]|\\.)*?(?<!\\)(?P=sq)'"""
+    r"""|\\*["']?(?![{\[])[^ \n\t,'"}]+)"""
 )
 SECRET_ASSIGNMENT_RE = re.compile(
     r"\b(?:export\s+)?([A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
@@ -69,10 +73,14 @@ SPACED_SECRET_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 # Well-known credential formats that are secret regardless of the key name.
+_PEM_LINE_BREAK = r"(?:\s|\\+[nrt])+"
 PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----"
-    r"(?:[A-Za-z0-9+/=\s:,.]|\\+[nrt]|-(?!----))*"
-    r"(?:-----END[A-Z0-9 ]*PRIVATE KEY-----)?"
+    r"(?:[\s\S]{0,20000}?-----END[A-Z0-9 ]*PRIVATE KEY-----"
+    # Truncated block: only consume base64 body lines, not following prose.
+    rf"|(?:{_PEM_LINE_BREAK}[A-Za-z-]+: [^\n\\]*)*"
+    rf"(?:{_PEM_LINE_BREAK}[A-Za-z0-9+/=]{{40,}})+"
+    rf"(?:{_PEM_LINE_BREAK}[A-Za-z0-9+/=]+=*)?)?"
 )
 SECRET_TOKEN_FORMAT_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
@@ -84,11 +92,15 @@ SECRET_TOKEN_FORMAT_RES = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
 )
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
+_JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
 
 
 def _redact_secret_assignment(match: re.Match) -> str:
+    value = match.group(2)
+    if value in _JSON_LITERAL_VALUES:
+        return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
-    if match.group(1).lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(match.group(2)):
+    if match.group(1).lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(value):
         return match.group(0)
     return "<redacted:secret>"
 
@@ -116,8 +128,8 @@ def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
     redacted = text
     for pat in patterns:
         redacted = pat.sub("<redacted:private-path>", redacted)
-    redacted = _redact_secret_formats(redacted)
     redacted = CREDENTIAL_URL_RE.sub("://<redacted:secret>@", redacted)
+    redacted = _redact_secret_formats(redacted)
     redacted = SERIALIZED_COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}{match.group(2)}<redacted:secret>{match.group(4)}", redacted)
     redacted = COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
     redacted = AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
