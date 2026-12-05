@@ -15,16 +15,12 @@ from .capture_spool import TranscriptCaptureSpool
 from .providers.normalize import validate_capture_request
 from .transcript_ingest import IngressQueueClient
 from .transcript_outbox import TranscriptOutbox
-from .drain_builder import PackedTranscriptDocument, build_drain_documents, queue_source
+from .drain_builder import PackedTranscriptDocument, queue_source
 from .drain_utils import classify_error as _classify_error
 from .drain_utils import failure_record as _failure_record
 from .drain_utils import is_recoverable_error_class as _is_recoverable_error_class
 from .drain_utils import sha256 as _sha256
-from .drain_utils import slug as _slug
-from .drain_utils import hash_fragment as _hash_fragment
-from .drain_utils import now_iso as _now_iso
-from .drain_utils import compact_utc_timestamp as _compact_utc_timestamp
- 
+
 DRAIN_SCHEMA_VERSION = "dendrite_transcript_drain_result.v1"
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
 MAX_DELIVERY_ATTEMPTS = 8
@@ -134,8 +130,6 @@ def _drain_transcript_spool_once(
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
 ) -> dict:
-    from .drain_utils import sha256 as _sha256
-
     requeued = 0
     if requeue_recoverable_quarantine:
         requeued = capture_spool.requeue_recoverable_quarantine(max_items=max(max_items, 0))

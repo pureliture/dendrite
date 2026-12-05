@@ -78,7 +78,6 @@ def resolve_hermes_session_locator(payload: dict) -> str:
     from ..hermes_profiles import (
         DEFAULT_HERMES_PROFILE,
         default_hermes_home,
-        hermes_profile_from_payload,
         state_db_for_profile,
     )
 
