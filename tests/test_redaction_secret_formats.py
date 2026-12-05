@@ -282,3 +282,8 @@ def test_token_counter_before_inline_punctuation_is_preserved():
     text = 'see `{"input_tokens": 5}`. and {"input_tokens": 7}.'
 
     assert redact_public_ingress_text(text) == text
+
+
+@pytest.mark.parametrize("value", ["}-" + SHORT_VALUE, "}" + SHORT_VALUE, "a}/" + SHORT_VALUE])
+def test_unquoted_values_containing_closing_brace_are_redacted(value):
+    assert redact_public_ingress_text("PASSWORD=" + value + " next") == "<redacted:secret> next"

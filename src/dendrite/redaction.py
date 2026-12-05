@@ -45,8 +45,9 @@ _SECRET_VALUE = (
     r'(?P=dq)"'
     r"|{single_quoted}"
     # A bare value ends at whitespace, a delimiter or an escaped line break;
-    # ``}`` ends it unless more value text follows (``PASSWORD={1}abc``).
-    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?=[A-Za-z0-9_]))+"""
+    # ``}`` ends it only before a delimiter or closing punctuation
+    # (``{"tokens": 5}}``, ``{"tokens": 5}`.``), not inside ``PASSWORD=}-x``.
+    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?![\s,'"}\]\\`.;:)!?]|$))+"""
     r")"
 )
 _UPPER_SECRET_KEY = r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
