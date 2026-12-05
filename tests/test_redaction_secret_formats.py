@@ -250,3 +250,16 @@ def test_json_literal_arrays_under_secret_keys_are_preserved():
     line = json.dumps({"secrets_enabled": [True, False], "token_flags": [None, 1]})
 
     assert redact_public_ingress_text(line) == line
+
+
+@pytest.mark.parametrize("prefix", ["[true]", "[null", "{1}", "[]"])
+def test_unquoted_values_that_look_like_json_openers_are_redacted(prefix):
+    redacted = redact_public_ingress_text("PASSWORD=" + prefix + SHORT_VALUE + " next")
+
+    assert redacted == "<redacted:secret> next"
+
+
+def test_shell_single_quoted_value_ending_in_backslash_keeps_next_assignment_redacted():
+    redacted = redact_public_ingress_text("A_PASSWORD='ab\\' B_TOKEN='" + SHORT_VALUE + "'")
+
+    _assert_redacted(redacted, SHORT_VALUE)

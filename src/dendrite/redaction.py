@@ -41,11 +41,12 @@ _SECRET_VALUE = (
     r'(?P<dq>\\*)"'
     r'(?:[^"\\\n]|(?P=dq)\\(?P=dq)\\|(?P=dq)\\(?P=dq)"|(?P=dq)\\[^\\"\n])*+'
     r'(?P=dq)"'
-    r"|'(?:[^'\\\n]|\\[^\n])*+'"
-    # A bare value ends at whitespace, a delimiter or an escaped line break,
-    # and is not a JSON object/array opener (``"token_usage": {"input": 1}``).
-    r"""|\\*["']?(?![{\[](?:[\s"'{}\[\]\d-]|\\|(?:true|false|null)\b))"""
-    r"""(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\]))+"""
+    # ``\'`` is an escaped quote unless a delimiter follows it; then the
+    # backslash ends a shell-style value (``A='x\' B='y'``).
+    r"|'(?:[^'\\\n]|\\[^'\n]|\\'(?![\s,;)}\]]|\\[nrt]|$)|\\(?='))*+'"
+    # A bare value ends at whitespace, a delimiter or an escaped line break;
+    # ``}`` ends it only when the object closes (``{"tokens": 5}}``).
+    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?=[^\s,'"}\]\\]))+"""
     r")"
 )
 SECRET_ASSIGNMENT_RE = re.compile(
@@ -102,12 +103,17 @@ SECRET_TOKEN_FORMAT_RES = (
 )
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
+# Start of a JSON object/array value (``"token_usage": {"input": 1}``).
+_JSON_CONTAINER_START_RE = re.compile(r"[\[{](?:true|false|null|-?\d[\d.eE+-]*)?[\]}]?")
 
 
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
-    # JSON literals after a quoted key (``"token_usage": null``) carry no secret.
-    if match.group("key_quote") and value in _JSON_LITERAL_VALUES:
+    # JSON literals and containers after a quoted key (``"token_usage": null``)
+    # carry no secret themselves; nested keys are scanned after the opener.
+    if match.group("key_quote") and (
+        value in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value)
+    ):
         return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
     if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(value):
