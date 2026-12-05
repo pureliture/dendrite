@@ -105,8 +105,11 @@ SECRET_TOKEN_FORMAT_RES = (
 )
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
-# Start of a JSON object/array value (``"token_usage": {"input": 1}``).
-_JSON_CONTAINER_START_RE = re.compile(r"[\[{]+(?:true|false|null|-?\d[\d.eE+-]*)?[\]}]*")
+# Start of a JSON object/array value (``"token_usage": {"input": 1}``), maybe
+# closed and followed by markup (``"ids": []</code>``).
+_JSON_CONTAINER_START_RE = re.compile(
+    r"[\[{]+(?:true|false|null|-?\d[\d.eE+-]*)?(?:[\]}]+(?:[^A-Za-z0-9_].*)?)?", re.DOTALL
+)
 
 
 # Closing braces after a JSON scalar (``{"input_tokens": 5}`.``), not value text.
@@ -115,14 +118,16 @@ _JSON_SCALAR_TAIL_RE = re.compile(r"(?:[}\]]+(?:[^A-Za-z0-9_].*)?)?", re.DOTALL)
 
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
-    head, brace, rest = value.partition("}")
-    scalar = head if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
-    # JSON literals and containers after a quoted key (``"token_usage": null``)
-    # carry no secret themselves; nested keys are scanned after the opener.
-    if match.group("key_quote") and (
-        scalar in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value)
-    ):
-        return match.group(0)
+    scalar = value
+    # Only a quoted key marks JSON: there literals and containers
+    # (``"token_usage": null``) carry no secret themselves, and closing braces
+    # after a scalar are structure. Nested keys are scanned after the opener.
+    if match.group("key_quote"):
+        head, brace, rest = value.partition("}")
+        if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest):
+            scalar = head
+        if scalar in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value):
+            return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
     if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(scalar):
         return match.group(0)

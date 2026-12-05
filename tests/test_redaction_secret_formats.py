@@ -327,3 +327,15 @@ def test_quoted_value_ending_in_key_does_not_swallow_following_text():
 
     _assert_redacted(redacted, SHORT_VALUE)
     assert redacted.endswith(" && echo 'done here'")
+
+
+def test_unquoted_tokens_key_with_numeric_prefix_and_brace_is_redacted():
+    redacted = redact_public_ingress_text("GITHUB_TOKENS=123}!" + SHORT_VALUE + " next")
+
+    assert redacted == "<redacted:secret> next"
+
+
+def test_json_containers_followed_by_markup_are_preserved():
+    text = 'see `{"secret_ids": [1, 2]}` and <code>{"token_ids": []}</code>'
+
+    assert redact_public_ingress_text(text) == text
