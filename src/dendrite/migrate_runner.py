@@ -8,19 +8,20 @@ from .capture_spool import TranscriptCaptureSpool
 from .providers.registry import supported_names
 from .source_adapters.hermes import enumerate_hermes_sessions
 from .source_adapters.opencode import enumerate_opencode_sessions
+from .source_adapters.devin import enumerate_devin_sessions
 from .hermes_profiles import HermesProfileStore, discover_hermes_profile_stores, slug_hermes_profile
 from .migrate_requests import (
     build_grok_migration_request,
     build_hermes_migration_request,
     build_migration_request,
     build_opencode_migration_request,
+    build_devin_migration_request,
 )
 from .migrate_roots import default_source_roots
 
 SESSION_GLOB = "**/*.jsonl"
 GROK_UPDATES_NAME = "updates.jsonl"
-MIGRATION_EXCLUDED_PROVIDERS = frozenset({"devin"})
-MIGRATION_PROVIDERS = tuple(name for name in supported_names() if name not in MIGRATION_EXCLUDED_PROVIDERS)
+MIGRATION_PROVIDERS = tuple(supported_names())
 SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset(supported_names())
 
 
@@ -90,6 +91,8 @@ def migrate(
             summary = _migrate_grok(roots.get("grok"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         elif provider == "opencode":
             summary = _migrate_opencode(roots.get("opencode"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
+        elif provider == "devin":
+            summary = _migrate_devin(spool, project=project, limit=limit, dry_run=dry_run, report=report)
         else:
             summary = _migrate_jsonl(provider, roots.get(provider), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         report.by_provider[provider] = summary
@@ -145,6 +148,32 @@ def _migrate_opencode(root: Path | None, spool: TranscriptCaptureSpool | None, *
     for session_id in sessions:
         try:
             request = build_opencode_migration_request(db_path, session_id, project=project)
+            if not dry_run:
+                spool.enqueue(request)
+            spooled += 1
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            report.record_error_class(exc)
+    return {"status": "ok", "found": len(sessions), "spooled": spooled, "errors": errors}
+
+
+def _migrate_devin(spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
+    from .providers.locators import resolve_devin_session_locator
+
+    locator = resolve_devin_session_locator()
+    if not locator:
+        return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
+    from pathlib import Path as _Path
+
+    db_path = _Path(locator)
+    if not dry_run and limit is None:
+        found = len(enumerate_devin_sessions(db_path))
+        return {"status": "bounded_limit_required", "found": found, "spooled": 0, "errors": 0}
+    sessions = _limit_items(enumerate_devin_sessions(db_path), limit)
+    spooled = errors = 0
+    for session_id, main_chain_id in sessions:
+        try:
+            request = build_devin_migration_request(session_id, main_chain_id, project=project)
             if not dry_run:
                 spool.enqueue(request)
             spooled += 1
