@@ -29,8 +29,17 @@ DOCUMENT_ID_TERM_RE = re.compile(r"\bdocument_id\b", re.IGNORECASE)
 AUTHORIZATION_TERM_RE = re.compile(r"\bAuthorization\b", re.IGNORECASE)
 API_KEY_TERM_RE = re.compile(r"\bapi[_-]?key[A-Za-z0-9_-]*\b|\bapiKey[A-Za-z0-9_-]*\b", re.IGNORECASE)
 ACCESS_TOKEN_TERM_RE = re.compile(r"\baccess[_-]?token[A-Za-z0-9_-]*\b|\btoken\b", re.IGNORECASE)
+# Transcripts are JSONL, so a quoted secret is often JSON-escaped (``\\"``)
+# once or more. Opening/closing quotes may carry any number of backslashes,
+# and a quoted key (``"OPENAI_API_KEY": ...``) may sit before the separator.
+_SECRET_KEY_SEPARATOR = r"""(?:\\*["'])?\s*[:=]\s*"""
+_SECRET_VALUE = (
+    r"""(\\*"(?:[^"\\\n]|\\(?!\\*"))*\\*"|\\*'(?:[^'\\\n]|\\(?!\\*'))*\\*'|[^ \n\t,'"}\\]+)"""
+)
 SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(?:export\s+)?[A-Z0-9_]*(TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*\b\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^ \n\t,'\"}]+)",
+    r"\b(?:export\s+)?([A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
+    + _SECRET_KEY_SEPARATOR
+    + _SECRET_VALUE,
     re.IGNORECASE,
 )
 BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9][A-Za-z0-9._-]{8,}", re.IGNORECASE)
@@ -49,14 +58,46 @@ AUTH_HEADER_RE = re.compile(
 # ``://<redacted:secret>@`` written by this module is not a credential URL.
 CREDENTIAL_URL_RE = re.compile(r"://[^/\s:@<]+:[^@\s/<]+@")
 LOWER_SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^ \n\t,'\"}]+)",
+    r"\b([A-Za-z0-9_]*?(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*)\b"
+    + _SECRET_KEY_SEPARATOR
+    + _SECRET_VALUE,
     re.IGNORECASE,
 )
 SPACED_SECRET_VALUE_RE = re.compile(
-    r"\b(?:access[_-]?token|api[_-]?key|token|secret|password|passwd)\b"
-    r"""["':=\s]{1,4}[A-Za-z0-9._/+\-]{20,}""",
+    r"\b[A-Za-z0-9_]*?(?:access[_-]?token|api[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*"
+    r"""["'\\:=\s]{1,8}[A-Za-z0-9._/+\-]{20,}""",
     re.IGNORECASE,
 )
+# Well-known credential formats that are secret regardless of the key name.
+PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----"
+    r"(?:[A-Za-z0-9+/=\s:,.]|\\+[nrt]|-(?!----))*"
+    r"(?:-----END[A-Z0-9 ]*PRIVATE KEY-----)?"
+)
+SECRET_TOKEN_FORMAT_RES = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
+)
+_TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
+
+
+def _redact_secret_assignment(match: re.Match) -> str:
+    # ``"input_tokens": 123`` is a usage counter, not a credential.
+    if match.group(1).lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(match.group(2)):
+        return match.group(0)
+    return "<redacted:secret>"
+
+
+def _redact_secret_formats(text: str) -> str:
+    redacted = PRIVATE_KEY_BLOCK_RE.sub("<redacted:secret>", text)
+    for pat in SECRET_TOKEN_FORMAT_RES:
+        redacted = pat.sub("<redacted:secret>", redacted)
+    return redacted
 
 
 def redact_text(text: str, *, private_path_patterns=None) -> str:
@@ -64,8 +105,9 @@ def redact_text(text: str, *, private_path_patterns=None) -> str:
     redacted = text
     for pat in patterns:
         redacted = pat.sub("<redacted:private-path>", redacted)
+    redacted = _redact_secret_formats(redacted)
     redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
-    redacted = SECRET_ASSIGNMENT_RE.sub("<redacted:secret>", redacted)
+    redacted = SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
     return redacted
 
 
@@ -74,14 +116,15 @@ def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
     redacted = text
     for pat in patterns:
         redacted = pat.sub("<redacted:private-path>", redacted)
+    redacted = _redact_secret_formats(redacted)
     redacted = CREDENTIAL_URL_RE.sub("://<redacted:secret>@", redacted)
     redacted = SERIALIZED_COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}{match.group(2)}<redacted:secret>{match.group(4)}", redacted)
     redacted = COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
     redacted = AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
     redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
     redacted = BASIC_AUTH_RE.sub("Basic <redacted:secret>", redacted)
-    redacted = SECRET_ASSIGNMENT_RE.sub("<redacted:secret>", redacted)
-    redacted = LOWER_SECRET_ASSIGNMENT_RE.sub("<redacted:secret>", redacted)
+    redacted = SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
+    redacted = LOWER_SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
     redacted = SPACED_SECRET_VALUE_RE.sub("<redacted:secret>", redacted)
     return redacted
 

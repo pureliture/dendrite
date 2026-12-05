@@ -1,0 +1,127 @@
+import json
+
+import pytest
+
+from dendrite.redaction import redact_public_ingress_text, redact_text, redact_text_v2
+from dendrite.source_adapters.jsonl_adapter import JsonlSourceAdapter
+
+OPENAI_KEY = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0kLmN"
+ANTHROPIC_KEY = "sk-ant-api03-" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2"
+GITHUB_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+GITHUB_PAT = "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"
+AWS_KEY_ID = "AKIA" + "IOSFODNN7EXAMPLE"
+SLACK_TOKEN = "xoxb-" + "123456789012-abcdefGHIJKL"
+JWT = (
+    "eyJhbGciOiJIUzI1NiJ9"
+    + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+)
+PEM_BODY = "MIIEpAIBAAKCAQEA7bq3Xc9Yf0Zq1t2u3v4w5x6y7z8A9B0C1D2E3F4G5H6"
+PEM = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    + PEM_BODY
+    + "\nQk9vR2xxSm5tQmFzZTY0Qm9keUxpbmVUd28=\n"
+    + "-----END RSA PRIVATE KEY-----"
+)
+SHORT_VALUE = "hunter2-short"
+
+
+def _assert_redacted(redacted: str, *secrets: str) -> None:
+    for secret in secrets:
+        assert secret not in redacted
+    assert "<redacted:secret>" in redacted
+    assert redact_text_v2(redacted) == redacted
+
+
+def test_jsonl_escaped_export_assignment_is_redacted():
+    line = json.dumps(
+        {"type": "tool_result", "content": f'export OPENAI_API_KEY="{OPENAI_KEY}"\nPASSWORD="{SHORT_VALUE}"'}
+    )
+    assert '\\"' + OPENAI_KEY in line
+
+    _assert_redacted(redact_public_ingress_text(line), OPENAI_KEY, SHORT_VALUE)
+
+
+def test_double_escaped_assignment_is_redacted():
+    inner = json.dumps({"content": f'OPENAI_API_KEY="{SHORT_VALUE}"'})
+    line = json.dumps({"content": inner})
+
+    _assert_redacted(redact_public_ingress_text(line), SHORT_VALUE)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"OPENAI_API_KEY": SHORT_VALUE}),
+        json.dumps({"config": {"apiKey": SHORT_VALUE}}),
+        json.dumps({"tool_output": json.dumps({"api_key": SHORT_VALUE})}),
+        json.dumps({"tool_output": json.dumps({"db_password": SHORT_VALUE})}),
+        "{'client_secret': '" + SHORT_VALUE + "'}",
+        "x-api-key: " + SHORT_VALUE,
+    ],
+)
+def test_json_keyed_secrets_are_redacted(text):
+    _assert_redacted(redact_public_ingress_text(text), SHORT_VALUE)
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [OPENAI_KEY, ANTHROPIC_KEY, GITHUB_TOKEN, GITHUB_PAT, AWS_KEY_ID, SLACK_TOKEN, JWT],
+)
+def test_bare_token_formats_are_redacted(secret):
+    text = f"the agent printed {secret} in a log line"
+
+    _assert_redacted(redact_public_ingress_text(text), secret)
+    _assert_redacted(redact_public_ingress_text(json.dumps({"content": text})), secret)
+    assert secret not in redact_text(text)
+
+
+def test_pem_private_key_block_is_redacted_raw_and_json_escaped():
+    _assert_redacted(redact_public_ingress_text(PEM), PEM_BODY, "PRIVATE KEY")
+    line = json.dumps({"type": "tool_result", "content": "cat id_rsa\n" + PEM + "\ndone"})
+    redacted = redact_public_ingress_text(line)
+    _assert_redacted(redacted, PEM_BODY, "PRIVATE KEY")
+    assert "cat id_rsa" in redacted
+    assert "done" in redacted
+
+
+def test_truncated_pem_private_key_body_is_redacted():
+    text = "-----BEGIN PRIVATE KEY-----\n" + PEM_BODY
+
+    _assert_redacted(redact_public_ingress_text(text), PEM_BODY)
+
+
+def test_usage_token_counters_and_benign_text_are_preserved():
+    line = json.dumps(
+        {
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 0},
+                "content": "task-runner finished; disk-usage is fine",
+            },
+        }
+    )
+
+    redacted = redact_public_ingress_text(line)
+
+    assert redacted == line
+
+
+def test_jsonl_adapter_redacts_env_file_tool_output(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    entries = [
+        {"type": "user", "message": {"content": "debug my script"}},
+        {
+            "type": "tool_result",
+            "content": f'export OPENAI_API_KEY="{OPENAI_KEY}"\nGITHUB_TOKEN={GITHUB_TOKEN}\n',
+        },
+        {"type": "tool_result", "content": json.dumps({"OPENAI_API_KEY": ANTHROPIC_KEY})},
+    ]
+    transcript.write_text("\n".join(json.dumps(entry) for entry in entries), encoding="utf-8")
+
+    redacted = JsonlSourceAdapter().read_redacted_transcript(
+        {"source_locator": {"runtime_handle": str(transcript)}}
+    )
+
+    _assert_redacted(redacted, OPENAI_KEY, GITHUB_TOKEN, ANTHROPIC_KEY)
+    assert "debug my script" in redacted
