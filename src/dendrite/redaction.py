@@ -105,9 +105,9 @@ SECRET_TOKEN_FORMAT_RES = (
 )
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
-# Closing brackets plus trailing punctuation or closing tags (``}`.``,
-# ``]</code>``): structure after a JSON value, never secret text.
-_JSON_CLOSE = r"[\]}]+(?:[`.;:!?)\]}>]|</[A-Za-z][A-Za-z0-9-]*>)*"
+# Closing brackets plus trailing punctuation, Markdown, CR or closing tags
+# (``}`.``, ``}**``, ``]</code>``): structure after a JSON value, never secret text.
+_JSON_CLOSE = r"[\]}]+(?:[`.;:!?)\]}>*_~\r]|</[A-Za-z][A-Za-z0-9-]*>)*"
 # Start of a JSON object/array value (``"token_usage": {"input": 1}``), maybe
 # closed (``"ids": []</code>``).
 _JSON_CONTAINER_START_RE = re.compile(
@@ -119,7 +119,9 @@ _JSON_SCALAR_TAIL_RE = re.compile(rf"(?:{_JSON_CLOSE})?")
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
     head, brace, rest = value.partition("}")
-    scalar = head if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
+    # Closing braces end a value only in ``key: value`` objects, not ``KEY=1}``.
+    is_object_value = match.group("sep") == ":"
+    scalar = head if is_object_value and _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
     # Only a quoted key with ``:`` marks JSON: there literals and containers
     # (``"token_usage": null``) carry no secret themselves; nested keys are
     # scanned after the opener.

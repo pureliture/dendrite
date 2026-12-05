@@ -357,3 +357,13 @@ def test_container_or_literal_lookalike_secret_is_redacted(text):
 @pytest.mark.parametrize("text", ["{input_tokens:5}", "const u = {input_tokens:5};", "{input_tokens:5}</code>"])
 def test_compact_javascript_token_counts_are_preserved(text):
     assert redact_public_ingress_text(text) == text
+
+
+@pytest.mark.parametrize("value", ["123}", "123})", "123}!"])
+def test_env_tokens_value_with_digits_and_brace_is_redacted(value):
+    assert redact_public_ingress_text("GITHUB_TOKENS=" + value + " next") == "<redacted:secret> next"
+
+
+@pytest.mark.parametrize("text", ['**{"input_tokens": 5}**', '{"input_tokens": 5}\r\nnext'])
+def test_token_counts_before_markdown_or_crlf_are_preserved(text):
+    assert redact_public_ingress_text(text) == text
