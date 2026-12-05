@@ -1,8 +1,6 @@
 """Doctor / parser-matrix reporting."""
 from __future__ import annotations
 
-from pathlib import Path
-
 from ..hermes_profiles import build_hermes_profile_readiness
 
 
