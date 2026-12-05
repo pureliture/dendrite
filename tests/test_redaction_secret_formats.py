@@ -313,3 +313,17 @@ def test_chained_bare_assignments_are_linear():
 
     assert time.perf_counter() - started < 2
     _assert_redacted(redacted, SHORT_VALUE)
+
+
+@pytest.mark.parametrize("value", ["ab}<" + SHORT_VALUE, "ab}>" + SHORT_VALUE, "ab}." + SHORT_VALUE])
+def test_unquoted_value_with_brace_before_punctuation_is_redacted(value):
+    assert redact_public_ingress_text("PASSWORD=" + value + " next") == "<redacted:secret> next"
+
+
+def test_quoted_value_ending_in_key_does_not_swallow_following_text():
+    text = "A_TOKEN='" + SHORT_VALUE + " token=' && echo 'done here'"
+
+    redacted = redact_public_ingress_text(text)
+
+    _assert_redacted(redacted, SHORT_VALUE)
+    assert redacted.endswith(" && echo 'done here'")

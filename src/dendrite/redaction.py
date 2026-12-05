@@ -44,10 +44,8 @@ _SECRET_VALUE = (
     r'(?:[^"\\\n]|(?P=dq)\\(?P=dq)\\|(?P=dq)\\(?P=dq)"|(?P=dq)\\[^\\"\n])*+'
     r'(?P=dq)"'
     r"|{single_quoted}"
-    # A bare value ends at whitespace, a delimiter or an escaped line break;
-    # ``}`` ends it only before a delimiter or closing punctuation
-    # (``{"tokens": 5}}``, ``{"tokens": 5}`.``), not inside ``PASSWORD=}-x``.
-    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?![\s,'"}\]\\`.;:)!?<>]|$))+"""
+    # A bare value ends at whitespace, a delimiter or an escaped line break.
+    r"""|\\*["']?(?:[^ \n\t,'"\\]|\\\\|\\(?![nrt"'\\]))+"""
     r")"
 )
 _UPPER_SECRET_KEY = r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
@@ -111,16 +109,22 @@ _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
 _JSON_CONTAINER_START_RE = re.compile(r"[\[{]+(?:true|false|null|-?\d[\d.eE+-]*)?[\]}]*")
 
 
+# Closing braces after a JSON scalar (``{"input_tokens": 5}`.``), not value text.
+_JSON_SCALAR_TAIL_RE = re.compile(r"(?:[}\]]+(?:[^A-Za-z0-9_].*)?)?", re.DOTALL)
+
+
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
+    head, brace, rest = value.partition("}")
+    scalar = head if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
     # JSON literals and containers after a quoted key (``"token_usage": null``)
     # carry no secret themselves; nested keys are scanned after the opener.
     if match.group("key_quote") and (
-        value in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value)
+        scalar in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value)
     ):
         return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
-    if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(value):
+    if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(scalar):
         return match.group(0)
     return "<redacted:secret>"
 
@@ -134,12 +138,16 @@ def _redact_secret_assignments(text: str, pattern: re.Pattern, escaped_pattern: 
     for pat in patterns:
         # A bare value can swallow the key of a following quoted assignment
         # (``A_TOKEN=x&&B_PASSWORD='y'``); that key ends the value, so resume
-        # in the value's tail to count the next span (bounded, so linear).
+        # in a bare value's tail to count the next span (bounded, so linear).
+        # Quoted values end at their own closing quote and are skipped whole.
         match = pat.search(text)
         while match:
             if _redact_secret_assignment(match) != match.group(0):
                 spans.append(match.span())
-            match = pat.search(text, max(match.start("value"), match.end() - _SWALLOWED_KEY_WINDOW))
+            resume = match.end()
+            if match.group("value")[-1] not in "\"'":
+                resume = max(match.start("value"), resume - _SWALLOWED_KEY_WINDOW)
+            match = pat.search(text, resume)
     spans.sort()
     parts = []
     pos = 0
