@@ -67,28 +67,6 @@ def build_default_provider_source_contracts() -> list[ProviderSourceContract]:
     return contracts
 
 
-def provider_source_contract_from_record(record: dict) -> ProviderSourceContract:
-    return ProviderSourceContract(
-        contract_id=record["contract_id"],
-        provider=record["provider"],
-        provider_version=record["provider_version"],
-        installed_version_evidence=record.get("installed_version_evidence") or _default_installed_version_evidence(record),
-        hook_event=record.get("hook_event", ""),
-        source_locator_field=record.get("source_locator_field", ""),
-        parser_version=record.get("parser_version", ""),
-        native_parser_status=record.get("native_parser_status") or _default_native_parser_status(record),
-        privacy_redaction_status=record.get("privacy_redaction_status") or _default_privacy_redaction_status(record),
-        verification_status=record["verification_status"],
-        source_status=record["source_status"],
-        hook_install_status=record["hook_install_status"],
-        rollback_state=record.get("rollback_state") or _default_rollback_state(record),
-        evidence_hash=record["evidence_hash"],
-        redacted_evidence_ref=record.get("redacted_evidence_ref") or "docs/live/2026-05-13-provider-source-smoke-execution-results.md",
-        raw_prompt_policy=record.get("raw_prompt_policy", ""),
-        unsupported_reason=record.get("unsupported_reason", ""),
-    )
-
-
 def _evidence_hash(payload: dict) -> str:
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
@@ -320,35 +298,3 @@ def _omp_contract() -> ProviderSourceContract:
             "source contract not yet operator-verified for hook install."
         ),
     )
-
-
-def _default_installed_version_evidence(record: dict) -> str:
-    provider = record.get("provider", "")
-    version = record.get("provider_version", "")
-    if provider == "claude":
-        return f"2026-05-13_source_locator_smoke:claude-code {version}"
-    if provider == "codex":
-        return f"2026-05-13_source_locator_smoke:{version}"
-    if provider == "antigravity":
-        return "pending_probe"
-    return f"2026-05-13_source_locator_smoke:{provider} {version}"
-
-
-def _default_native_parser_status(record: dict) -> str:
-    if record.get("provider") == "claude" and record.get("parser_version") == "provider-transcript-parser.v1":
-        return "native_parser_verified_claude_jsonl"
-    if record.get("hook_install_status") == "blocked_native_parser_unverified":
-        return "blocked_native_parser_unverified"
-    return "native_parser_unclassified"
-
-
-def _default_privacy_redaction_status(record: dict) -> str:
-    if record.get("verification_status") == "source_locator_verified_current_smoke":
-        return "privacy_redaction_verified_locator_only"
-    return "privacy_redaction_unverified"
-
-
-def _default_rollback_state(record: dict) -> str:
-    if record.get("hook_install_status") in {"deferred_not_installed", "blocked_native_parser_unverified"}:
-        return "not_installed_no_runtime_rollback_needed"
-    return "rollback_plan_required_before_mutation"
