@@ -32,16 +32,23 @@ ACCESS_TOKEN_TERM_RE = re.compile(r"\baccess[_-]?token[A-Za-z0-9_-]*\b|\btoken\b
 # Transcripts are JSONL, so a quoted secret is often JSON-escaped (``\\"``)
 # once or more. Opening/closing quotes may carry any number of backslashes,
 # and a quoted key (``"OPENAI_API_KEY": ...``) may sit before the separator.
-_SECRET_KEY_SEPARATOR = r"""(?:\\*["'])?\s*[:=]\s*"""
-# A quoted value closes on a quote carrying the same backslash run as the
-# opening one, so escaped quotes inside the value do not end it early.
+_SECRET_KEY_SEPARATOR = r"""(?P<key_quote>\\*["'])?\s*[:=]\s*"""
+# A double-quoted value opened with N backslashes closes on the next quote with
+# exactly N backslashes; escapes at that nesting level (an escaped backslash,
+# an escaped quote, ``\n``) are consumed as single units.
 _SECRET_VALUE = (
-    r'''((?P<dq>\\*)"(?:[^"\\\n]|\\.)*?(?<!\\)(?P=dq)"'''
-    r"""|(?P<sq>\\*)'(?:[^'\\\n]|\\.)*?(?<!\\)(?P=sq)'"""
-    r"""|\\*["']?(?![{\[])[^ \n\t,'"}]+)"""
+    r"(?P<value>"
+    r'(?P<dq>\\*)"'
+    r'(?:[^"\\\n]|(?P=dq)\\(?P=dq)\\|(?P=dq)\\(?P=dq)"|(?P=dq)\\[^\\"\n])*+'
+    r'(?P=dq)"'
+    r"|'[^'\n]*'"
+    # A bare value ends at whitespace, a delimiter or an escaped line break,
+    # and is not a JSON object/array opener (``"token_usage": {"input": 1}``).
+    r"""|\\*["']?(?![{\[](?:[\s"'{}\[\]\d-]|\\))(?:[^ \n\t,'"}\\]|\\++(?![nrt"']))+"""
+    r")"
 )
 SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(?:export\s+)?([A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
+    r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
     + _SECRET_KEY_SEPARATOR
     + _SECRET_VALUE,
     re.IGNORECASE,
@@ -62,7 +69,7 @@ AUTH_HEADER_RE = re.compile(
 # ``://<redacted:secret>@`` written by this module is not a credential URL.
 CREDENTIAL_URL_RE = re.compile(r"://[^/\s:@<]+:[^@\s/<]+@")
 LOWER_SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b([A-Za-z0-9_]*?(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*)\b"
+    r"\b(?P<key>[A-Za-z0-9_]*?(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*)\b"
     + _SECRET_KEY_SEPARATOR
     + _SECRET_VALUE,
     re.IGNORECASE,
@@ -73,14 +80,14 @@ SPACED_SECRET_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 # Well-known credential formats that are secret regardless of the key name.
-_PEM_LINE_BREAK = r"(?:\s|\\+[nrt])+"
+# PEM body lines follow a real or JSON-escaped line break, never a plain space,
+# so prose that follows a quoted BEGIN marker on the same line is kept.
+_PEM_LINE_BREAK = r"(?:[ \t]*(?:\r?\n|\\+[rn])[ \t]*)+"
 PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----"
     r"(?:[\s\S]{0,20000}?-----END[A-Z0-9 ]*PRIVATE KEY-----"
-    # Truncated block: only consume base64 body lines, not following prose.
     rf"|(?:{_PEM_LINE_BREAK}[A-Za-z-]+: [^\n\\]*)*"
-    rf"(?:{_PEM_LINE_BREAK}[A-Za-z0-9+/=]{{40,}})+"
-    rf"(?:{_PEM_LINE_BREAK}[A-Za-z0-9+/=]+=*)?)?"
+    rf"(?:{_PEM_LINE_BREAK}[A-Za-z0-9+/=]+)*)"
 )
 SECRET_TOKEN_FORMAT_RES = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
@@ -96,11 +103,12 @@ _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
 
 
 def _redact_secret_assignment(match: re.Match) -> str:
-    value = match.group(2)
-    if value in _JSON_LITERAL_VALUES:
+    value = match.group("value")
+    # JSON literals after a quoted key (``"token_usage": null``) carry no secret.
+    if match.group("key_quote") and value in _JSON_LITERAL_VALUES:
         return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
-    if match.group(1).lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(value):
+    if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(value):
         return match.group(0)
     return "<redacted:secret>"
 

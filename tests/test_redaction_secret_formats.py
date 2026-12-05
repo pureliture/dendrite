@@ -172,3 +172,42 @@ def test_pem_begin_marker_in_prose_keeps_following_text():
 
     assert "marker starts the block and is followed by base64" in redacted
     assert "PRIVATE KEY" not in redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"password": "a b " + SHORT_VALUE + "\\"}),
+        json.dumps({"c": json.dumps({"password": "a b " + SHORT_VALUE + "\\"})}),
+        json.dumps({"c": "PASSWORD={" + SHORT_VALUE + "}"}),
+        "PASSWORD=[" + SHORT_VALUE,
+    ],
+)
+def test_values_ending_in_backslash_or_starting_with_bracket_are_redacted(text):
+    _assert_redacted(redact_public_ingress_text(text), SHORT_VALUE)
+
+
+@pytest.mark.parametrize("literal", ["true", "false", "null"])
+def test_env_style_literal_passwords_are_redacted(literal):
+    redacted = redact_public_ingress_text(f"DB_PASSWORD={literal} next")
+
+    assert redacted == "<redacted:secret> next"
+
+
+def test_bare_value_stops_at_json_escaped_line_break():
+    line = json.dumps({"content": "PASSWORD=" + SHORT_VALUE + "\nDEBUG=true\nPORT=8080"})
+
+    redacted = redact_public_ingress_text(line)
+
+    _assert_redacted(redacted, SHORT_VALUE)
+    assert "DEBUG=true" in redacted
+    assert "PORT=8080" in redacted
+
+
+def test_truncated_pem_with_short_first_body_line_is_redacted():
+    fragment = "MIIEvQIBADANBgkqhk"
+    for text in (
+        "-----BEGIN PRIVATE KEY-----\n" + fragment,
+        json.dumps({"c": "-----BEGIN PRIVATE KEY-----\n" + fragment}),
+    ):
+        _assert_redacted(redact_public_ingress_text(text), fragment)
