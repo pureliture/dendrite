@@ -339,3 +339,21 @@ def test_json_containers_followed_by_markup_are_preserved():
     text = 'see `{"secret_ids": [1, 2]}` and <code>{"token_ids": []}</code>'
 
     assert redact_public_ingress_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"DB_PASSWORD"=[1]-' + SHORT_VALUE + " next",
+        '"DB_PASSWORD"=null' + " next",
+        '"password": [1]-' + SHORT_VALUE + " next",
+        '"password": [1]</b>' + SHORT_VALUE + " next",
+    ],
+)
+def test_container_or_literal_lookalike_secret_is_redacted(text):
+    assert redact_public_ingress_text(text) == '"<redacted:secret> next'
+
+
+@pytest.mark.parametrize("text", ["{input_tokens:5}", "const u = {input_tokens:5};", "{input_tokens:5}</code>"])
+def test_compact_javascript_token_counts_are_preserved(text):
+    assert redact_public_ingress_text(text) == text

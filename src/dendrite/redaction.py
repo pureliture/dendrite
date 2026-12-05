@@ -32,7 +32,7 @@ ACCESS_TOKEN_TERM_RE = re.compile(r"\baccess[_-]?token[A-Za-z0-9_-]*\b|\btoken\b
 # Transcripts are JSONL, so a quoted secret is often JSON-escaped (``\\"``)
 # once or more. Opening/closing quotes may carry any number of backslashes,
 # and a quoted key (``"OPENAI_API_KEY": ...``) may sit before the separator.
-_SECRET_KEY_SEPARATOR = r"""(?P<key_quote>\\*["'])?\s*[:=]\s*"""
+_SECRET_KEY_SEPARATOR = r"""(?P<key_quote>\\*["'])?\s*(?P<sep>[:=])\s*"""
 # A double-quoted value opened with N backslashes closes on the next quote with
 # exactly N backslashes; escapes at that nesting level (an escaped backslash,
 # an escaped quote, ``\n``) are consumed as single units.
@@ -105,29 +105,30 @@ SECRET_TOKEN_FORMAT_RES = (
 )
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
+# Closing brackets plus trailing punctuation or closing tags (``}`.``,
+# ``]</code>``): structure after a JSON value, never secret text.
+_JSON_CLOSE = r"[\]}]+(?:[`.;:!?)\]}>]|</[A-Za-z][A-Za-z0-9-]*>)*"
 # Start of a JSON object/array value (``"token_usage": {"input": 1}``), maybe
-# closed and followed by markup (``"ids": []</code>``).
+# closed (``"ids": []</code>``).
 _JSON_CONTAINER_START_RE = re.compile(
-    r"[\[{]+(?:true|false|null|-?\d[\d.eE+-]*)?(?:[\]}]+(?:[^A-Za-z0-9_].*)?)?", re.DOTALL
+    rf"[\[{{]+(?:true|false|null|-?\d[\d.eE+-]*)?(?:{_JSON_CLOSE})?"
 )
-
-
-# Closing braces after a JSON scalar (``{"input_tokens": 5}`.``), not value text.
-_JSON_SCALAR_TAIL_RE = re.compile(r"(?:[}\]]+(?:[^A-Za-z0-9_].*)?)?", re.DOTALL)
+_JSON_SCALAR_TAIL_RE = re.compile(rf"(?:{_JSON_CLOSE})?")
 
 
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
-    scalar = value
-    # Only a quoted key marks JSON: there literals and containers
-    # (``"token_usage": null``) carry no secret themselves, and closing braces
-    # after a scalar are structure. Nested keys are scanned after the opener.
-    if match.group("key_quote"):
-        head, brace, rest = value.partition("}")
-        if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest):
-            scalar = head
-        if scalar in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value):
-            return match.group(0)
+    head, brace, rest = value.partition("}")
+    scalar = head if _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
+    # Only a quoted key with ``:`` marks JSON: there literals and containers
+    # (``"token_usage": null``) carry no secret themselves; nested keys are
+    # scanned after the opener.
+    if (
+        match.group("key_quote")
+        and match.group("sep") == ":"
+        and (scalar in _JSON_LITERAL_VALUES or _JSON_CONTAINER_START_RE.fullmatch(value))
+    ):
+        return match.group(0)
     # ``"input_tokens": 123`` is a usage counter, not a credential.
     if match.group("key").lower().endswith("tokens") and _TOKEN_COUNT_VALUE_RE.fullmatch(scalar):
         return match.group(0)
