@@ -36,25 +36,32 @@ _SECRET_KEY_SEPARATOR = r"""(?P<key_quote>\\*["'])?\s*[:=]\s*"""
 # A double-quoted value opened with N backslashes closes on the next quote with
 # exactly N backslashes; escapes at that nesting level (an escaped backslash,
 # an escaped quote, ``\n``) are consumed as single units.
+_SHELL_SINGLE_QUOTED = r"'[^'\n]*'"
+_ESCAPED_SINGLE_QUOTED = r"'(?:[^'\\\n]|\\[^\n])*+'"
 _SECRET_VALUE = (
     r"(?P<value>"
     r'(?P<dq>\\*)"'
     r'(?:[^"\\\n]|(?P=dq)\\(?P=dq)\\|(?P=dq)\\(?P=dq)"|(?P=dq)\\[^\\"\n])*+'
     r'(?P=dq)"'
-    # ``\'`` is an escaped quote unless a delimiter follows it; then the
-    # backslash ends a shell-style value (``A='x\' B='y'``).
-    r"|'(?:[^'\\\n]|\\[^'\n]|\\'(?![\s,;)}\]]|\\[nrt]|$)|\\(?='))*+'"
+    r"|{single_quoted}"
     # A bare value ends at whitespace, a delimiter or an escaped line break;
-    # ``}`` ends it only when the object closes (``{"tokens": 5}}``).
-    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?=[^\s,'"}\]\\]))+"""
+    # ``}`` ends it unless more value text follows (``PASSWORD={1}abc``).
+    r"""|\\*["']?(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\])|}(?=[A-Za-z0-9_]))+"""
     r")"
 )
-SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
-    + _SECRET_KEY_SEPARATOR
-    + _SECRET_VALUE,
-    re.IGNORECASE,
-)
+_UPPER_SECRET_KEY = r"\b(?:export\s+)?(?P<key>[A-Z0-9_]*(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD)[A-Z0-9_]*)\b"
+_LOWER_SECRET_KEY = r"\b(?P<key>[A-Za-z0-9_]*?(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*)\b"
+
+
+def _secret_assignment_re(key: str, single_quoted: str) -> re.Pattern:
+    value = _SECRET_VALUE.replace("{single_quoted}", single_quoted)
+    return re.compile(key + _SECRET_KEY_SEPARATOR + value, re.IGNORECASE)
+
+
+# Whether ``\'`` escapes a single quote depends on the source (shell vs dotenv,
+# Python, JS), so both readings are matched and their redactions are merged.
+SECRET_ASSIGNMENT_RE = _secret_assignment_re(_UPPER_SECRET_KEY, _SHELL_SINGLE_QUOTED)
+SECRET_ASSIGNMENT_ESCAPED_RE = _secret_assignment_re(_UPPER_SECRET_KEY, _ESCAPED_SINGLE_QUOTED)
 BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9][A-Za-z0-9._-]{8,}", re.IGNORECASE)
 PUBLIC_BEARER_RE = re.compile(r"\bBearer\b\s*[^\s]*", re.IGNORECASE)
 BASIC_AUTH_RE = re.compile(r"Basic\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE)
@@ -70,12 +77,8 @@ AUTH_HEADER_RE = re.compile(
 # ``<`` is excluded from both user-info slots so the redaction placeholder
 # ``://<redacted:secret>@`` written by this module is not a credential URL.
 CREDENTIAL_URL_RE = re.compile(r"://[^/\s:@<]+:[^@\s/<]+@")
-LOWER_SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(?P<key>[A-Za-z0-9_]*?(?:password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*)\b"
-    + _SECRET_KEY_SEPARATOR
-    + _SECRET_VALUE,
-    re.IGNORECASE,
-)
+LOWER_SECRET_ASSIGNMENT_RE = _secret_assignment_re(_LOWER_SECRET_KEY, _SHELL_SINGLE_QUOTED)
+LOWER_SECRET_ASSIGNMENT_ESCAPED_RE = _secret_assignment_re(_LOWER_SECRET_KEY, _ESCAPED_SINGLE_QUOTED)
 SPACED_SECRET_VALUE_RE = re.compile(
     r"\b[A-Za-z0-9_]*?(?:access[_-]?token|api[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*"
     r"""["'\\:=\s]{1,8}[A-Za-z0-9._/+\-]{20,}""",
@@ -104,7 +107,7 @@ SECRET_TOKEN_FORMAT_RES = (
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
 # Start of a JSON object/array value (``"token_usage": {"input": 1}``).
-_JSON_CONTAINER_START_RE = re.compile(r"[\[{](?:true|false|null|-?\d[\d.eE+-]*)?[\]}]?")
+_JSON_CONTAINER_START_RE = re.compile(r"[\[{]+(?:true|false|null|-?\d[\d.eE+-]*)?[\]}]*")
 
 
 def _redact_secret_assignment(match: re.Match) -> str:
@@ -121,6 +124,27 @@ def _redact_secret_assignment(match: re.Match) -> str:
     return "<redacted:secret>"
 
 
+def _redact_secret_assignments(text: str, pattern: re.Pattern, escaped_pattern: re.Pattern) -> str:
+    patterns = (pattern, escaped_pattern) if "\\'" in text else (pattern,)
+    spans = sorted(
+        match.span()
+        for pat in patterns
+        for match in pat.finditer(text)
+        if _redact_secret_assignment(match) != match.group(0)
+    )
+    parts = []
+    pos = 0
+    for start, end in spans:
+        if start > pos:
+            parts.append(text[pos:start])
+            parts.append("<redacted:secret>")
+        elif not parts:
+            parts.append("<redacted:secret>")
+        pos = max(pos, end)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _redact_secret_formats(text: str) -> str:
     redacted = PRIVATE_KEY_BLOCK_RE.sub("<redacted:secret>", text)
     for pat in SECRET_TOKEN_FORMAT_RES:
@@ -135,7 +159,7 @@ def redact_text(text: str, *, private_path_patterns=None) -> str:
         redacted = pat.sub("<redacted:private-path>", redacted)
     redacted = _redact_secret_formats(redacted)
     redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
-    redacted = SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
+    redacted = _redact_secret_assignments(redacted, SECRET_ASSIGNMENT_RE, SECRET_ASSIGNMENT_ESCAPED_RE)
     return redacted
 
 
@@ -151,8 +175,8 @@ def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
     redacted = AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
     redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
     redacted = BASIC_AUTH_RE.sub("Basic <redacted:secret>", redacted)
-    redacted = SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
-    redacted = LOWER_SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, redacted)
+    redacted = _redact_secret_assignments(redacted, SECRET_ASSIGNMENT_RE, SECRET_ASSIGNMENT_ESCAPED_RE)
+    redacted = _redact_secret_assignments(redacted, LOWER_SECRET_ASSIGNMENT_RE, LOWER_SECRET_ASSIGNMENT_ESCAPED_RE)
     redacted = SPACED_SECRET_VALUE_RE.sub("<redacted:secret>", redacted)
     return redacted
 

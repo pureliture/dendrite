@@ -263,3 +263,22 @@ def test_shell_single_quoted_value_ending_in_backslash_keeps_next_assignment_red
     redacted = redact_public_ingress_text("A_PASSWORD='ab\\' B_TOKEN='" + SHORT_VALUE + "'")
 
     _assert_redacted(redacted, SHORT_VALUE)
+
+
+@pytest.mark.parametrize("tail", [" cd", ", cd", "cd"])
+def test_dotenv_single_quoted_value_with_escaped_quote_is_fully_redacted(tail):
+    redacted = redact_public_ingress_text("PASSWORD='ab\\'" + tail + SHORT_VALUE + "' next")
+
+    assert redacted == "<redacted:secret> next"
+
+
+def test_nested_json_containers_under_token_keys_are_preserved():
+    line = json.dumps({"token_list": [{"a": 1}], "token_grid": [[1, 2], [3]]})
+
+    assert redact_public_ingress_text(line) == line
+
+
+def test_token_counter_before_inline_punctuation_is_preserved():
+    text = 'see `{"input_tokens": 5}`. and {"input_tokens": 7}.'
+
+    assert redact_public_ingress_text(text) == text
