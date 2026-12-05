@@ -381,3 +381,16 @@ def test_yaml_values_with_brace_tail_are_redacted(text):
 )
 def test_object_member_token_counts_are_preserved(text):
     assert redact_public_ingress_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{\n  "a": 1,\n  "input_tokens": 5}',
+        '{\n' + ' ' * 40 + '"input_tokens": 5}',
+        '{\\n  \\"a\\": 1,\\n  \\"input_tokens\\": 5}',
+        '{\r\n  "token_usage": null}',
+    ],
+)
+def test_pretty_printed_last_member_keeps_closing_brace(text):
+    assert redact_public_ingress_text(text) == text

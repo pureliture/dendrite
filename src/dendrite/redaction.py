@@ -116,13 +116,18 @@ _JSON_CONTAINER_START_RE = re.compile(
 _JSON_SCALAR_TAIL_RE = re.compile(rf"(?:{_JSON_CLOSE})?")
 
 
+# ``{`` or ``,`` then whitespace, quotes or JSON-escaped line breaks up to a key.
+_OBJECT_MEMBER_PREFIX_RE = re.compile(r"""[{,](?:[\s"']|\\[nrt]?)*\Z""")
+
+
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
     head, brace, rest = value.partition("}")
     # Closing braces end a value only for an object member (``{key: 1}``,
     # ``, "key": 1}``), not ``KEY=1}`` or a YAML line ``key: 1}``.
-    before = match.string[max(0, match.start() - 16) : match.start()].rstrip(" \t\\\"'")
-    is_object_value = match.group("sep") == ":" and before[-1:] in ("{", ",")
+    is_object_value = match.group("sep") == ":" and bool(
+        _OBJECT_MEMBER_PREFIX_RE.search(match.string, max(0, match.start() - 256), match.start())
+    )
     scalar = head if is_object_value and _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
     # Only a quoted key with ``:`` marks JSON: there literals and containers
     # (``"token_usage": null``) carry no secret themselves; nested keys are
