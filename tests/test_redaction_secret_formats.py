@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -211,3 +212,41 @@ def test_truncated_pem_with_short_first_body_line_is_redacted():
         json.dumps({"c": "-----BEGIN PRIVATE KEY-----\n" + fragment}),
     ):
         _assert_redacted(redact_public_ingress_text(text), fragment)
+
+
+def test_bare_value_with_literal_backslash_before_n_is_fully_redacted():
+    line = json.dumps({"c": "PASSWORD=ab\\n" + SHORT_VALUE + " next"})
+
+    redacted = redact_public_ingress_text(line)
+
+    _assert_redacted(redacted, SHORT_VALUE)
+    assert "next" in redacted
+
+
+def test_single_quoted_value_with_escaped_quote_is_fully_redacted():
+    redacted = redact_public_ingress_text("password = 'ab\\'" + SHORT_VALUE + "' next")
+
+    assert redacted == "<redacted:secret> next"
+
+
+def test_truncated_pem_with_tab_indented_body_is_redacted():
+    fragment = "MIIEvQIBADANBgkqhk"
+    line = json.dumps({"c": "-----BEGIN PRIVATE KEY-----\n\t" + fragment})
+
+    _assert_redacted(redact_public_ingress_text(line), fragment)
+
+
+def test_pem_marker_followed_by_blank_indented_lines_is_linear():
+    for text in (
+        "-----BEGIN PRIVATE KEY-----" + "\n   " * 5000 + "\n: tail",
+        json.dumps({"c": "-----BEGIN PRIVATE KEY-----" + "\n \t " * 5000 + "\n: tail"}),
+    ):
+        started = time.perf_counter()
+        redact_public_ingress_text(text)
+        assert time.perf_counter() - started < 2
+
+
+def test_json_literal_arrays_under_secret_keys_are_preserved():
+    line = json.dumps({"secrets_enabled": [True, False], "token_flags": [None, 1]})
+
+    assert redact_public_ingress_text(line) == line

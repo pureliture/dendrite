@@ -41,10 +41,11 @@ _SECRET_VALUE = (
     r'(?P<dq>\\*)"'
     r'(?:[^"\\\n]|(?P=dq)\\(?P=dq)\\|(?P=dq)\\(?P=dq)"|(?P=dq)\\[^\\"\n])*+'
     r'(?P=dq)"'
-    r"|'[^'\n]*'"
+    r"|'(?:[^'\\\n]|\\[^\n])*+'"
     # A bare value ends at whitespace, a delimiter or an escaped line break,
     # and is not a JSON object/array opener (``"token_usage": {"input": 1}``).
-    r"""|\\*["']?(?![{\[](?:[\s"'{}\[\]\d-]|\\))(?:[^ \n\t,'"}\\]|\\++(?![nrt"']))+"""
+    r"""|\\*["']?(?![{\[](?:[\s"'{}\[\]\d-]|\\|(?:true|false|null)\b))"""
+    r"""(?:[^ \n\t,'"}\\]|\\\\|\\(?![nrt"'\\]))+"""
     r")"
 )
 SECRET_ASSIGNMENT_RE = re.compile(
@@ -82,7 +83,8 @@ SPACED_SECRET_VALUE_RE = re.compile(
 # Well-known credential formats that are secret regardless of the key name.
 # PEM body lines follow a real or JSON-escaped line break, never a plain space,
 # so prose that follows a quoted BEGIN marker on the same line is kept.
-_PEM_LINE_BREAK = r"(?:[ \t]*(?:\r?\n|\\+[rn])[ \t]*)+"
+_PEM_INDENT = r"(?:[ \t]|\\+t)*+"
+_PEM_LINE_BREAK = rf"{_PEM_INDENT}(?:(?:\r?\n|\\+[rn]){_PEM_INDENT})++"
 PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----"
     r"(?:[\s\S]{0,20000}?-----END[A-Z0-9 ]*PRIVATE KEY-----"
