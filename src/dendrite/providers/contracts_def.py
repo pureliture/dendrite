@@ -1,4 +1,4 @@
-"""Source contract definition (ProviderSourceContract + 8 contracts)."""
+"""Source contract definition (ProviderSourceContract + default contracts)."""
 from __future__ import annotations
 
 import hashlib
@@ -62,6 +62,8 @@ def build_default_provider_source_contracts() -> list[ProviderSourceContract]:
     ]
     if "omp" in set(supported_names()):
         contracts.append(_omp_contract())
+    if "devin" in set(supported_names()):
+        contracts.append(_devin_contract())
     return contracts
 
 
@@ -257,6 +259,38 @@ def _opencode_contract() -> ProviderSourceContract:
             "live session.idle plugin provides sessionID. dendrite reads that store "
             "read-only via a source adapter and ships a conversation_chunk. "
             "source contract not yet operator-verified for hook install."
+        ),
+    )
+
+
+def _devin_contract() -> ProviderSourceContract:
+    return ProviderSourceContract(
+        contract_id="devin-stop-sessions-db.v1",
+        provider="devin",
+        provider_version="devin-cli 3000.16.16",
+        installed_version_evidence="2026-12-05_native_stop_smoke:devin-cli 3000.16.16",
+        hook_event="Stop",
+        source_locator_field="trusted_sessions_db",
+        parser_version="provider-transcript-parser.v1",
+        native_parser_status="native_parser_verified_devin_sqlite",
+        privacy_redaction_status="privacy_redaction_verified_locator_only",
+        verification_status="source_locator_verified_current_smoke",
+        source_status="source_locator_verified",
+        hook_install_status="deferred_not_installed",
+        rollback_state="not_installed_no_runtime_rollback_needed",
+        evidence_hash=_evidence_hash({
+            "provider": "devin", "provider_version": "devin-cli 3000.16.16", "hook_event": "Stop",
+            "source_locator_field": "trusted_sessions_db",
+        }),
+        redacted_evidence_ref="docs/DEVIN_PROVIDER.md",
+        raw_prompt_policy="locator_only_not_transcript_content",
+        unsupported_reason=(
+            "local Devin CLI stores session history in a trusted SQLite sessions.db "
+            "under XDG data storage or an absolute DEVIN_SESSIONS_DIR override. "
+            "dendrite accepts only Stop hook stdin tokens, resolves the store without "
+            "stdin path authority, reads it read-only through a source adapter, and "
+            "ships a conversation_chunk. Phase 1 covers Stop capture of the active "
+            "main chain only; migration/backfill stays unsupported."
         ),
     )
 

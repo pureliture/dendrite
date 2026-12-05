@@ -55,7 +55,7 @@ provider/capture 지침 중 **client 책임만** 가져온다. server/brain/GC �
 
 Owned here:
 
-- provider hook payload normalization (claude · codex · gemini · antigravity · hermes · grok · opencode)
+- provider hook payload normalization (claude · codex · gemini · antigravity · hermes · grok · opencode · omp · devin)
 - locator-only local capture/spool/outbox
 - bounded thin shipper enqueue to `POST 18080`
 - public/redacted enqueue payload contract
@@ -198,12 +198,13 @@ provider 소스 읽기는 **source adapter 인터페이스 1개**로 통합된�
 텍스트 adapter를, `hermes`는 profile별 SQLite store(`~/.hermes/state.db`,
 `~/.hermes/profiles/<profile>/state.db`)를 **read-only**로 읽는 adapter를,
 `opencode`는 단일 SQLite store(`~/.local/share/opencode/opencode.db`)를 **read-only**로
-읽는 adapter를 쓴다. 셋 다 동일한
+읽는 adapter를 쓴다. `devin`은 stdin path 없이 trusted `sessions.db`만 다시 검증해
+**read-only**로 읽는다. 넷 다 동일한
 `conversation_chunk`로 ship되어 `neurons`가 그대로 수용한다. Hermes는 같은 `provider=hermes`
 아래에서도 `hermes_profile`, `agent_id`, `session_id_hash`를 profile별로 분리한다.
 session-memory build/GC/backend write는 dendrite가 아니라 `neurons` 책임이다.
 자세한 enable 방법·안전 경계·샘플 설정은 [`docs/HERMES_PROVIDER.md`](docs/HERMES_PROVIDER.md),
-[`docs/OPENCODE_PROVIDER.md`](docs/OPENCODE_PROVIDER.md).
+[`docs/OPENCODE_PROVIDER.md`](docs/OPENCODE_PROVIDER.md), [`docs/DEVIN_PROVIDER.md`](docs/DEVIN_PROVIDER.md).
 
 <br/>
 

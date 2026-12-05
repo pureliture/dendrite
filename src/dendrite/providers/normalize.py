@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from ..hermes_profiles import (
 from ..redaction import redact_text_v2
 from .locators import (
     provider_session_id,
+    resolve_devin_session_locator,
     resolve_grok_session_locator,
     resolve_hermes_session_locator,
     resolve_opencode_session_locator,
@@ -48,6 +50,7 @@ PROJECT_SOURCE_PATH_KEYS = (
     "currentWorkingDirectory", "current_working_directory",
     "workingDirectory", "working_directory",
 )
+DEVIN_OPAQUE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
 def sha256(value: str) -> str:
@@ -178,6 +181,18 @@ def resolve_project(payload: dict, fallback: str, *, provider: str = "") -> str:
     return canonicalize_project(fallback)
 
 
+def validate_devin_stop_payload(payload: dict) -> tuple[str, str]:
+    if payload.get("hook_event_name") != "Stop":
+        raise ValueError("devin capture accepts only Stop hook events")
+    session_id = payload.get("session_id")
+    prompt_id = payload.get("prompt_id")
+    if not isinstance(session_id, str) or not DEVIN_OPAQUE_TOKEN_RE.fullmatch(session_id):
+        raise ValueError("devin session_id must be a safe opaque token")
+    if not isinstance(prompt_id, str) or not DEVIN_OPAQUE_TOKEN_RE.fullmatch(prompt_id):
+        raise ValueError("devin prompt_id must be a safe opaque token")
+    return session_id, prompt_id
+
+
 def normalize_provider_capture_request(provider: str, payload: dict, *, project: str) -> dict:
     if provider not in SUPPORTED_TRANSCRIPT_PROVIDERS | SOURCE_UNPROVEN_PROVIDERS:
         raise ValueError(f"unsupported provider: {provider}")
@@ -185,20 +200,29 @@ def normalize_provider_capture_request(provider: str, payload: dict, *, project:
     if raw_fields:
         raise ValueError(f"transcript content fields are not allowed in hook payload: {', '.join(raw_fields)}")
 
-    session_id = str(payload.get("session_id") or provider_session_id(provider, payload))
-    project = resolve_project(payload, project, provider=provider)
+    devin_prompt_id = ""
+    if provider == "devin":
+        session_id, devin_prompt_id = validate_devin_stop_payload(payload)
+    else:
+        session_id = str(payload.get("session_id") or provider_session_id(provider, payload))
+    project = canonicalize_project(project) if provider == "devin" else resolve_project(payload, project, provider=provider)
     locator = extract_source_locator(provider, payload)
+    if provider == "devin" and not locator:
+        raise ValueError("devin source locator unavailable")
     hermes_profile = hermes_profile_from_payload(payload, locator=locator) if provider == "hermes" else ""
     agent_id = hermes_agent_id(hermes_profile) if provider == "hermes" else f"{provider}-transcript-capture"
     locator_hash = sha256(locator) if locator else ""
-    locator_version_hash = source_locator_version_hash(locator)
+    locator_version_hash = (
+        sha256(f"devin-stop:{devin_prompt_id}") if provider == "devin"
+        else source_locator_version_hash(locator)
+    )
     source_status = "source_unproven" if provider in SOURCE_UNPROVEN_PROVIDERS else "source_locator_private_spool_only"
     event_type = capture_event_type(provider, payload)
     identity = ":".join([
         provider, event_type, hermes_profile, session_id or locator_hash,
         locator_hash, locator_version_hash,
     ])
-    observed_at = str(payload.get("observed_at") or payload.get("timestamp") or now_iso())
+    observed_at = now_iso() if provider == "devin" else str(payload.get("observed_at") or payload.get("timestamp") or now_iso())
     request_id = "req_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     session_hash_seed = (
         hermes_session_hash_seed(session_id, hermes_profile) if provider == "hermes"
@@ -249,6 +273,12 @@ def normalize_provider_capture_request(provider: str, payload: dict, *, project:
 
 def extract_source_locator(provider: str, payload: dict) -> str:
     if provider in SOURCE_UNPROVEN_PROVIDERS:
+        return ""
+    if provider == "devin":
+        locator = resolve_devin_session_locator()
+        if locator:
+            validate_locator_value(locator)
+            return locator
         return ""
     if provider in {"hermes", "grok", "opencode", "omp"}:
         if provider == "hermes":
@@ -305,6 +335,8 @@ def validate_locator_value(value: str) -> None:
 
 def capture_event_type(provider: str, payload: dict) -> str:
     hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+    if provider == "devin" and hook_event_name == "Stop":
+        return "session_end"
     if provider == "gemini" and hook_event_name == "SessionEnd":
         return "session_end"
     if provider == "codex" and hook_event_name == "Stop":

@@ -16,6 +16,63 @@ def _existing_non_symlink_store(candidate: Path) -> str:
     return ""
 
 
+def _devin_sessions_dir_and_anchor() -> tuple[Path, Path]:
+    override = os.environ.get("DEVIN_SESSIONS_DIR") or ""
+    if override:
+        sessions_dir = Path(override)
+        if not sessions_dir.is_absolute():
+            raise ValueError("DEVIN_SESSIONS_DIR must be an absolute path")
+        return sessions_dir / "cli", sessions_dir
+    xdg_data_home = os.environ.get("XDG_DATA_HOME") or ""
+    if xdg_data_home:
+        data_home = Path(xdg_data_home)
+        if not data_home.is_absolute():
+            raise ValueError("XDG_DATA_HOME must be an absolute path")
+    else:
+        data_home = Path.home() / ".local/share"
+    return data_home / "devin/cli", data_home
+
+
+def trusted_devin_session_db_path() -> Path:
+    sessions_dir, _ = _devin_sessions_dir_and_anchor()
+    return sessions_dir / "sessions.db"
+
+
+def validate_trusted_devin_store_path(candidate: Path) -> Path:
+    """Fail closed unless *candidate* is exactly the trusted Devin store.
+
+    Hook stdin is never a path authority for Devin.  The trusted root comes
+    only from the process environment; symlinked store parents below that
+    root, the DB, and its WAL/SHM sidecars are all refused.
+    """
+    sessions_dir, anchor = _devin_sessions_dir_and_anchor()
+    expected = sessions_dir / "sessions.db"
+    candidate = Path(candidate)
+    if candidate != expected:
+        raise ValueError("source_policy_blocked")
+    if sessions_dir.is_symlink():
+        raise ValueError("source_policy_blocked")
+    try:
+        relative = candidate.relative_to(anchor)
+    except ValueError as exc:
+        raise ValueError("source_policy_blocked") from exc
+    current = anchor
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("source_policy_blocked")
+    for suffix in ("", "-wal", "-shm"):
+        if Path(str(candidate) + suffix).is_symlink():
+            raise ValueError("source_policy_blocked")
+    return candidate
+
+
+def resolve_devin_session_locator() -> str:
+    """Devin SQLite store path from trusted process configuration only."""
+    candidate = validate_trusted_devin_store_path(trusted_devin_session_db_path())
+    return str(candidate) if candidate.is_file() else ""
+
+
 def resolve_hermes_session_locator(payload: dict) -> str:
     """Hermes SQLite store path (read-side only, never opened here)."""
     from ..hermes_profiles import (
@@ -172,6 +229,8 @@ def _valid_session_id(session_id: str) -> bool:
 
 
 def provider_session_id(provider: str, payload: dict) -> str:
+    if provider == "devin":
+        return str(payload.get("session_id") or "")
     if provider == "antigravity":
         return str(payload.get("conversationId") or payload.get("conversation_id") or "")
     if provider == "grok":
