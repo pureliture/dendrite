@@ -1,18 +1,13 @@
 from __future__ import annotations
 
-import json
 import re
-from dataclasses import replace
 
 from .drain_utils import failure_message
 from .ingress_transport import IngressHttpTransport
-from .rag_ingress.rag_ready_document import RagReadyDocument, build_rag_ready_document
-from .redaction import redact_public_ingress_text, redact_text_v2
 
 
 INGRESS_SCHEMA_VERSION = "rag_ingress_enqueue.v1"
 INGRESS_PAYLOAD_KIND = "redacted_rag_ready_document"
-DEFAULT_TRANSCRIPT_TARGET_PROFILE = "index-transcript-memory"
 
 
 class IngressQueueClient:
@@ -75,70 +70,6 @@ def build_ingress_enqueue_request_body(
 
 def _queue_transport_kind(kind: str) -> str:
     return kind
-
-
-def build_transcript_rag_ready_document(
-    *,
-    packed,
-    source_namespace: str,
-    target_profile: str,
-    source_alias: str,
-    privacy_class: str = "private",
-) -> RagReadyDocument:
-    return build_rag_ready_document(
-        target_profile=target_profile,
-        document_kind=packed.kind,
-        source_namespace=source_namespace,
-        source_alias=source_alias,
-        privacy_class=privacy_class,
-        body=packed.body,
-        filename=packed.filename,
-        metadata=dict(packed.metadata),
-    )
-
-
-def _public_ingress_packed_document(packed):
-    return replace(
-        packed,
-        title=redact_public_ingress_text(str(packed.title)),
-        body=redact_public_ingress_text(str(packed.body)),
-        metadata={str(key): _public_ingress_metadata_value(value) for key, value in packed.metadata.items()},
-        filename=redact_public_ingress_text(str(packed.filename)),
-    )
-
-
-def _conservative_ingress_packed_document(packed):
-    return replace(
-        packed,
-        title=redact_text_v2(str(packed.title)),
-        body=redact_text_v2(str(packed.body)),
-        metadata={str(key): _conservative_metadata_value(value) for key, value in packed.metadata.items()},
-        filename=redact_text_v2(str(packed.filename)),
-    )
-
-
-def _conservative_metadata_value(value):
-    if isinstance(value, str):
-        return redact_text_v2(value)
-    if isinstance(value, dict):
-        return {str(key): _conservative_metadata_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_conservative_metadata_value(item) for item in value]
-    return value
-
-
-def _public_ingress_metadata_value(value):
-    if isinstance(value, str):
-        return redact_public_ingress_text(value)
-    if isinstance(value, dict):
-        return {str(key): _public_ingress_metadata_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_public_ingress_metadata_value(item) for item in value]
-    return value
-
-
-def _idempotency_key(provider: str, kind: str, content_hash: str) -> str:
-    return f"{provider}:{kind}:{content_hash}"
 
 
 def _string_metadata(metadata: dict) -> dict[str, str]:
