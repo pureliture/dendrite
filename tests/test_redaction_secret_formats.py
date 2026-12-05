@@ -367,3 +367,17 @@ def test_env_tokens_value_with_digits_and_brace_is_redacted(value):
 @pytest.mark.parametrize("text", ['**{"input_tokens": 5}**', '{"input_tokens": 5}\r\nnext'])
 def test_token_counts_before_markdown_or_crlf_are_preserved(text):
     assert redact_public_ingress_text(text) == text
+
+
+@pytest.mark.parametrize("text", ["api_tokens: 12345}~ next", '"password": true}~ next', "x\nmax_tokens: 7})* next"])
+def test_yaml_values_with_brace_tail_are_redacted(text):
+    assert redact_public_ingress_text(text).endswith("<redacted:secret> next")
+    assert "}" not in redact_public_ingress_text(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"a": 1, "input_tokens": 5}**', '{\\"input_tokens\\": 5}~', "{ input_tokens: 5 }", "{a: 1, input_tokens:5};"],
+)
+def test_object_member_token_counts_are_preserved(text):
+    assert redact_public_ingress_text(text) == text

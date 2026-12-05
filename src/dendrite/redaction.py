@@ -119,8 +119,10 @@ _JSON_SCALAR_TAIL_RE = re.compile(rf"(?:{_JSON_CLOSE})?")
 def _redact_secret_assignment(match: re.Match) -> str:
     value = match.group("value")
     head, brace, rest = value.partition("}")
-    # Closing braces end a value only in ``key: value`` objects, not ``KEY=1}``.
-    is_object_value = match.group("sep") == ":"
+    # Closing braces end a value only for an object member (``{key: 1}``,
+    # ``, "key": 1}``), not ``KEY=1}`` or a YAML line ``key: 1}``.
+    before = match.string[max(0, match.start() - 16) : match.start()].rstrip(" \t\\\"'")
+    is_object_value = match.group("sep") == ":" and before[-1:] in ("{", ",")
     scalar = head if is_object_value and _JSON_SCALAR_TAIL_RE.fullmatch(brace + rest) else value
     # Only a quoted key with ``:`` marks JSON: there literals and containers
     # (``"token_usage": null``) carry no secret themselves; nested keys are
