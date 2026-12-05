@@ -34,8 +34,6 @@ def looks_like_provider_storage_path(value: str) -> bool:
         return True
     if "opencode.db" in parts or ".opencode" in parts:
         return True
-    if _contains_subsequence(parts, ["opencode", "opencode.db"]):
-        return True
     return ".system_generated" in parts
 
 
