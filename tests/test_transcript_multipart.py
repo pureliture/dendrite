@@ -16,6 +16,7 @@ from dendrite.transcript_drain import drain_transcript_spool_once
 from dendrite.drain_builder import build_drain_document, build_drain_documents
 from dendrite.drain_builder import MAX_TRANSCRIPT_BODY_CHARS, adapter_for
 from dendrite.transcript_ingest import IngressQueueClient
+from dendrite.transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION
 
 
 def _request(source, provider="claude"):
@@ -231,6 +232,10 @@ def test_midpart_failure_resumes_without_resending_accepted_prefix(tmp_path):
     assert report["queued_count"] == 0
     pending = next((spool.root / "pending").glob("*.json"))
     assert json.loads(pending.read_text())["delivery"]["next_part"] == 1
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["schema_version"] == LEGACY_SNAPSHOT_SCHEMA_VERSION
+    assert "source" not in snapshot
     failed = ingress.calls[-1]
     source.write_text("completely changed conversation")
     report = drain_transcript_spool_once(
@@ -239,6 +244,7 @@ def test_midpart_failure_resumes_without_resending_accepted_prefix(tmp_path):
     assert report["queued_count"] == 1
     assert ingress.calls[2]["idempotency_key"] == failed["idempotency_key"]
     assert ingress.calls[2]["packed"] == failed["packed"]
+    assert ingress.calls[2]["source"] == failed["source"]
     assert "".join(_text(x["packed"]) for x in ingress.accepted) == original
     assert len({x["idempotency_key"] for x in ingress.accepted}) == len(ingress.accepted)
 
@@ -379,6 +385,41 @@ def test_hermes_source_is_not_truncated_before_partitioning(tmp_path):
     assert len(parts) > 1
     assert "".join(_text(p) for p in parts) == expected
     assert db.read_bytes() == before
+
+
+def test_hermes_multipart_snapshot_stays_v1_and_resumes(tmp_path):
+    db = tmp_path / "state.db"
+    text = "Hermes multipart message " * 12_000 + "TAIL"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT, timestamp TEXT)")
+        conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?)", ("multipart-session", "user", text, "2026-10-21"))
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_request(db, provider="hermes"))
+    ingress = RecordingIngress()
+
+    first = drain_transcript_spool_once(
+        capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+        max_parts_per_tick=1,
+    )
+    assert first["delivery_pending_count"] == 1
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["schema_version"] == LEGACY_SNAPSHOT_SCHEMA_VERSION
+    assert "source" not in snapshot
+
+    completed = False
+    for _ in range(8):
+        report = drain_transcript_spool_once(
+            capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+            max_parts_per_tick=2,
+        )
+        if report["queued_count"]:
+            completed = True
+            break
+    assert completed
+    assert spool.depth_counts()["acked"] == 1
+    for call in ingress.calls:
+        assert call["source"]["project"] == call["packed"].metadata["project"]
 
 
 def test_zero_budget_does_not_prepare_or_send_a_snapshot(tmp_path):

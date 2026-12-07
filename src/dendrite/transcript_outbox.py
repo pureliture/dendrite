@@ -9,7 +9,11 @@ from pathlib import Path
 from .spool import JsonFileSpool
 
 
-SNAPSHOT_SCHEMA_VERSION = "dendrite_transcript_delivery.v1"
+LEGACY_SNAPSHOT_SCHEMA_VERSION = "dendrite_transcript_delivery.v1"
+SNAPSHOT_SCHEMA_VERSION = "dendrite_transcript_delivery.v2"
+SUPPORTED_SNAPSHOT_SCHEMA_VERSIONS = frozenset(
+    {LEGACY_SNAPSHOT_SCHEMA_VERSION, SNAPSHOT_SCHEMA_VERSION}
+)
 
 
 class TranscriptOutbox:
@@ -29,23 +33,31 @@ class TranscriptOutbox:
         if not isinstance(snapshot, dict):
             raise ValueError("delivery_snapshot_invalid")
         unsigned = {k: v for k, v in snapshot.items() if k != "snapshot_hash"}
+        schema_version = snapshot.get("schema_version")
         if (
-            snapshot.get("schema_version") != SNAPSHOT_SCHEMA_VERSION
+            schema_version not in SUPPORTED_SNAPSHOT_SCHEMA_VERSIONS
             or snapshot.get("request_id") != request_id
             or not isinstance(snapshot.get("documents"), list)
             or not snapshot["documents"]
             or snapshot.get("snapshot_hash") != _snapshot_hash(unsigned)
         ):
             raise ValueError("delivery_snapshot_invalid")
+        if schema_version == SNAPSHOT_SCHEMA_VERSION and not _valid_transport_source(snapshot.get("source")):
+            raise ValueError("delivery_snapshot_invalid")
         return snapshot
 
-    def create(self, request_id: str, *, target_profile: str, documents: list[dict]) -> dict:
+    def create(self, request_id: str, *, target_profile: str, documents: list[dict], source: dict | None = None) -> dict:
         snapshot = {
-            "schema_version": SNAPSHOT_SCHEMA_VERSION,
+            "schema_version": LEGACY_SNAPSHOT_SCHEMA_VERSION,
             "request_id": request_id,
             "target_profile": target_profile,
             "documents": documents,
         }
+        if source is not None:
+            if not _valid_transport_source(source):
+                raise ValueError("delivery_snapshot_invalid")
+            snapshot["schema_version"] = SNAPSHOT_SCHEMA_VERSION
+            snapshot["source"] = dict(source)
         snapshot["snapshot_hash"] = _snapshot_hash(snapshot)
         self._spool.write_json_once(f"{request_id}.json", snapshot, subdir="snapshots")
         loaded = self.load(request_id)
@@ -58,6 +70,16 @@ class TranscriptOutbox:
         path = self._spool.find_existing(f"{request_id}.json")
         if path is not None:
             path.unlink(missing_ok=True)
+
+
+def _valid_transport_source(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("provider"), str)
+        and bool(value.get("provider"))
+        and isinstance(value.get("project"), str)
+        and all(isinstance(key, str) and isinstance(item, str) for key, item in value.items())
+    )
 
 
 def _snapshot_hash(value: dict) -> str:

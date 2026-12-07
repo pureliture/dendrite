@@ -29,6 +29,8 @@ from dendrite.source_adapters.devin import (
     read_devin_session_text,
 )
 from dendrite.transcript_drain import drain_transcript_spool_once
+from dendrite.transcript_ingest import build_ingress_enqueue_request_body
+from dendrite.transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION, SNAPSHOT_SCHEMA_VERSION
 
 PROJECT = "dendrite"
 SESSION_ID = "devin-session-001"
@@ -157,11 +159,16 @@ def _capture_request(db: Path, **updates) -> dict:
 
 
 class _RecordingIngress:
-    def __init__(self):
+    def __init__(self, *, fail_call=None):
         self.calls = []
+        self.accepted = []
+        self.fail_call = fail_call
 
-    def enqueue_document(self, *, source, packed, content_hash, target_profile, kind, idempotency_key):
-        self.calls.append({"source": source, "packed": packed, "content_hash": content_hash, "target_profile": target_profile, "kind": kind, "idempotency_key": idempotency_key})
+    def enqueue_document(self, **kwargs):
+        self.calls.append(kwargs)
+        if len(self.calls) == self.fail_call:
+            raise RuntimeError("ingress enqueue failed: unreachable")
+        self.accepted.append(kwargs)
         return {"status": "queued", "job_id": "job-devin-1"}
 
 
@@ -687,3 +694,243 @@ def test_devin_drain_keeps_fallback_label_when_directory_missing(tmp_path, monke
     request = _capture_request(db)
     doc = build_drain_document(request)
     assert doc.metadata.get("project") == PROJECT
+
+
+def _prepare_derived_devin_spool(tmp_path, monkeypatch, *, long_answer: str, repo_name: str = "brainrepo"):
+    db = _trusted_db(tmp_path, monkeypatch)
+    repo = tmp_path / "repos" / repo_name
+    (repo / ".git").mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE sessions SET working_directory = ? WHERE id = ?", (str(repo), SESSION_ID))
+    conn.execute(
+        "UPDATE message_nodes SET chat_message = ? WHERE session_id = ? AND node_id = 10",
+        (_message("assistant", long_answer), SESSION_ID),
+    )
+    conn.commit()
+    conn.close()
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    return db, repo, spool
+
+
+def _write_signed_snapshot(snapshot_path: Path, snapshot: dict) -> None:
+    snapshot = dict(snapshot)
+    snapshot.pop("snapshot_hash", None)
+    snapshot["snapshot_hash"] = "sha256:" + hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    snapshot_path.write_text(json.dumps(snapshot, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def _sync_pending_snapshot_hash(spool: TranscriptCaptureSpool) -> None:
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot_hash = json.loads(snapshot_path.read_text(encoding="utf-8"))["snapshot_hash"]
+    pending_path = next((spool.root / "pending").glob("*.json"))
+    pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    pending["delivery"]["snapshot_hash"] = snapshot_hash
+    pending_path.write_text(json.dumps(pending), encoding="utf-8")
+
+
+def _wire_fingerprint(call: dict) -> str:
+    wire = build_ingress_enqueue_request_body(**call)
+    serialized = json.dumps(wire, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _rewrite_snapshot_as_legacy_v1(snapshot_path: Path, spool: TranscriptCaptureSpool) -> None:
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    snapshot.pop("source", None)
+    snapshot["schema_version"] = LEGACY_SNAPSHOT_SCHEMA_VERSION
+    _write_signed_snapshot(snapshot_path, snapshot)
+    _sync_pending_snapshot_hash(spool)
+
+
+def test_devin_transport_source_matches_derived_project_and_is_not_rederived_on_retry(tmp_path, monkeypatch):
+    _db, repo, spool = _prepare_derived_devin_spool(
+        tmp_path,
+        monkeypatch,
+        long_answer="multipart synthetic answer " * 12_000,
+    )
+    ingress = _RecordingIngress(fail_call=2)
+
+    first = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+
+    assert first["status"] == "retry_pending"
+    assert len(ingress.calls) == 2
+    assert len(ingress.accepted) == 1
+    assert ingress.calls[0]["source"]["project"] == "brainrepo"
+    assert ingress.calls[0]["source"]["project"] != PROJECT
+    for call in ingress.calls:
+        assert call["source"]["project"] == call["packed"].metadata["project"]
+
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["schema_version"] == SNAPSHOT_SCHEMA_VERSION
+    assert snapshot["source"]["project"] == "brainrepo"
+    assert snapshot["source"] == ingress.calls[0]["source"]
+
+    moved_repo = tmp_path / "repos" / "movedrepo"
+    (moved_repo / ".git").mkdir(parents=True)
+    conn = sqlite3.connect(_db)
+    conn.execute("UPDATE sessions SET working_directory = ? WHERE id = ?", (str(moved_repo), SESSION_ID))
+    conn.commit()
+    conn.close()
+    repo.rename(tmp_path / "repos" / "renamed-away")
+
+    ingress.fail_call = None
+    from dendrite import transcript_drain as td
+
+    def fail_rebuild(_request):
+        raise AssertionError("snapshot rebuild attempted")
+
+    monkeypatch.setattr(td, "build_drain_documents", fail_rebuild)
+    completed = False
+    for _ in range(8):
+        report = drain_transcript_spool_once(
+            capture_spool=spool,
+            ingress=ingress,
+            target_profile="index-transcript-memory",
+            max_items=1,
+            max_parts_per_tick=2,
+        )
+        if report["queued_count"]:
+            completed = True
+            break
+    assert completed
+    assert spool.depth_counts()["acked"] == 1
+
+    failed_part = ingress.calls[1]
+    retried_part = ingress.calls[2]
+    assert retried_part["source"] == failed_part["source"]
+    assert retried_part["content_hash"] == failed_part["content_hash"]
+    assert retried_part["idempotency_key"] == failed_part["idempotency_key"]
+    assert retried_part["packed"].metadata == failed_part["packed"].metadata
+    assert retried_part["packed"].filename == failed_part["packed"].filename
+    assert retried_part["packed"].kind == failed_part["packed"].kind
+    assert _wire_fingerprint(retried_part) == _wire_fingerprint(failed_part)
+    for call in ingress.calls:
+        wire = build_ingress_enqueue_request_body(**call)
+        assert wire["source"]["project"] == "brainrepo"
+        assert wire["source"]["project"] == wire["payload"]["document"]["metadata"]["project"]
+    assert len({call["idempotency_key"] for call in ingress.accepted}) == len(ingress.accepted)
+
+
+def test_legacy_v1_snapshot_resume_keeps_legacy_transport_source_unchanged(tmp_path, monkeypatch):
+    _db, _repo, spool = _prepare_derived_devin_spool(
+        tmp_path,
+        monkeypatch,
+        long_answer="legacy multipart synthetic answer " * 12_000,
+    )
+    ingress = _RecordingIngress(fail_call=1)
+    first = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+    assert first["status"] == "retry_pending"
+    assert not ingress.accepted
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    _rewrite_snapshot_as_legacy_v1(snapshot_path, spool)
+    ingress.fail_call = None
+
+    completed = False
+    for _ in range(8):
+        report = drain_transcript_spool_once(
+            capture_spool=spool,
+            ingress=ingress,
+            target_profile="index-transcript-memory",
+            max_items=1,
+            max_parts_per_tick=2,
+        )
+        if report["queued_count"]:
+            completed = True
+            break
+    assert completed
+
+    for call in ingress.calls[1:]:
+        assert call["source"]["project"] == PROJECT
+        assert call["packed"].metadata["project"] == "brainrepo"
+    assert ingress.accepted == ingress.calls[1:]
+    assert len({call["idempotency_key"] for call in ingress.accepted}) == len(ingress.accepted)
+
+
+def test_devin_project_matching_fallback_stays_v1_and_resumes(tmp_path, monkeypatch):
+    _db, _repo, spool = _prepare_derived_devin_spool(
+        tmp_path,
+        monkeypatch,
+        long_answer="matching multipart synthetic answer " * 12_000,
+        repo_name=PROJECT,
+    )
+    ingress = _RecordingIngress()
+    first = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+        max_parts_per_tick=1,
+    )
+    assert first["delivery_pending_count"] == 1
+
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["schema_version"] == LEGACY_SNAPSHOT_SCHEMA_VERSION
+    assert set(snapshot) == {"schema_version", "request_id", "target_profile", "documents", "snapshot_hash"}
+
+    completed = False
+    for _ in range(8):
+        report = drain_transcript_spool_once(
+            capture_spool=spool,
+            ingress=ingress,
+            target_profile="index-transcript-memory",
+            max_items=1,
+            max_parts_per_tick=2,
+        )
+        if report["queued_count"]:
+            completed = True
+            break
+    assert completed
+    for call in ingress.calls:
+        assert call["source"]["project"] == PROJECT
+        assert call["packed"].metadata["project"] == PROJECT
+
+
+def test_v2_snapshot_transport_source_mismatch_fails_closed_before_enqueue(tmp_path, monkeypatch):
+    _db, _repo, spool = _prepare_derived_devin_spool(
+        tmp_path,
+        monkeypatch,
+        long_answer="short synthetic answer",
+    )
+    ingress = _RecordingIngress(fail_call=1)
+    first = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+    assert first["status"] == "retry_pending"
+    assert len(ingress.calls) == 1
+
+    snapshot_path = next((spool.root / "outbox/snapshots").glob("*.json"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    snapshot["source"]["project"] = PROJECT
+    _write_signed_snapshot(snapshot_path, snapshot)
+    _sync_pending_snapshot_hash(spool)
+
+    ingress.fail_call = None
+    report = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+
+    assert report["quarantined_count"] == 1
+    assert report["queued_part_count"] == 0
+    assert len(ingress.calls) == 1
+    assert spool.depth_counts()["acked"] == 0
