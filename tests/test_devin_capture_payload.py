@@ -612,19 +612,26 @@ def test_devin_spool_to_drain_records_conversation_chunk_with_provider_and_marke
 # --- phase 2: compaction summaries, project derivation, migration ----------
 
 
-def test_devin_summary_nodes_admitted_only_with_summarized_from(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metadata", ['{"summarized_from": 7}', b'{"summarized_from": 7}'])
+def test_devin_summary_nodes_admitted_only_with_summarized_from(tmp_path, monkeypatch, metadata):
     db = _trusted_db(tmp_path, monkeypatch)
     conn = sqlite3.connect(db)
     conn.execute("UPDATE message_nodes SET metadata = ? WHERE session_id = ? AND node_id = 1",
-                 (json.dumps({"summarized_from": 7}), SESSION_ID))
+                 (metadata, SESSION_ID))
     conn.commit()
     conn.close()
     text = read_devin_session_text(db, SESSION_ID)
     assert "summary: SYSTEM_EXCLUDED_MARKER" in text
 
 
-def test_devin_system_node_without_summarized_from_stays_excluded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metadata", [None, '{"unrelated": 7}', "{", b"\xff"])
+def test_devin_system_node_without_summarized_from_stays_excluded(tmp_path, monkeypatch, metadata):
     db = _trusted_db(tmp_path, monkeypatch)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE message_nodes SET metadata = ? WHERE session_id = ? AND node_id = 1",
+                 (metadata, SESSION_ID))
+    conn.commit()
+    conn.close()
     text = read_devin_session_text(db, SESSION_ID)
     assert "SYSTEM_EXCLUDED_MARKER" not in text
     assert "summary:" not in text
