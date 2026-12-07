@@ -85,7 +85,11 @@ def test_multipart_part_budget_defers_instead_of_quarantining(tmp_path: Path, mo
         body = "part"
         kind = "transcript"
 
-    monkeypatch.setattr(td, "_prepare_delivery", lambda *a, **k: (None, "sha256:" + "0" * 64, [_Doc(), _Doc()], 0))
+    monkeypatch.setattr(
+        td,
+        "_prepare_delivery",
+        lambda *a, **k: (None, "sha256:" + "0" * 64, [_Doc(), _Doc()], 0, td.queue_source(request)),
+    )
     monkeypatch.setattr(td, "_checkpoint_delivery", lambda *a, **k: None)
     monkeypatch.setattr(td, "_sha256", lambda *_a, **_k: "sha256:" + "1" * 64)
 
