@@ -14,7 +14,7 @@ from pathlib import Path
 from .capture_spool import TranscriptCaptureSpool
 from .providers.normalize import validate_capture_request
 from .transcript_ingest import IngressQueueClient
-from .transcript_outbox import TranscriptOutbox
+from .transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION, TranscriptOutbox
 from .drain_builder import PackedTranscriptDocument, queue_source
 from .drain_utils import classify_error as _classify_error
 from .drain_utils import failure_record as _failure_record
@@ -149,7 +149,7 @@ def _drain_transcript_spool_once(
         attempted += 1
         try:
             request = validate_capture_request(json.loads(claimed.read_text(encoding="utf-8")))
-            outbox, snapshot_hash, documents, next_part = _prepare_delivery(
+            outbox, snapshot_hash, documents, next_part, transport_source = _prepare_delivery(
                 capture_spool, claimed, request, target_profile
             )
             while next_part < len(documents) and part_budget > 0:
@@ -158,7 +158,7 @@ def _drain_transcript_spool_once(
                 network_used = True
                 part_budget -= 1
                 enqueue = ingress.enqueue_document(
-                    source=queue_source(request),
+                    source=dict(transport_source),
                     packed=packed,
                     content_hash=content_hash,
                     target_profile=target_profile,
@@ -246,7 +246,7 @@ def _checkpoint_delivery(
 
 def _prepare_delivery(
     capture_spool: TranscriptCaptureSpool, claimed: Path, request: dict, target_profile: str
-) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int]:
+) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int, dict[str, str]]:
     try:
         outbox = TranscriptOutbox(capture_spool.root / "outbox")
         snapshot = outbox.load(str(request["request_id"]))
@@ -254,14 +254,22 @@ def _prepare_delivery(
         if snapshot is None:
             if progress is not None:
                 raise ValueError("delivery_snapshot_missing")
+            documents = build_drain_documents(request)
             snapshot = outbox.create(
                 str(request["request_id"]),
                 target_profile=target_profile,
-                documents=[asdict(part) for part in build_drain_documents(request)],
+                documents=[asdict(part) for part in documents],
+                source=_snapshot_source_if_required(request, documents),
             )
+        if snapshot.get("schema_version") == LEGACY_SNAPSHOT_SCHEMA_VERSION:
+            transport_source = queue_source(request)
+        else:
+            transport_source = dict(snapshot.get("source") or {})
         if snapshot["target_profile"] != target_profile:
             raise ValueError("delivery_target_mismatch")
         documents = [PackedTranscriptDocument(**part) for part in snapshot["documents"]]
+        if snapshot.get("schema_version") != LEGACY_SNAPSHOT_SCHEMA_VERSION:
+            _validate_snapshot_source(transport_source, request, documents)
         next_part = 0
         if progress is not None:
             if not isinstance(progress, dict) or progress.get("snapshot_hash") != snapshot["snapshot_hash"]:
@@ -271,6 +279,40 @@ def _prepare_delivery(
                 raise ValueError("delivery_progress_invalid")
         else:
             _checkpoint_delivery(capture_spool, claimed, snapshot["snapshot_hash"], 0)
-        return outbox, snapshot["snapshot_hash"], documents, next_part
+        return outbox, snapshot["snapshot_hash"], documents, next_part, transport_source
     except OSError as exc:
         raise RuntimeError("delivery_state_unavailable") from exc
+
+
+def _snapshot_project(documents: list[PackedTranscriptDocument]) -> str:
+    projects = []
+    for part in documents:
+        metadata = part.metadata
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("project"), str):
+            raise ValueError("delivery_snapshot_invalid")
+        projects.append(metadata["project"])
+    if not projects or len(set(projects)) != 1:
+        raise ValueError("delivery_snapshot_invalid")
+    return projects[0]
+
+
+def _snapshot_source_if_required(request: dict, documents: list[PackedTranscriptDocument]) -> dict[str, str] | None:
+    if request["provider"] != "devin":
+        return None
+    source = queue_source(request)
+    project = _snapshot_project(documents)
+    if source["project"] == project:
+        return None
+    source["project"] = project
+    return source
+
+
+def _validate_snapshot_source(
+    source: dict[str, str], request: dict, documents: list[PackedTranscriptDocument]
+) -> None:
+    if source.get("project") != _snapshot_project(documents):
+        raise ValueError("delivery_snapshot_invalid")
+    expected = queue_source(request)
+    keys = set(expected) | set(source)
+    if any(expected.get(key) != source.get(key) for key in keys if key != "project"):
+        raise ValueError("delivery_snapshot_invalid")

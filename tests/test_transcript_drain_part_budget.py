@@ -79,6 +79,12 @@ def parts_by_request(monkeypatch):
             "sha256:" + "0" * 64,
             [_Doc(f'{request["request_id"]}:{i}') for i in range(parts[request["request_id"]])],
             next_part,
+            {
+                "host": "mac_mini",
+                "producer": "dendrite-transcript-drain",
+                "provider": str(request["provider"]),
+                "project": str(request["project"]),
+            },
         )
 
     def checkpoint(spool, claimed, snapshot_hash, next_part):
