@@ -124,16 +124,16 @@ def _valid_node_id(value) -> bool:
 
 
 def _node_summarized_from(raw_metadata) -> int | None:
-    if isinstance(raw_metadata, (bytes, bytearray)):
+    if isinstance(raw_metadata, bytes):
         try:
-            raw_metadata = bytes(raw_metadata).decode("utf-8", errors="strict")
-        except (TypeError, UnicodeDecodeError):
+            raw_metadata = raw_metadata.decode("utf-8")
+        except UnicodeDecodeError:
             return None
     if not isinstance(raw_metadata, str) or not raw_metadata:
         return None
     try:
         metadata = json.loads(raw_metadata)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     if not isinstance(metadata, dict):
         return None
@@ -143,7 +143,7 @@ def _node_summarized_from(raw_metadata) -> int | None:
     return None
 
 
-def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | None = None) -> tuple[str, str] | None:
+def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | None) -> tuple[str, str] | None:
     if isinstance(raw_message, (bytes, bytearray)):
         try:
             raw_message = bytes(raw_message).decode("utf-8", errors="strict")
