@@ -61,6 +61,15 @@ def failure_message(error_class: str, message: str | None = None) -> str:
     return f"{error_class}; {detail}" if detail else error_class
 
 
+def parse_failure_reason(message: str | None) -> str:
+    text = str(message or "")
+    marker = "source_parse_failed:"
+    if marker not in text:
+        return ""
+    reason = text.split(marker, 1)[1].split()[0].strip(";,.")
+    return reason if reason.replace("_", "").isalnum() else ""
+
+
 def failure_record(
     error_class: str, request_path: Path | str | None = None, *, message: str | None = None
 ) -> dict:
@@ -72,13 +81,21 @@ def failure_record(
             retry_attempts = int(last_failure.get("retry_attempts") or 0) + 1
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             retry_attempts = 1
-    return {
+    reason = parse_failure_reason(message)
+    recoverable = error_class in RECOVERABLE_ERROR_CLASSES or reason in {
+        "missing_terminal_assistant",
+        "compacted_chain_without_turns",
+    }
+    record = {
         "error_class": error_class,
         "message": failure_message(error_class, message),
-        "recoverable": error_class in RECOVERABLE_ERROR_CLASSES,
+        "recoverable": recoverable,
         "retry_attempts": retry_attempts,
         "last_attempt_at": now_iso(),
     }
+    if reason:
+        record["parse_failure_reason"] = reason
+    return record
 
 
 def is_recoverable_error_class(error_class: str) -> bool:

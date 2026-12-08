@@ -42,7 +42,7 @@ def read_devin_session_text(path: Path, session_id: str) -> str:
     try:
         try:
             conn.execute("BEGIN")
-            lines, saw_user, saw_assistant = _read_main_chain_lines(conn, session_id)
+            lines, saw_user, saw_assistant, saw_summary = _read_main_chain_lines(conn, session_id)
             conn.execute("ROLLBACK")
         except Exception:
             try:
@@ -52,13 +52,19 @@ def read_devin_session_text(path: Path, session_id: str) -> str:
             raise
     finally:
         conn.close()
-    if not saw_user or not saw_assistant or not lines:
-        raise ValueError("source_parse_failed")
+    if saw_summary and not saw_user and not saw_assistant:
+        raise ValueError("source_parse_failed:compacted_chain_without_turns")
+    if not saw_assistant:
+        raise ValueError("source_parse_failed:missing_terminal_assistant")
+    if not saw_user and not saw_summary:
+        raise ValueError("source_parse_failed:missing_user_context")
+    if not lines or not any(line.startswith(("user: ", "assistant: ")) for line in lines):
+        raise ValueError("source_parse_failed:compacted_chain_without_turns")
     lines.reverse()
     return "\n".join(lines)
 
 
-def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[list[str], bool, bool]:
+def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[list[str], bool, bool, bool]:
     try:
         session = conn.execute(
             "SELECT main_chain_id FROM sessions WHERE id = ?",
@@ -72,6 +78,8 @@ def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[l
     lines: list[str] = []
     saw_user = False
     saw_assistant = False
+    saw_summary = False
+    terminal_assistant_admitted = False
     admitted_bytes = 0
     seen: set[int] = set()
     node_id = session[0]
@@ -103,6 +111,7 @@ def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[l
             guarded_message,
             at_head=(node_id == session[0]),
             summarized_from=_node_summarized_from(guarded_metadata),
+            allow_phaseless_assistant=not terminal_assistant_admitted,
         )
         if extracted is not None:
             role, content = extracted
@@ -114,9 +123,12 @@ def _read_main_chain_lines(conn: sqlite3.Connection, session_id: str) -> tuple[l
                 saw_user = True
             elif role == "assistant":
                 saw_assistant = True
+                terminal_assistant_admitted = True
+            elif role == "summary":
+                saw_summary = True
             lines.append(f"{role}: {content}")
         node_id = parent_node_id
-    return lines, saw_user, saw_assistant
+    return lines, saw_user, saw_assistant, saw_summary
 
 
 def _valid_node_id(value) -> bool:
@@ -143,7 +155,8 @@ def _node_summarized_from(raw_metadata) -> int | None:
     return None
 
 
-def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | None) -> tuple[str, str] | None:
+def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | None,
+                        allow_phaseless_assistant: bool) -> tuple[str, str] | None:
     if isinstance(raw_message, (bytes, bytearray)):
         try:
             raw_message = bytes(raw_message).decode("utf-8", errors="strict")
@@ -175,7 +188,7 @@ def _devin_message_line(raw_message, *, at_head: bool, summarized_from: int | No
         kind == "assistant"
         and (
             message.get("phase") == "final_answer"
-            or (at_head and message.get("phase") is None)
+            or (message.get("phase") is None and (at_head or allow_phaseless_assistant))
         )
         and not message.get("tool_calls")
     ):
