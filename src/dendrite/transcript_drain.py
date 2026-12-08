@@ -189,7 +189,7 @@ def _drain_transcript_spool_once(
             failure = _with_progress_history(claimed, _failure_record(error_class, claimed, message=str(exc)))
             last_error_class = error_class
             if claimed.exists():
-                if _is_recoverable_error_class(error_class):
+                if _is_recoverable_error_class(error_class) or failure.get("recoverable") is True:
                     if int(failure.get("retry_attempts") or 0) >= MAX_DELIVERY_ATTEMPTS:
                         exhausted = dict(failure)
                         exhausted["error_class"] = "retry_exhausted"

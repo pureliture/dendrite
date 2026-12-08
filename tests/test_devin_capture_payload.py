@@ -935,3 +935,123 @@ def test_v2_snapshot_transport_source_mismatch_fails_closed_before_enqueue(tmp_p
     assert report["queued_part_count"] == 0
     assert len(ingress.calls) == 1
     assert spool.depth_counts()["acked"] == 0
+
+
+def _write_custom_chain(db: Path, rows: list[tuple[int, int | None, str, int | None]], head: int) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    _create_schema(conn)
+    conn.execute("INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", (SESSION_ID, head))
+    for node_id, parent_id, message, summarized_from in rows:
+        metadata = json.dumps({"summarized_from": summarized_from}) if summarized_from is not None else ""
+        conn.execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,metadata) VALUES (?,?,?,?,?)",
+            (SESSION_ID, node_id, parent_id, message, metadata),
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_devin_adapter_reads_compacted_chain_without_user_row(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [
+        (0, None, _message("assistant", "COMPACTED_CONTINUATION_ANSWER"), None),
+        (1, 0, _message("system", "COMPACTION_SUMMARY_CONTEXT"), 42),
+    ], 1)
+
+    text = DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+    assert "COMPACTED_CONTINUATION_ANSWER" in text
+    assert "COMPACTION_SUMMARY_CONTEXT" in text
+
+
+def test_devin_adapter_reads_terminal_phaseless_assistant_before_system_head(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [
+        (0, None, _message("user", "USER_CONTEXT", marked=True), None),
+        (1, 0, _message("assistant", "TERMINAL_PHASELESS_ANSWER"), None),
+        (2, 1, _message("system", "COMPACTION_SUMMARY_CONTEXT"), 42),
+    ], 2)
+
+    text = DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+    assert "TERMINAL_PHASELESS_ANSWER" in text
+    assert "USER_CONTEXT" in text
+
+
+def test_devin_adapter_marks_missing_terminal_assistant_reason(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [
+        (0, None, _message("user", "USER_CONTEXT", marked=True), None),
+        (1, 0, _message("system", "COMPACTION_SUMMARY_CONTEXT"), 42),
+    ], 1)
+
+    with pytest.raises(ValueError, match="source_parse_failed:missing_terminal_assistant"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [(0, None, _message("assistant", "TOOL_ONLY", tool_calls=[{"name": "exec"}]), None)],
+    [(0, None, _message("system", "SUMMARY_ONLY", ), 42)],
+])
+def test_devin_adapter_empty_summary_or_tool_only_chain_fails_closed(tmp_path, monkeypatch, rows):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    head = rows[-1][0] if rows else 0
+    _write_custom_chain(db, rows, head)
+
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        DevinSqliteSourceAdapter().read_redacted_transcript(_capture_request(db))
+
+
+def test_devin_missing_terminal_assistant_retries_then_succeeds_after_flush(tmp_path, monkeypatch):
+    from dendrite.capture_spool import TranscriptCaptureSpool
+    from dendrite.transcript_drain import drain_transcript_spool_once
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [(0, None, _message("user", "USER_CONTEXT", marked=True), None)], 0)
+    request = _capture_request(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(request)
+    ingress = _RecordingIngress()
+
+    first = drain_transcript_spool_once(
+        capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+    )
+
+    assert first["status"] == "retry_pending"
+    assert first["quarantined_count"] == 0
+    pending = next((spool.root / "pending").glob("*.json"))
+    failure = json.loads(pending.read_text(encoding="utf-8"))["last_failure"]
+    assert failure["error_class"] == "source_parse_failed"
+    assert failure["parse_failure_reason"] == "missing_terminal_assistant"
+    assert failure["recoverable"] is True
+    assert ingress.calls == []
+
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 1, 0, _message("assistant", "FLUSHED_FINAL_ANSWER")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 1 WHERE id = ?", (SESSION_ID,))
+    conn.commit()
+    conn.close()
+
+    second = drain_transcript_spool_once(
+        capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+    )
+
+    assert second["status"] == "queued"
+    assert second["queued_count"] == 1
+    assert len(ingress.calls) == 1
+    assert "FLUSHED_FINAL_ANSWER" in ingress.calls[0]["packed"].body
