@@ -428,6 +428,26 @@ def test_hook_doctor_skips_malformed_unrelated_launchagent_plist(tmp_path):
     assert report["launchagent"]["status"] == "ok"
 
 
+def test_hook_doctor_dual_spool_legacy_path_is_not_legacy_runtime(tmp_path):
+    root = tmp_path / "spool"
+    (root / "pending").mkdir(parents=True)
+    home = tmp_path / "home"
+    agents = home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    legacy_spool = home / "Library" / "Application Support" / "session-compactor" / "spool"
+    command = (
+        "dendrite transcript-drain --once --capture-spool <private-current> "
+        f"--extra-spool-dir {legacy_spool} --max-items 20"
+    )
+    (agents / "com.dendrite.transcript-drain.plist").write_text(
+        "<plist><string>" + command + "</string></plist>", encoding="utf-8"
+    )
+
+    report = build_hook_doctor_report([root], home=home)
+
+    assert report["launchagent"] == {"status": "ok", "finding": "managed_drain_entry_present", "candidate_count": 1}
+
+
 def test_hook_doctor_cli_returns_aggregate_json(tmp_path, monkeypatch, capsys):
     root = tmp_path / "spool"
     (root / "pending").mkdir(parents=True)
