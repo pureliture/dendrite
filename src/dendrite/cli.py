@@ -17,7 +17,8 @@ from .providers.doctor import build_provider_doctor_report
 from .providers.hook_plan import build_provider_hook_plan
 from .source_catalog import resolve_source_ref, scan_source_catalog
 from .capture_spool import TranscriptCaptureSpool
-from .transcript_drain import drain_transcript_spool_once
+from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates
+from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
 from .transcript_ingest import IngressQueueClient
 
 
@@ -61,6 +62,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "transcript-capture":
         return capture_from_stdin(args)
 
+    if args.command == "spool-coalesce":
+        if args.apply and args.dry_run:
+            print_json({"status": "error", "error_class": "conflicting_mode"})
+            return 2
+        report = coalesce_spool_duplicates(args.spool_dir, apply=bool(args.apply))
+        print_json(report)
+        return 0 if report.get("move_failed_count", 0) == 0 else 1
+
+    if args.command == "hook-doctor":
+        report = build_hook_doctor_report(args.spool_dir, project_roots=args.project_root)
+        print_json(report)
+        return 0
+
     if args.command == "transcript-migrate":
         return transcript_migrate(args)
 
@@ -94,13 +108,30 @@ def main(argv: list[str] | None = None) -> int:
         if not args.once:
             print_json({"status": "error", "error_class": "once_required"})
             return 2
-        report = drain_transcript_spool_once(
-            capture_spool=TranscriptCaptureSpool(args.capture_spool),
-            ingress=IngressQueueClient(base_url=args.ingress_url, timeout_seconds=args.timeout_seconds),
-            target_profile=args.target_profile,
-            max_items=args.max_items,
-            requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
-        )
+        spool_args = list(args.spool_dir or [])
+        primary_spool = args.capture_spool or (spool_args.pop(0) if spool_args else "")
+        if not primary_spool:
+            print_json({"status": "error", "error_class": "spool_required"})
+            return 2
+        extra_spools = [*spool_args, *(args.extra_spool_dir or [])]
+        ingress = IngressQueueClient(base_url=args.ingress_url, timeout_seconds=args.timeout_seconds)
+        if extra_spools:
+            spools = [TranscriptCaptureSpool(primary_spool), *map(TranscriptCaptureSpool, extra_spools)]
+            report = drain_transcript_spools_once(
+                capture_spools=spools,
+                ingress=ingress,
+                target_profile=args.target_profile,
+                max_items=args.max_items,
+                requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
+            )
+        else:
+            report = drain_transcript_spool_once(
+                capture_spool=TranscriptCaptureSpool(primary_spool),
+                ingress=ingress,
+                target_profile=args.target_profile,
+                max_items=args.max_items,
+                requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
+            )
         print_json(report)
         return 0 if report["status"] in {"idle", "queued", "requeued"} else 1
 

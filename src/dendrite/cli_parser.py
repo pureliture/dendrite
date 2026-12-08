@@ -52,15 +52,26 @@ def build_parser() -> ArgumentParser:
 
     drain = subparsers.add_parser("transcript-drain", help="drain locator-only transcript capture spool to ingress")
     drain.add_argument("--once", action="store_true", help="run one bounded drain tick")
-    drain.add_argument("--capture-spool", required=True)
+    drain.add_argument("--capture-spool", help="primary capture spool root; required unless --spool-dir is used")
+    drain.add_argument("--spool-dir", action="append", default=[], help="spool root for one shared bounded drain budget; repeatable")
+    drain.add_argument("--extra-spool-dir", action="append", default=[], help="additional spool root after --capture-spool for one shared bounded drain budget; repeatable")
     drain.add_argument("--ingress-url", required=True)
     drain.add_argument("--target-profile", default="index-transcript-memory")
-    drain.add_argument("--max-items", type=int, default=5, help="maximum capture requests and ingress POST attempts per tick")
+    drain.add_argument("--max-items", type=int, default=5, help="maximum capture requests per tick; multipart POSTs use the internal bounded part budget")
     drain.add_argument("--timeout-seconds", type=float, default=10.0)
     drain.add_argument("--requeue-recoverable-quarantine", action="store_true")
     drain.add_argument("--runtime-dir", default="")
     drain.add_argument("--scheduler-id", default="")
     drain.add_argument("--scheduler-command-kind", default="")
+
+    coalesce = subparsers.add_parser("spool-coalesce", help="report or preserve duplicate pending capture requests")
+    coalesce.add_argument("--spool-dir", required=True)
+    coalesce.add_argument("--dry-run", action="store_true", help="report only; this is the default")
+    coalesce.add_argument("--apply", action="store_true", help="move older duplicates into rollback-preserving coalesced/")
+
+    hook_doctor = subparsers.add_parser("hook-doctor", help="read-only aggregate diagnostics for spools and provider hooks")
+    hook_doctor.add_argument("--spool-dir", action="append", required=True, help="spool root to inspect; repeatable for current/legacy roots")
+    hook_doctor.add_argument("--project-root", action="append", default=[], help="project root whose project-scoped hook files should be inspected; repeatable")
 
     migrate_cmd = subparsers.add_parser(
         "transcript-migrate",

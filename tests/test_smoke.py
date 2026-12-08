@@ -36,6 +36,8 @@ def test_readme_describes_extracted_thin_client_surface() -> None:
         "dendrite capture",
         "dendrite transcript-capture",
         "dendrite transcript-drain",
+        "dendrite spool-coalesce",
+        "dendrite hook-doctor",
         "agy-headless-capture",
         "dendrite provider doctor",
         "dendrite provider hook-plan",
