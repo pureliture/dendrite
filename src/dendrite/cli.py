@@ -17,7 +17,7 @@ from .providers.doctor import build_provider_doctor_report
 from .providers.hook_plan import build_provider_hook_plan
 from .source_catalog import resolve_source_ref, scan_source_catalog
 from .capture_spool import TranscriptCaptureSpool
-from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates
+from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates, requeue_quarantine
 from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
 from .transcript_ingest import IngressQueueClient
 
@@ -69,6 +69,25 @@ def main(argv: list[str] | None = None) -> int:
         report = coalesce_spool_duplicates(args.spool_dir, apply=bool(args.apply))
         print_json(report)
         return 0 if report.get("move_failed_count", 0) == 0 else 1
+
+    if args.command == "quarantine-requeue":
+        if args.apply and args.dry_run:
+            print_json({"status": "error", "error_class": "dry_run_and_apply_are_mutually_exclusive"})
+            return 2
+        if args.max_items <= 0:
+            print_json({"status": "error", "error_class": "max_items_must_be_positive"})
+            return 2
+        report = requeue_quarantine(
+            args.spool_dir,
+            apply=args.apply,
+            providers=args.provider,
+            error_classes=args.error_class,
+            max_items=args.max_items,
+            require_parse_ok=args.require_parse_ok,
+            require_project_evidence=args.require_project_evidence,
+        )
+        print_json(report)
+        return 1 if report.get("move_failed_count") or report.get("lock_unavailable") else 0
 
     if args.command == "hook-doctor":
         report = build_hook_doctor_report(args.spool_dir, project_roots=args.project_root)
