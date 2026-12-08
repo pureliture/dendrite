@@ -412,6 +412,22 @@ def test_hook_doctor_marks_legacy_hook_degraded_without_exposing_command(tmp_pat
     assert secretish not in json.dumps(report)
 
 
+def test_hook_doctor_skips_malformed_unrelated_launchagent_plist(tmp_path):
+    root = tmp_path / "spool"
+    (root / "pending").mkdir(parents=True)
+    home = tmp_path / "home"
+    agents = home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "unrelated.plist").write_text("<plist><dict></dict></plist>junk-after-document", encoding="utf-8")
+    (agents / "com.dendrite.transcript-drain.plist").write_text(
+        "<plist><string>dendrite transcript-drain --capture-spool &lt;private&gt;</string></plist>", encoding="utf-8"
+    )
+
+    report = build_hook_doctor_report([root], home=home)
+
+    assert report["launchagent"]["status"] == "ok"
+
+
 def test_hook_doctor_cli_returns_aggregate_json(tmp_path, monkeypatch, capsys):
     root = tmp_path / "spool"
     (root / "pending").mkdir(parents=True)
