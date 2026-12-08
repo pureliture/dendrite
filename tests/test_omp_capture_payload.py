@@ -211,3 +211,138 @@ def test_omp_quarantine_path_via_drain(tmp_path):
 class _FakeIngress:
     def enqueue_document(self, **kwargs):
         return {"status": "queued"}
+
+
+# --- recursive session-store resolution --------------------------------------
+
+
+def _payload_without_path() -> dict:
+    return {
+        "hook_event_name": "agent_end",
+        "session_id": OMP_SESSION_ID,
+        "workspacePaths": ["/Users/example/Projects/dendrite"],
+    }
+
+
+def test_omp_resolution_finds_session_in_project_subdirectory(tmp_path, monkeypatch):
+    agent_dir = tmp_path / "agent"
+    target = agent_dir / "sessions" / "-Users-example-project" / f"20261208T120000_{OMP_SESSION_ID}.jsonl"
+    _write_omp_session(target)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+
+    from dendrite.providers.locators import resolve_omp_session_locator
+
+    assert resolve_omp_session_locator(_payload_without_path()) == str(target)
+
+
+def test_omp_resolution_finds_session_in_deeper_nested_subdirectory(tmp_path, monkeypatch):
+    agent_dir = tmp_path / "agent"
+    target = agent_dir / "sessions" / "-proj" / "nested" / "deeper" / f"ts_{OMP_SESSION_ID}.jsonl"
+    _write_omp_session(target)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+
+    from dendrite.providers.locators import resolve_omp_session_locator
+
+    assert resolve_omp_session_locator(_payload_without_path()) == str(target)
+
+
+def test_omp_resolution_does_not_follow_symlinked_project_directory(tmp_path, monkeypatch):
+    agent_dir = tmp_path / "agent"
+    outside = tmp_path / "outside"
+    target = outside / f"ts_{OMP_SESSION_ID}.jsonl"
+    _write_omp_session(target)
+    sessions = agent_dir / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "-linked-proj").symlink_to(outside)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+
+    from dendrite.providers.locators import resolve_omp_session_locator
+
+    assert resolve_omp_session_locator(_payload_without_path()) == ""
+
+
+def test_omp_resolution_rejects_symlinked_session_file(tmp_path, monkeypatch):
+    agent_dir = tmp_path / "agent"
+    real = tmp_path / "real.jsonl"
+    _write_omp_session(real)
+    project_dir = agent_dir / "sessions" / "-proj"
+    project_dir.mkdir(parents=True)
+    (project_dir / f"ts_{OMP_SESSION_ID}.jsonl").symlink_to(real)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+
+    from dendrite.providers.locators import resolve_omp_session_locator
+
+    assert resolve_omp_session_locator(_payload_without_path()) == ""
+
+
+def test_omp_resolution_flat_layout_still_works(tmp_path, monkeypatch):
+    agent_dir = tmp_path / "agent"
+    target = agent_dir / "sessions" / f"ts_{OMP_SESSION_ID}.jsonl"
+    _write_omp_session(target)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+
+    from dendrite.providers.locators import resolve_omp_session_locator
+
+    assert resolve_omp_session_locator(_payload_without_path()) == str(target)
+
+
+# --- capture-time empty-locator drop ------------------------------------------
+
+
+def test_cli_capture_with_unresolvable_source_is_dropped_not_spooled(tmp_path, monkeypatch, capsys):
+    spool = tmp_path / "capture-spool"
+    payload = {
+        "hook_event_name": "agent_end",
+        "session_id": OMP_SESSION_ID,
+        "transcript_path": str(tmp_path / "missing.jsonl"),
+        "workspacePaths": ["/Users/example/Projects/dendrite"],
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "no-agent"))
+
+    assert main([
+        "transcript-capture", "--provider", "omp", "--project", "omp",
+        "--spool", str(spool), "--stdin-json",
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "skipped_no_source_locator"
+    assert output["provider"] == "omp"
+    assert not list(spool.glob("pending/*.json")) if spool.exists() else True
+
+
+def test_cli_capture_with_valid_source_still_spools(tmp_path, monkeypatch, capsys):
+    spool = tmp_path / "capture-spool"
+    target = tmp_path / "session.jsonl"
+    _write_omp_session(target)
+    payload = _omp_session_payload(str(target))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    assert main([
+        "transcript-capture", "--provider", "omp", "--project", "omp",
+        "--spool", str(spool), "--stdin-json",
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "spooled"
+    assert len(list(spool.glob("pending/*.json"))) == 1
+
+
+def test_cli_capture_drop_is_provider_neutral(tmp_path, monkeypatch, capsys):
+    """Every adapter reads strictly through runtime_handle; empty means poison."""
+    spool = tmp_path / "capture-spool"
+    # No path keys at all: resolution yields nothing adoptable. (Generic
+    # providers legitimately adopt a claimed transcript_path verbatim even when
+    # the file is absent — readability is a drain-time contract — so the drop
+    # must only fire when no source reference exists whatsoever.)
+    payload = {
+        "hook_event_name": "SessionEnd",
+        "session_id": "claude-session-1",
+        "workspacePaths": ["/Users/example/Projects/dendrite"],
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    assert main([
+        "transcript-capture", "--provider", "claude", "--project", "x",
+        "--spool", str(spool), "--stdin-json",
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "skipped_no_source_locator"

@@ -123,6 +123,20 @@ def capture_from_stdin(args) -> int:
             project=args.project,
             session_project_state_path=default_hermes_session_project_state_path(args.spool) if args.provider == "hermes" else None,
         )
+        if not str((request.get("source_locator") or {}).get("runtime_handle") or ""):
+            # An empty handle can never be parsed by any source adapter: every
+            # adapter reads strictly through runtime_handle and no drain-time
+            # re-resolution exists. Spooling would only manufacture guaranteed
+            # quarantine poison, so fail fast like skipped_no_workspace_path.
+            print_json(
+                {
+                    "schema_version": "dendrite_transcript_capture_result.v1",
+                    "status": "skipped_no_source_locator",
+                    "provider": args.provider,
+                    "event_type": request.get("event_type", ""),
+                }
+            )
+            return 0
         path = TranscriptCaptureSpool(args.spool).enqueue(request)
         if args.kickstart_label:
             best_effort_kickstart_launchagent(args.kickstart_label)

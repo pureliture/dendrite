@@ -143,6 +143,29 @@ def default_omp_sessions_dir() -> Path:
     return Path.home() / ".omp/agent/sessions"
 
 
+# omp stores one jsonl per session below per-project subdirectories (whose
+# depth varies), never beside the sessions root. The bounded walk must not
+# follow symlinked directories and must stay cheap even for adversarial trees.
+_MAX_OMP_RESOLUTION_DIRS = 2048
+_MAX_OMP_RESOLUTION_ENTRIES = 200000
+
+
+def _iter_omp_session_candidates(sessions_dir: Path, session_id: str):
+    suffix = f"_{session_id}.jsonl"
+    dirs_seen = 0
+    entries_seen = 0
+    for root, _dirnames, filenames in os.walk(sessions_dir, followlinks=False):
+        dirs_seen += 1
+        if dirs_seen > _MAX_OMP_RESOLUTION_DIRS:
+            return
+        entries_seen += len(filenames)
+        if entries_seen > _MAX_OMP_RESOLUTION_ENTRIES:
+            return
+        for name in filenames:
+            if name.endswith(suffix):
+                yield Path(root) / name
+
+
 def resolve_omp_session_locator(payload: dict) -> str:
     for key in (
         "omp_state_db_path", "state_db_path", "session_db_path",
@@ -153,11 +176,14 @@ def resolve_omp_session_locator(payload: dict) -> str:
             return _existing_non_symlink_store(Path(value).expanduser())
     session_id = omp_session_id(payload)
     sessions_dir = default_omp_sessions_dir()
-    if not session_id or not sessions_dir.is_dir():
+    if not session_id or not sessions_dir.is_dir() or sessions_dir.is_symlink():
         return ""
-    for candidate in sessions_dir.glob(f"*_{session_id}.jsonl"):
-        if candidate.is_file() and not candidate.is_symlink():
-            return str(candidate)
+    try:
+        for candidate in _iter_omp_session_candidates(sessions_dir, session_id):
+            if candidate.is_file() and not candidate.is_symlink():
+                return str(candidate)
+    except OSError:
+        return ""
     return ""
 
 
