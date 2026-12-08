@@ -48,7 +48,6 @@ hook 자동설치는 deferred(operator 수동 연결), capture는 hook 또는 ex
 echo '{"hook_event_name":"on_session_end","session_id":"<id>","transcript_path":"'$HOME'/.hermes/state.db","workspacePaths":["'$HOME'/Projects/your-project"]}' \
   | uv run python -m dendrite transcript-capture \
       --provider hermes \
-      --project your-project \
       --spool "$HOME/.local/state/dendrite/capture-spool" \
       --stdin-json
 ```
@@ -58,13 +57,19 @@ store 경로를 payload에 주지 않으면 dendrite가 `HERMES_HOME` → `--her
 `hermes_db_path`/`state_db_path`/`session_db_path`/`transcript_path`/`source_locator` →
 `HERMES_HOME` → `--hermes-profile` → 기본 경로.
 
+project 라벨은 payload workspace/cwd 또는 worktree에서 먼저 결정한다. 첫 유효한
+workspace-backed capture는 spool 내부 private state에 세션 정본 project로 고정되고,
+이후 workspace가 없거나 profile home/provider storage에서 capture돼도 같은 세션에는 그
+정본을 재사용한다. workspace 근거와 정본이 모두 없으면 `hermes`/profile명을 project로
+기록하지 않고 `unresolved-hermes-<hash8>`로 격리한다. `--project`는 operator가 명시적으로
+유효한 프로젝트를 override할 때만 쓰고 provider/profile 자체명은 fallback으로 쓰지 않는다.
+
 named profile hook 예시:
 
 ```bash
 uv run python -m dendrite transcript-capture \
   --provider hermes \
   --hermes-profile metis \
-  --project your-project \
   --spool "$HOME/.local/state/dendrite/capture-spool" \
   --stdin-json
 ```
@@ -149,7 +154,7 @@ provider hook을 직접 설치할 때 사용할 수 있는 argv 형태(예시; �
 hooks:
   on_session_end:
     - matcher: ""
-      command: "dendrite transcript-capture --provider hermes --hermes-profile <profile> --project <project> --spool <private-capture-spool> --stdin-json --non-fatal"
+      command: "dendrite transcript-capture --provider hermes --hermes-profile <profile> --spool <private-capture-spool> --stdin-json --non-fatal"
       timeout: 5
 ```
 

@@ -14,11 +14,22 @@ def build_migration_request(provider: str, path: Path, *, project: str = "") -> 
 
 
 def build_hermes_migration_request(
-    db_path: Path, session_id: str, *, project: str = "", profile: str = "default"
+    db_path: Path,
+    session_id: str,
+    *,
+    project: str = "",
+    profile: str = "default",
+    session_project_state_path: str | Path | None = None,
+    record_session_project: bool = True,
 ) -> dict:
     payload = {"transcript_path": str(db_path), "session_id": session_id, "hermes_profile": profile}
     return normalize_provider_capture_request(
-        "hermes", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+        "hermes",
+        payload,
+        project=project,
+        fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK,
+        session_project_state_path=session_project_state_path,
+        record_session_project=record_session_project,
     )
 
 

@@ -19,6 +19,11 @@ ANTIGRAVITY_SUMMARY_TABLE = "conversation_summaries"
 
 
 def resolve_antigravity_project(conversation_id: str) -> str:
+    return resolve_antigravity_path_backed_project(conversation_id)
+
+
+def resolve_antigravity_path_backed_project(conversation_id: str) -> str:
+    """Resolve only path-backed provider metadata, never display-name aliases."""
     for project_id, workspace_uris in iter_antigravity_summary_rows(conversation_id):
         project = resolve_antigravity_project_definition(project_id)
         if project:
@@ -103,8 +108,6 @@ def iter_antigravity_project_definition_values(definition):
             if isinstance(git_folder, dict):
                 yield git_folder.get("folderUri")
             yield resource.get("folderUri")
-            yield resource.get("name")
-    yield definition.get("name")
 
 
 def antigravity_summary_stores():

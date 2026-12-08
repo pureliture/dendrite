@@ -10,6 +10,7 @@ from pathlib import Path
 from .capture import capture_event
 from .capture_spool import TranscriptCaptureSpool
 from .providers.normalize import has_workspace_path, normalize_provider_capture_request
+from .session_project_state import default_hermes_session_project_state_path
 from .migrate_runner import migrate, parse_source_root_overrides
 
 
@@ -114,7 +115,14 @@ def capture_from_stdin(args) -> int:
             return 0
         if args.provider == "hermes" and args.hermes_profile:
             payload = {**payload, "hermes_profile": args.hermes_profile}
-        request = normalize_provider_capture_request(args.provider, payload, project=args.project)
+        if args.provider != "hermes" and not args.project:
+            raise ValueError("explicit --project is required for non-hermes transcript capture")
+        request = normalize_provider_capture_request(
+            args.provider,
+            payload,
+            project=args.project,
+            session_project_state_path=default_hermes_session_project_state_path(args.spool) if args.provider == "hermes" else None,
+        )
         path = TranscriptCaptureSpool(args.spool).enqueue(request)
         if args.kickstart_label:
             best_effort_kickstart_launchagent(args.kickstart_label)

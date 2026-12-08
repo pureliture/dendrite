@@ -117,6 +117,12 @@ def test_hermes_hook_plan_is_non_mutating_and_deferred():
     assert plan["requires_approval_before_execution"] is True
 
 
+def test_hermes_hook_argv_does_not_render_static_project_fallback():
+    plan = build_provider_hook_plan(provider="hermes", action="uninstall")
+
+    assert "--project" not in plan["planned_argv"]
+
+
 def test_hermes_event_normalizer_maps_session_end():
     normalized = normalize_provider_event(
         "hermes", {"hook_event_name": "on_session_end", "session_id": "s1"}

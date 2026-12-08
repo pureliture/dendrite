@@ -344,7 +344,7 @@ def _antigravity_headless_payload(transcript_path: str) -> dict:
             {"folderUri": "file:///Users/example/Projects/direct-folder-project", "name": "resource-project-name"},
             "direct-folder-project",
         ),
-        ({"name": "resource-project-name"}, "resource-project-name"),
+        ({"name": "resource-project-name"}, "workspace-project"),
     ],
 )
 def test_antigravity_project_id_uses_project_definition_candidates(
@@ -379,7 +379,7 @@ def test_antigravity_project_id_uses_project_definition_candidates(
     assert project_id not in json.dumps(request["public_summary"], sort_keys=True)
 
 
-def test_antigravity_project_id_uses_top_level_name_when_resources_are_empty(tmp_path, monkeypatch):
+def test_antigravity_project_display_name_does_not_beat_explicit_fallback(tmp_path, monkeypatch):
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     metadata_root = tmp_path / "antigravity"
@@ -398,8 +398,8 @@ def test_antigravity_project_id_uses_top_level_name_when_resources_are_empty(tmp
         "antigravity", _antigravity_headless_payload(str(transcript)), project=PROJECT
     )
 
-    assert request["project"] == "CLI Project"
-    assert request["public_summary"]["project"] == "CLI Project"
+    assert request["project"] == PROJECT
+    assert request["public_summary"]["project"] == PROJECT
 
 
 def test_antigravity_project_id_miss_falls_back_to_workspace_uris(tmp_path, monkeypatch):
@@ -475,10 +475,7 @@ def test_antigravity_root_summary_store_avoids_nested_scan_on_metadata_miss(tmp_
 
     request = normalize_provider_capture_request("antigravity", payload, project=PROJECT)
 
-    expected = "unknown-" + hashlib.sha256(
-        f"antigravity:{CONVERSATION_ID}".encode("utf-8")
-    ).hexdigest()[:8] + "(session)"
-    assert request["project"] == expected
+    assert request["project"] == PROJECT
     assert len(calls) == 1
 
 
@@ -499,7 +496,7 @@ def test_antigravity_payload_workspace_precedes_conversation_metadata(tmp_path, 
     assert request["project"] == "payload-project"
 
 
-def test_antigravity_project_uses_session_fallback_without_workspace_metadata(tmp_path, monkeypatch):
+def test_antigravity_explicit_fallback_precedes_session_unknown(tmp_path, monkeypatch):
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / "missing-antigravity"))
@@ -508,11 +505,25 @@ def test_antigravity_project_uses_session_fallback_without_workspace_metadata(tm
 
     request = normalize_provider_capture_request("antigravity", payload, project=PROJECT)
 
+    assert request["project"] == PROJECT
+    assert request["project_provenance"] == "cli_fallback"
+    assert request["public_summary"]["project_provenance"] == "cli_fallback"
+
+
+def test_antigravity_unknown_is_last_after_provider_self_fallback(tmp_path, monkeypatch):
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / "missing-antigravity"))
+    payload = _antigravity_stop_payload(str(transcript))
+    payload["workspacePaths"] = []
+
+    request = normalize_provider_capture_request("antigravity", payload, project="antigravity")
+
     expected = "unknown-" + hashlib.sha256(
         f"antigravity:{CONVERSATION_ID}".encode("utf-8")
     ).hexdigest()[:8] + "(session)"
     assert request["project"] == expected
-    assert request["project"] != PROJECT
+    assert request["project"] != "antigravity"
     assert request["project_provenance"] == "unknown_fallback"
     assert request["public_summary"]["project_provenance"] == "unknown_fallback"
     assert CONVERSATION_ID not in request["project"]
