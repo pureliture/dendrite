@@ -69,7 +69,11 @@ def _exact_target(contract) -> str:
 
 
 def _planned_argv(contract, *, dendrite_command="dendrite", project="<project>", capture_spool="<private-transcript-capture-spool>"):
-    return [dendrite_command, "transcript-capture", "--provider", contract.provider, "--project", project, "--spool", capture_spool, "--stdin-json", "--non-fatal"]
+    argv = [dendrite_command, "transcript-capture", "--provider", contract.provider]
+    if contract.provider != "hermes":
+        argv.extend(["--project", project])
+    argv.extend(["--spool", capture_spool, "--stdin-json", "--non-fatal"])
+    return argv
 
 
 def _shell_join(argv) -> str:

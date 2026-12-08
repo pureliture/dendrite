@@ -135,3 +135,18 @@ def test_validate_capture_request_rejects_unknown_provenance(tmp_path):
 
     with pytest.raises(ValueError, match="unsupported project_provenance"):
         validate_capture_request(request)
+
+
+def test_validate_capture_request_accepts_session_sticky_provenance(tmp_path):
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    request = normalize_provider_capture_request(
+        "codex",
+        _codex_payload(transcript, cwd="/Users/example/Projects/neurons"),
+        project=PROJECT,
+    )
+    request["project_provenance"] = "session_sticky"
+
+    validated = validate_capture_request(request)
+
+    assert validated["project_provenance"] == "session_sticky"

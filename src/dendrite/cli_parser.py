@@ -42,7 +42,7 @@ def build_parser() -> ArgumentParser:
 
     capture = subparsers.add_parser("transcript-capture", help="enqueue a provider locator-only capture request")
     capture.add_argument("--provider", required=True, choices=list(supported_names()))
-    capture.add_argument("--project", required=True)
+    capture.add_argument("--project", default="", help="explicit fallback project label; required for non-hermes providers")
     capture.add_argument("--spool", required=True)
     capture.add_argument("--stdin-json", action="store_true", help="read provider hook payload JSON from stdin")
     capture.add_argument("--non-fatal", action="store_true", help="return success after reporting capture errors")

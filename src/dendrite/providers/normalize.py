@@ -16,8 +16,10 @@ from ..hermes_profiles import (
     hermes_agent_id,
     hermes_profile_from_payload,
     hermes_session_hash_seed,
+    slug_hermes_profile,
 )
 from ..redaction import redact_text_v2
+from ..session_project_state import SessionProjectStore
 from .locators import (
     provider_session_id,
     resolve_devin_session_locator,
@@ -64,6 +66,7 @@ PROJECT_PROVENANCE_MIGRATION_FALLBACK = "migration_fallback"
 PROJECT_PROVENANCE_PROVIDER_METADATA = "provider_metadata"
 PROJECT_PROVENANCE_UNKNOWN_FALLBACK = "unknown_fallback"
 PROJECT_PROVENANCE_DERIVED_WORKTREE = "derived_worktree"
+PROJECT_PROVENANCE_SESSION_STICKY = "session_sticky"
 PROJECT_PROVENANCE_VALUES = frozenset({
     PROJECT_PROVENANCE_PAYLOAD_WORKSPACE,
     PROJECT_PROVENANCE_PAYLOAD_CWD,
@@ -72,6 +75,7 @@ PROJECT_PROVENANCE_VALUES = frozenset({
     PROJECT_PROVENANCE_PROVIDER_METADATA,
     PROJECT_PROVENANCE_UNKNOWN_FALLBACK,
     PROJECT_PROVENANCE_DERIVED_WORKTREE,
+    PROJECT_PROVENANCE_SESSION_STICKY,
 })
 PROJECT_FALLBACK_PROVENANCE_VALUES = frozenset({
     PROJECT_PROVENANCE_CLI_FALLBACK,
@@ -205,27 +209,105 @@ def project_provenance_for_path(path: str, default_provenance: str) -> str:
     return default_provenance
 
 
+def _project_token(value: str) -> str:
+    return canonicalize_project(value).strip().lower()
+
+
+def is_valid_explicit_project_fallback(provider: str, fallback: str, *, profile: str = "") -> bool:
+    """Return whether a static fallback is an explicit project rather than a self-label."""
+    token = _project_token(fallback)
+    if not token:
+        return False
+    if provider and token == provider.lower():
+        return False
+    if provider == "hermes" and profile and token == slug_hermes_profile(profile):
+        return False
+    return True
+
+
+def unresolved_provider_project(provider: str, session_id_hash: str) -> str:
+    digest = session_id_hash.removeprefix("sha256:")[:8] or "noseed"
+    return f"unresolved-{provider}-{digest}"
+
+
+def unresolved_hermes_project(session_id_hash: str) -> str:
+    return unresolved_provider_project("hermes", session_id_hash)
+
+
+def resolve_hermes_project_with_provenance(
+    payload: dict,
+    fallback: str,
+    *,
+    profile: str,
+    session_id_hash: str,
+    fallback_provenance: str,
+    session_project_state_path: str | Path | None = None,
+    record_session_project: bool = True,
+) -> tuple[str, str]:
+    store = SessionProjectStore(session_project_state_path) if session_project_state_path else None
+    if store is not None:
+        sticky = store.get(session_id_hash)
+        if sticky is not None:
+            return sticky["project"], PROJECT_PROVENANCE_SESSION_STICKY
+
+    for path, payload_provenance in _iter_project_source_entries(payload):
+        project = canonicalize_project(path)
+        provenance = project_provenance_for_path(path, payload_provenance)
+        if store is not None and project and record_session_project:
+            record, existed = store.get_or_put(
+                session_id_hash,
+                project=project,
+                source_provenance=provenance,
+                record=record_session_project,
+            )
+            if existed and record is not None:
+                return record["project"], PROJECT_PROVENANCE_SESSION_STICKY
+        return project, provenance
+
+    if is_valid_explicit_project_fallback("hermes", fallback, profile=profile):
+        return (
+            canonicalize_project(fallback),
+            project_provenance_for_path(fallback, fallback_provenance),
+        )
+    unresolved_provenance = (
+        PROJECT_PROVENANCE_MIGRATION_FALLBACK
+        if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK
+        else PROJECT_PROVENANCE_UNKNOWN_FALLBACK
+    )
+    return unresolved_hermes_project(session_id_hash), unresolved_provenance
+
+
 def resolve_project_with_provenance(
     payload: dict,
     fallback: str,
     *,
     provider: str = "",
     fallback_provenance: str = PROJECT_PROVENANCE_CLI_FALLBACK,
+    session_id_hash: str = "",
 ) -> tuple[str, str]:
     for path, payload_provenance in _iter_project_source_entries(payload):
         return canonicalize_project(path), project_provenance_for_path(path, payload_provenance)
     if provider == "antigravity":
         conversation_id = provider_session_id(provider, payload)
-        from .antigravity import resolve_antigravity_project, session_project_fallback
+        from .antigravity import resolve_antigravity_path_backed_project, session_project_fallback
 
-        metadata_project = resolve_antigravity_project(conversation_id)
+        metadata_project = resolve_antigravity_path_backed_project(conversation_id)
         if metadata_project:
             return (
                 canonicalize_project(metadata_project),
                 project_provenance_for_path(metadata_project, PROJECT_PROVENANCE_PROVIDER_METADATA),
             )
+        if is_valid_explicit_project_fallback(provider, fallback):
+            return (
+                canonicalize_project(fallback),
+                project_provenance_for_path(fallback, fallback_provenance),
+            )
+        if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK:
+            return unresolved_provider_project(provider, session_id_hash), PROJECT_PROVENANCE_MIGRATION_FALLBACK
         if conversation_id:
             return session_project_fallback(conversation_id), PROJECT_PROVENANCE_UNKNOWN_FALLBACK
+    if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK and not is_valid_explicit_project_fallback(provider, fallback):
+        return unresolved_provider_project(provider, session_id_hash), PROJECT_PROVENANCE_MIGRATION_FALLBACK
     return (
         canonicalize_project(fallback),
         project_provenance_for_path(fallback, fallback_provenance),
@@ -253,8 +335,10 @@ def normalize_provider_capture_request(
     provider: str,
     payload: dict,
     *,
-    project: str,
+    project: str = "",
     fallback_provenance: str = PROJECT_PROVENANCE_CLI_FALLBACK,
+    session_project_state_path: str | Path | None = None,
+    record_session_project: bool = True,
 ) -> dict:
     if provider not in SUPPORTED_TRANSCRIPT_PROVIDERS | SOURCE_UNPROVEN_PROVIDERS:
         raise ValueError(f"unsupported provider: {provider}")
@@ -269,21 +353,41 @@ def normalize_provider_capture_request(
         session_id, devin_prompt_id = validate_devin_stop_payload(payload)
     else:
         session_id = str(payload.get("session_id") or provider_session_id(provider, payload))
+    locator = extract_source_locator(provider, payload)
+    if provider == "devin" and not locator:
+        raise ValueError("devin source locator unavailable")
+    hermes_profile = hermes_profile_from_payload(payload, locator=locator) if provider == "hermes" else ""
+    session_hash_seed = (
+        hermes_session_hash_seed(session_id, hermes_profile) if provider == "hermes"
+        else f"{provider}:{session_id}"
+    )
+    session_id_hash = sha256(session_hash_seed)
     if provider == "devin":
         project_input = project
-        project = canonicalize_project(project_input)
-        project_provenance = project_provenance_for_path(project_input, fallback_provenance)
+        if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK and not is_valid_explicit_project_fallback(provider, project_input):
+            project = unresolved_provider_project(provider, session_id_hash)
+            project_provenance = PROJECT_PROVENANCE_MIGRATION_FALLBACK
+        else:
+            project = canonicalize_project(project_input)
+            project_provenance = project_provenance_for_path(project_input, fallback_provenance)
+    elif provider == "hermes":
+        project, project_provenance = resolve_hermes_project_with_provenance(
+            payload,
+            project,
+            profile=hermes_profile,
+            session_id_hash=session_id_hash,
+            fallback_provenance=fallback_provenance,
+            session_project_state_path=session_project_state_path,
+            record_session_project=record_session_project,
+        )
     else:
         project, project_provenance = resolve_project_with_provenance(
             payload,
             project,
             provider=provider,
             fallback_provenance=fallback_provenance,
+            session_id_hash=session_id_hash,
         )
-    locator = extract_source_locator(provider, payload)
-    if provider == "devin" and not locator:
-        raise ValueError("devin source locator unavailable")
-    hermes_profile = hermes_profile_from_payload(payload, locator=locator) if provider == "hermes" else ""
     agent_id = hermes_agent_id(hermes_profile) if provider == "hermes" else f"{provider}-transcript-capture"
     locator_hash = sha256(locator) if locator else ""
     locator_version_hash = (
@@ -298,10 +402,6 @@ def normalize_provider_capture_request(
     ])
     observed_at = now_iso() if provider == "devin" else str(payload.get("observed_at") or payload.get("timestamp") or now_iso())
     request_id = "req_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    session_hash_seed = (
-        hermes_session_hash_seed(session_id, hermes_profile) if provider == "hermes"
-        else f"{provider}:{session_id}"
-    )
     public_summary = {
         "provider": provider,
         "project": project,
@@ -324,7 +424,7 @@ def normalize_provider_capture_request(
         "project_provenance": project_provenance,
         "event_type": event_type,
         "observed_at": observed_at,
-        "session_id_hash": sha256(session_hash_seed),
+        "session_id_hash": session_id_hash,
         **request_extra,
         "session_id": session_id,
         "source_locator": {

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .capture_spool import TranscriptCaptureSpool
+from .session_project_state import default_hermes_session_project_state_path
 from .providers.registry import supported_names
 from .source_adapters.hermes import enumerate_hermes_sessions
 from .source_adapters.opencode import enumerate_opencode_sessions
@@ -86,7 +87,16 @@ def migrate(
             report.by_provider[provider] = {"status": "unsupported_provider", "found": 0, "spooled": 0, "errors": 0}
             continue
         if provider == "hermes":
-            summary = _migrate_hermes(roots.get("hermes"), spool, project=project, profiles=hermes_profiles, limit=limit, dry_run=dry_run, report=report)
+            summary = _migrate_hermes(
+                roots.get("hermes"),
+                spool,
+                project=project,
+                profiles=hermes_profiles,
+                limit=limit,
+                dry_run=dry_run,
+                report=report,
+                session_project_state_path=default_hermes_session_project_state_path(spool_root),
+            )
         elif provider == "grok":
             summary = _migrate_grok(roots.get("grok"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         elif provider == "opencode":
@@ -196,7 +206,7 @@ def _resolve_opencode_store(root: Path | None) -> Path | None:
     return None
 
 
-def _migrate_hermes(root: Path | None, spool: TranscriptCaptureSpool | None, *, project: str, profiles: list[str] | None, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
+def _migrate_hermes(root: Path | None, spool: TranscriptCaptureSpool | None, *, project: str, profiles: list[str] | None, limit: int | None, dry_run: bool, report: MigrationReport, session_project_state_path: str | Path | None = None) -> dict:
     if not root:
         return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
     stores = discover_hermes_profile_stores(root)
@@ -210,7 +220,15 @@ def _migrate_hermes(root: Path | None, spool: TranscriptCaptureSpool | None, *, 
     total_found = total_spooled = total_errors = 0
     profile_summaries: dict[str, dict] = {}
     for store in stores:
-        summary = _migrate_hermes_store(store, spool, project=project, limit=limit, dry_run=dry_run, report=report)
+        summary = _migrate_hermes_store(
+            store,
+            spool,
+            project=project,
+            limit=limit,
+            dry_run=dry_run,
+            report=report,
+            session_project_state_path=session_project_state_path,
+        )
         profile_summaries[store.profile] = summary
         total_found += summary["found"]
         total_spooled += summary["spooled"]
@@ -228,12 +246,19 @@ def _blocked_unbounded_hermes_summary(stores: list[HermesProfileStore]) -> dict:
     return {"status": "bounded_limit_required", "found": total_found, "spooled": 0, "errors": 0, "profiles": profile_summaries}
 
 
-def _migrate_hermes_store(store: HermesProfileStore, spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
+def _migrate_hermes_store(store: HermesProfileStore, spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport, session_project_state_path: str | Path | None = None) -> dict:
     sessions = _limit_items(enumerate_hermes_sessions(store.path), limit)
     spooled = errors = 0
     for session_id in sessions:
         try:
-            request = build_hermes_migration_request(store.path, session_id, project=project, profile=store.profile)
+            request = build_hermes_migration_request(
+                store.path,
+                session_id,
+                project=project,
+                profile=store.profile,
+                session_project_state_path=session_project_state_path,
+                record_session_project=not dry_run,
+            )
             if not dry_run:
                 spool.enqueue(request)
             spooled += 1
