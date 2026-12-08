@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 from .capture_spool import TranscriptCaptureSpool
@@ -32,6 +33,7 @@ __all__ = [
     "PARSER_VERSION",
     "MAX_DELIVERY_ATTEMPTS",
     "drain_transcript_spool_once",
+    "drain_transcript_spools_once",
     "build_drain_document",
     "build_drain_documents",
 ]
@@ -133,7 +135,7 @@ def _drain_transcript_spool_once(
     requeued = 0
     if requeue_recoverable_quarantine:
         requeued = capture_spool.requeue_recoverable_quarantine(max_items=max(max_items, 0))
-    attempted = queued = queued_parts = delivery_pending = quarantined = retry_pending = 0
+    attempted = queued = queued_parts = delivery_pending = quarantined = retry_pending = post_attempts = 0
     part_budget = max(max_parts_per_tick, 0)
     network_used = False
     last_status = "idle"
@@ -157,6 +159,7 @@ def _drain_transcript_spool_once(
                 content_hash = _sha256(packed.body)
                 network_used = True
                 part_budget -= 1
+                post_attempts += 1
                 enqueue = ingress.enqueue_document(
                     source=dict(transport_source),
                     packed=packed,
@@ -223,6 +226,7 @@ def _drain_transcript_spool_once(
         "attempted_count": attempted,
         "queued_count": queued,
         "queued_part_count": queued_parts,
+        "post_attempt_count": post_attempts,
         "delivery_pending_count": delivery_pending,
         "quarantined_count": quarantined,
         "retry_pending_count": retry_pending,
@@ -316,3 +320,97 @@ def _validate_snapshot_source(
     keys = set(expected) | set(source)
     if any(expected.get(key) != source.get(key) for key in keys if key != "project"):
         raise ValueError("delivery_snapshot_invalid")
+
+
+def drain_transcript_spools_once(
+    *,
+    capture_spools: list[TranscriptCaptureSpool],
+    ingress: IngressQueueClient,
+    target_profile: str,
+    max_items: int = 5,
+    max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
+    requeue_recoverable_quarantine: bool = False,
+) -> dict:
+    """Drain multiple independent spools sequentially under one item/part budget.
+
+    No files are copied or dual-written. Each spool keeps its own lock, outbox,
+    and delivery checkpoint; the shared budget only bounds this tick.
+    """
+
+    if not capture_spools:
+        raise ValueError("at least one capture spool is required")
+    remaining_items = max(max_items, 0)
+    remaining_parts = max(max_parts_per_tick, 0)
+    per_spool = []
+    totals = Counter()
+    network_used = False
+    requeued_total = 0
+    last_status = "idle"
+    last_error_class = ""
+    for index, capture_spool in enumerate(capture_spools, start=1):
+        if remaining_items <= 0 or remaining_parts <= 0:
+            per_spool.append({"label": f"spool_{index}", "status": "budget_exhausted", "attempted_count": 0})
+            continue
+        report = drain_transcript_spool_once(
+            capture_spool=capture_spool,
+            ingress=ingress,
+            target_profile=target_profile,
+            max_items=remaining_items,
+            max_parts_per_tick=remaining_parts,
+            requeue_recoverable_quarantine=requeue_recoverable_quarantine,
+        )
+        attempted = int(report.get("attempted_count") or 0)
+        parts = int(report.get("queued_part_count") or 0)
+        remaining_items = max(remaining_items - attempted, 0)
+        remaining_parts = max(remaining_parts - int(report.get("post_attempt_count") or parts), 0)
+        network_used = network_used or bool(report.get("network_used"))
+        requeued_total += int(report.get("requeued_recoverable_count") or 0)
+        for key in ("attempted_count", "queued_count", "queued_part_count", "post_attempt_count", "delivery_pending_count", "quarantined_count", "retry_pending_count"):
+            totals[key] += int(report.get(key) or 0)
+        if report.get("last_status") != "idle":
+            last_status = str(report.get("last_status") or "")
+        if report.get("last_error_class"):
+            last_error_class = str(report.get("last_error_class") or "")
+        per_spool.append({
+            "label": f"spool_{index}",
+            "status": report.get("status"),
+            "attempted_count": attempted,
+            "queued_count": report.get("queued_count"),
+            "queued_part_count": parts,
+            "post_attempt_count": report.get("post_attempt_count"),
+            "delivery_pending_count": report.get("delivery_pending_count"),
+            "quarantined_count": report.get("quarantined_count"),
+            "retry_pending_count": report.get("retry_pending_count"),
+            "last_error_class": report.get("last_error_class"),
+        })
+
+    if totals["quarantined_count"]:
+        status = "quarantined"
+    elif totals["retry_pending_count"]:
+        status = "retry_pending"
+    elif totals["queued_count"] or totals["queued_part_count"]:
+        status = "queued"
+    elif requeued_total:
+        status = "requeued"
+    else:
+        status = "idle"
+    return {
+        "schema_version": DRAIN_SCHEMA_VERSION,
+        "status": status,
+        "last_status": last_status,
+        "spool_count": len(capture_spools),
+        "per_spool": per_spool,
+        "attempted_count": totals["attempted_count"],
+        "queued_count": totals["queued_count"],
+        "queued_part_count": totals["queued_part_count"],
+        "post_attempt_count": totals["post_attempt_count"],
+        "delivery_pending_count": totals["delivery_pending_count"],
+        "quarantined_count": totals["quarantined_count"],
+        "retry_pending_count": totals["retry_pending_count"],
+        "requeued_recoverable_count": requeued_total,
+        "last_error_class": last_error_class,
+        "mutation_performed": bool(totals["attempted_count"] or requeued_total),
+        "network_used": network_used,
+        "raw_locator_printed": False,
+        "raw_transcript_printed": False,
+    }

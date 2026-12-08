@@ -165,7 +165,9 @@ query, native memory, GC safety는 `neurons` 책임이다.
 </thead>
 <tbody>
 <tr><td><code>dendrite transcript-capture</code></td><td>provider hook payload를 locator-only capture request로 spool. <code>--kickstart-label</code>은 spool 이후 thin shipper LaunchAgent를 best-effort로 깨우는 선택 옵션.</td></tr>
-<tr><td><code>dendrite transcript-drain</code></td><td>capture spool의 locator request를 bounded tick으로 읽어 redacted enqueue payload를 <code>POST 18080</code> ingress queue로 전달.</td></tr>
+<tr><td><code>dendrite transcript-drain</code></td><td>capture spool의 locator request를 bounded tick으로 읽어 redacted enqueue payload를 <code>POST 18080</code> ingress queue로 전달. 반복 가능한 <code>--spool-dir</code>/<code>--extra-spool-dir</code>은 파일 복사 없이 여러 spool을 하나의 bounded 예산으로 순차 drain.</td></tr>
+<tr><td><code>dendrite spool-coalesce</code></td><td>같은 <code>(provider, session_id)</code> pending 중복을 기본 dry-run으로 집계하고, <code>--apply</code>일 때만 이전 중복을 삭제하지 않고 rollback 가능한 <code>coalesced/</code>로 보존 이동.</td></tr>
+<tr><td><code>dendrite hook-doctor</code></td><td>spool depth/project provenance/quarantine reason 분포와 provider hook·drain LaunchAgent managed-runtime 여부를 읽기 전용 aggregate JSON으로 진단.</td></tr>
 <tr><td><code>dendrite transcript-migrate</code></td><td>모든 historical provider session에 대해 locator-only capture request를 bulk-spool. <code>--dry-run</code>은 enumerate/count만, <code>--provider</code>/<code>--limit</code>로 범위 제한. authority는 neurons가 재해석.</td></tr>
 <tr><td><code>dendrite capture-fixture</code> · <code>dendrite capture</code></td><td>JSON fixture / stdin JSON을 minimized local event로 spool.</td></tr>
 <tr><td><code>dendrite source-catalog scan</code></td><td>public <code>SourceRef</code> metadata와 private local index를 작성(<code>--sync-policy</code> 기본 metadata_only).</td></tr>
