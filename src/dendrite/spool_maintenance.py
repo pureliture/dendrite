@@ -31,6 +31,7 @@ _LEGACY_MARKERS = ("session-compactor", "rag-ingress", "workspace-advisor")
 _SECRETISH_MARKERS = ("BACKEND_" + "API_KEY", "PRIVATE KEY-----", "xoxb-", "ghp_")
 _SUPPORTED_PROVIDERS = frozenset(supported_names())
 _SAFE_COUNTER_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SPOOL_OPTION_VALUE_RE = re.compile(r"(--(?:capture-spool|spool-dir|extra-spool-dir)(?:\s+|=))(?:'[^']*'|\"[^\"]*\"|\S+)")
 
 
 def coalesce_spool_duplicates(root: Path | str, *, apply: bool = False) -> dict:
@@ -381,8 +382,11 @@ def _launchagent_report(home: Path) -> dict:
             normalized = " ".join(" ".join(value for _key, value in _walk_json_strings(parsed)).split()).lower()
         except Exception:
             normalized = " ".join(raw.decode("utf-8", errors="replace").split()).lower()
-        if any(marker in normalized for marker in _LEGACY_MARKERS) or any(
-            marker.lower() in normalized for marker in _SECRETISH_MARKERS
+        legacy_spool = str(home / "Library" / "Application Support" / "session-compactor" / "spool").lower()
+        marker_text = normalized.replace(legacy_spool, "<legacy-spool>")
+        marker_text = _SPOOL_OPTION_VALUE_RE.sub(r"\1<spool>", marker_text)
+        if any(marker in marker_text for marker in _LEGACY_MARKERS) or any(
+            marker.lower() in marker_text for marker in _SECRETISH_MARKERS
         ):
             saw_legacy = True
         elif "dendrite" in normalized and "--capture-spool" in normalized:
