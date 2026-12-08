@@ -373,14 +373,14 @@ def _launchagent_report(home: Path) -> dict:
         except OSError:
             saw_legacy = True
             continue
+        if b"transcript-drain" not in raw.lower():
+            continue
+        saw_drain = True
         try:
             parsed = plistlib.loads(raw)
             normalized = " ".join(" ".join(value for _key, value in _walk_json_strings(parsed)).split()).lower()
-        except (ValueError, TypeError, plistlib.InvalidFileException):
+        except Exception:
             normalized = " ".join(raw.decode("utf-8", errors="replace").split()).lower()
-        if "transcript-drain" not in normalized:
-            continue
-        saw_drain = True
         if any(marker in normalized for marker in _LEGACY_MARKERS) or any(
             marker.lower() in normalized for marker in _SECRETISH_MARKERS
         ):
