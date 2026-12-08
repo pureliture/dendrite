@@ -3,19 +3,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .providers.normalize import normalize_provider_capture_request
+from .providers.normalize import PROJECT_PROVENANCE_MIGRATION_FALLBACK, normalize_provider_capture_request
 
 
 def build_migration_request(provider: str, path: Path, *, project: str = "") -> dict:
     payload = {"transcript_path": str(path)}
-    return normalize_provider_capture_request(provider, payload, project=project)
+    return normalize_provider_capture_request(
+        provider, payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )
 
 
 def build_hermes_migration_request(
     db_path: Path, session_id: str, *, project: str = "", profile: str = "default"
 ) -> dict:
     payload = {"transcript_path": str(db_path), "session_id": session_id, "hermes_profile": profile}
-    return normalize_provider_capture_request("hermes", payload, project=project)
+    return normalize_provider_capture_request(
+        "hermes", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )
 
 
 def build_grok_migration_request(path: Path, *, project: str = "") -> dict:
@@ -27,7 +31,9 @@ def build_grok_migration_request(path: Path, *, project: str = "") -> dict:
         "session_id": session_id,
         "sessionId": session_id,
     }
-    return normalize_provider_capture_request("grok", payload, project=project)
+    return normalize_provider_capture_request(
+        "grok", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )
 
 
 def build_opencode_migration_request(db_path: Path, session_id: str, *, project: str = "") -> dict:
@@ -38,7 +44,9 @@ def build_opencode_migration_request(db_path: Path, session_id: str, *, project:
         "sessionId": session_id,
         "sessionID": session_id,
     }
-    return normalize_provider_capture_request("opencode", payload, project=project)
+    return normalize_provider_capture_request(
+        "opencode", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )
 
 
 def build_devin_migration_request(session_id: str, main_chain_id: int, *, project: str = "") -> dict:
@@ -47,4 +55,6 @@ def build_devin_migration_request(session_id: str, main_chain_id: int, *, projec
         "session_id": session_id,
         "prompt_id": f"migration-{main_chain_id}",
     }
-    return normalize_provider_capture_request("devin", payload, project=project)
+    return normalize_provider_capture_request(
+        "devin", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )

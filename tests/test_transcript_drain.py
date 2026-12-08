@@ -86,6 +86,7 @@ def test_transcript_drain_enqueues_redacted_document_and_acks_spool(tmp_path, mo
     assert payload["targetProfile"] == "index-transcript-memory"
     assert payload["kind"] == "conversation_chunk"
     assert document["metadata"]["project"] == "neurons"
+    assert document["metadata"]["project_provenance"] == "payload_cwd"
     assert document["metadata"]["agent_id"] == "codex-transcript-capture"
     assert "secret-123" not in serialized
     assert "/Users/example/private/file.txt" not in serialized
