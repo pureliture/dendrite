@@ -50,6 +50,34 @@ PROJECT_SOURCE_PATH_KEYS = (
     "currentWorkingDirectory", "current_working_directory",
     "workingDirectory", "working_directory",
 )
+PROJECT_WORKSPACE_PAYLOAD_KEYS = frozenset({
+    "workspacePath", "workspace_path", "workspaceRoot", "workspace_root",
+})
+PROJECT_CWD_PAYLOAD_KEYS = frozenset({
+    "cwd", "currentWorkingDirectory", "current_working_directory",
+    "workingDirectory", "working_directory",
+})
+PROJECT_PROVENANCE_PAYLOAD_WORKSPACE = "payload_workspace"
+PROJECT_PROVENANCE_PAYLOAD_CWD = "payload_cwd"
+PROJECT_PROVENANCE_CLI_FALLBACK = "cli_fallback"
+PROJECT_PROVENANCE_MIGRATION_FALLBACK = "migration_fallback"
+PROJECT_PROVENANCE_PROVIDER_METADATA = "provider_metadata"
+PROJECT_PROVENANCE_UNKNOWN_FALLBACK = "unknown_fallback"
+PROJECT_PROVENANCE_DERIVED_WORKTREE = "derived_worktree"
+PROJECT_PROVENANCE_VALUES = frozenset({
+    PROJECT_PROVENANCE_PAYLOAD_WORKSPACE,
+    PROJECT_PROVENANCE_PAYLOAD_CWD,
+    PROJECT_PROVENANCE_CLI_FALLBACK,
+    PROJECT_PROVENANCE_MIGRATION_FALLBACK,
+    PROJECT_PROVENANCE_PROVIDER_METADATA,
+    PROJECT_PROVENANCE_UNKNOWN_FALLBACK,
+    PROJECT_PROVENANCE_DERIVED_WORKTREE,
+})
+PROJECT_FALLBACK_PROVENANCE_VALUES = frozenset({
+    PROJECT_PROVENANCE_CLI_FALLBACK,
+    PROJECT_PROVENANCE_MIGRATION_FALLBACK,
+})
+WORKTREE_PROJECT_MARKERS = (".claude-worktrees", "claude-worktrees", ".worktrees")
 DEVIN_OPAQUE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
@@ -71,12 +99,16 @@ def canonicalize_project(project: str) -> str:
     if not parts:
         return ""
     lower_parts = [p.lower() for p in parts]
-    for marker in (".claude-worktrees", "claude-worktrees"):
-        if marker in lower_parts:
-            idx = lower_parts.index(marker)
+    marker_indexes = [
+        lower_parts.index(marker)
+        for marker in WORKTREE_PROJECT_MARKERS
+        if marker in lower_parts
+    ]
+    if marker_indexes:
+        idx = min(marker_indexes)
+        if idx > 0:
             parts = parts[:idx]
             lower_parts = lower_parts[:idx]
-            break
     if "projects" in lower_parts:
         idx = lower_parts.index("projects")
         if idx + 1 < len(parts):
@@ -100,22 +132,28 @@ def _canonicalize_project_slug(value: str) -> str | None:
 
 
 def first_workspace_path(payload: dict) -> str:
-    for path in _iter_project_source_paths(payload):
+    for path, _provenance in _iter_project_source_entries(payload):
         return path
     return ""
 
 
-def _iter_project_source_paths(payload: dict):
+def _iter_project_source_entries(payload: dict):
     paths = payload.get("workspacePaths")
     if isinstance(paths, list):
         for path in paths:
             usable = _usable_project_source_path(path)
             if usable:
-                yield usable
+                yield usable, PROJECT_PROVENANCE_PAYLOAD_WORKSPACE
     for key in PROJECT_SOURCE_PATH_KEYS:
         usable = _usable_project_source_path(payload.get(key))
         if usable:
-            yield usable
+            if key in PROJECT_WORKSPACE_PAYLOAD_KEYS:
+                provenance = PROJECT_PROVENANCE_PAYLOAD_WORKSPACE
+            elif key in PROJECT_CWD_PAYLOAD_KEYS:
+                provenance = PROJECT_PROVENANCE_PAYLOAD_CWD
+            else:
+                provenance = PROJECT_PROVENANCE_PAYLOAD_WORKSPACE
+            yield usable, provenance
 
 
 def _usable_project_source_path(value) -> str:
@@ -160,20 +198,43 @@ def has_workspace_path(payload: dict) -> bool:
     return bool(first_workspace_path(payload))
 
 
-def resolve_project(payload: dict, fallback: str, *, provider: str = "") -> str:
-    first = first_workspace_path(payload)
-    if first:
-        return canonicalize_project(first)
+def project_provenance_for_path(path: str, default_provenance: str) -> str:
+    parts = [p.lower() for p in str(path or "").replace("\\", "/").split("/") if p]
+    if any(marker in parts for marker in WORKTREE_PROJECT_MARKERS):
+        return PROJECT_PROVENANCE_DERIVED_WORKTREE
+    return default_provenance
+
+
+def resolve_project_with_provenance(
+    payload: dict,
+    fallback: str,
+    *,
+    provider: str = "",
+    fallback_provenance: str = PROJECT_PROVENANCE_CLI_FALLBACK,
+) -> tuple[str, str]:
+    for path, payload_provenance in _iter_project_source_entries(payload):
+        return canonicalize_project(path), project_provenance_for_path(path, payload_provenance)
     if provider == "antigravity":
         conversation_id = provider_session_id(provider, payload)
         from .antigravity import resolve_antigravity_project, session_project_fallback
 
         metadata_project = resolve_antigravity_project(conversation_id)
         if metadata_project:
-            return canonicalize_project(metadata_project)
+            return (
+                canonicalize_project(metadata_project),
+                project_provenance_for_path(metadata_project, PROJECT_PROVENANCE_PROVIDER_METADATA),
+            )
         if conversation_id:
-            return session_project_fallback(conversation_id)
-    return canonicalize_project(fallback)
+            return session_project_fallback(conversation_id), PROJECT_PROVENANCE_UNKNOWN_FALLBACK
+    return (
+        canonicalize_project(fallback),
+        project_provenance_for_path(fallback, fallback_provenance),
+    )
+
+
+def resolve_project(payload: dict, fallback: str, *, provider: str = "") -> str:
+    project, _provenance = resolve_project_with_provenance(payload, fallback, provider=provider)
+    return project
 
 
 def validate_devin_stop_payload(payload: dict) -> tuple[str, str]:
@@ -188,9 +249,17 @@ def validate_devin_stop_payload(payload: dict) -> tuple[str, str]:
     return session_id, prompt_id
 
 
-def normalize_provider_capture_request(provider: str, payload: dict, *, project: str) -> dict:
+def normalize_provider_capture_request(
+    provider: str,
+    payload: dict,
+    *,
+    project: str,
+    fallback_provenance: str = PROJECT_PROVENANCE_CLI_FALLBACK,
+) -> dict:
     if provider not in SUPPORTED_TRANSCRIPT_PROVIDERS | SOURCE_UNPROVEN_PROVIDERS:
         raise ValueError(f"unsupported provider: {provider}")
+    if fallback_provenance not in PROJECT_FALLBACK_PROVENANCE_VALUES:
+        raise ValueError("unsupported project fallback provenance")
     raw_fields = sorted(RAW_TRANSCRIPT_FIELDS & set(payload))
     if raw_fields:
         raise ValueError(f"transcript content fields are not allowed in hook payload: {', '.join(raw_fields)}")
@@ -200,7 +269,17 @@ def normalize_provider_capture_request(provider: str, payload: dict, *, project:
         session_id, devin_prompt_id = validate_devin_stop_payload(payload)
     else:
         session_id = str(payload.get("session_id") or provider_session_id(provider, payload))
-    project = canonicalize_project(project) if provider == "devin" else resolve_project(payload, project, provider=provider)
+    if provider == "devin":
+        project_input = project
+        project = canonicalize_project(project_input)
+        project_provenance = project_provenance_for_path(project_input, fallback_provenance)
+    else:
+        project, project_provenance = resolve_project_with_provenance(
+            payload,
+            project,
+            provider=provider,
+            fallback_provenance=fallback_provenance,
+        )
     locator = extract_source_locator(provider, payload)
     if provider == "devin" and not locator:
         raise ValueError("devin source locator unavailable")
@@ -226,6 +305,7 @@ def normalize_provider_capture_request(provider: str, payload: dict, *, project:
     public_summary = {
         "provider": provider,
         "project": project,
+        "project_provenance": project_provenance,
         "source_status": source_status,
         "source_locator_hash": locator_hash,
         "source_locator_version_hash": locator_version_hash,
@@ -241,6 +321,7 @@ def normalize_provider_capture_request(provider: str, payload: dict, *, project:
         "request_id": request_id,
         "provider": provider,
         "project": project,
+        "project_provenance": project_provenance,
         "event_type": event_type,
         "observed_at": observed_at,
         "session_id_hash": sha256(session_hash_seed),
@@ -377,6 +458,11 @@ def normalize_legacy_capture_request(request: dict) -> dict:
 
 def validate_capture_request(request: dict) -> dict:
     request = normalize_legacy_capture_request(request)
+    if "project_provenance" in request and (
+        not isinstance(request["project_provenance"], str)
+        or request["project_provenance"] not in PROJECT_PROVENANCE_VALUES
+    ):
+        raise ValueError("unsupported project_provenance")
     required = {
         "schema_version", "request_id", "provider", "project", "event_type",
         "session_id_hash", "source_locator", "redaction_version", "privacy_level", "content_policy",

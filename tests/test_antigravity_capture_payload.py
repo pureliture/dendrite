@@ -298,7 +298,9 @@ def test_antigravity_project_derived_from_conversation_metadata(tmp_path, monkey
     request = normalize_provider_capture_request("antigravity", payload, project=PROJECT)
 
     assert request["project"] == "metadata-project"
+    assert request["project_provenance"] == "provider_metadata"
     assert request["public_summary"]["project"] == "metadata-project"
+    assert request["public_summary"]["project_provenance"] == "provider_metadata"
     assert CONVERSATION_ID not in json.dumps(request["public_summary"], sort_keys=True)
     assert str(metadata_root) not in json.dumps(request["public_summary"], sort_keys=True)
 
@@ -511,6 +513,8 @@ def test_antigravity_project_uses_session_fallback_without_workspace_metadata(tm
     ).hexdigest()[:8] + "(session)"
     assert request["project"] == expected
     assert request["project"] != PROJECT
+    assert request["project_provenance"] == "unknown_fallback"
+    assert request["public_summary"]["project_provenance"] == "unknown_fallback"
     assert CONVERSATION_ID not in request["project"]
     assert CONVERSATION_ID not in json.dumps(request["public_summary"], sort_keys=True)
 

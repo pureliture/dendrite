@@ -687,6 +687,7 @@ def test_devin_drain_derives_project_from_working_directory(tmp_path, monkeypatc
     request = _capture_request(db)
     doc = build_drain_document(request)
     assert doc.metadata.get("project") == "brainrepo"
+    assert doc.metadata.get("project_provenance") == "provider_metadata"
 
 
 def test_devin_drain_keeps_fallback_label_when_directory_missing(tmp_path, monkeypatch):

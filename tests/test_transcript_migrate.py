@@ -130,6 +130,7 @@ def test_build_migration_request_is_valid_locator_only(tmp_path):
     assert req["content_policy"] == "locator_only"
     assert req["source_locator"]["runtime_handle"] == str(path)
     assert req["source_locator"]["locator_hash"].startswith("sha256:")
+    assert req["project_provenance"] == "migration_fallback"
 
 
 def test_parse_source_root_overrides(tmp_path):

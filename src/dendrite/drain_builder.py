@@ -181,6 +181,8 @@ def pack_part(
     }
     if provider == "hermes" and request.get("hermes_profile"):
         metadata["hermes_profile"] = str(request["hermes_profile"])
+    if request.get("project_provenance"):
+        metadata["project_provenance"] = str(request["project_provenance"])
     body = _render_markdown(metadata, content)
     content_hash = sha256(body)
     filename = (
@@ -253,6 +255,7 @@ def _devin_project_derived_request(request: dict) -> dict:
         from pathlib import Path
 
         from .providers.locators import validate_trusted_devin_store_path
+        from .providers.normalize import PROJECT_PROVENANCE_PROVIDER_METADATA, project_provenance_for_path
         from .source_adapters.devin import (
             derive_devin_project_label,
             read_devin_session_working_directory,
@@ -269,6 +272,12 @@ def _devin_project_derived_request(request: dict) -> dict:
         derived = derive_devin_project_label(working_directory, str(request.get("project") or "devin-cli"))
         if not derived or derived == request.get("project"):
             return request
-        return {**request, "project": derived}
+        return {
+            **request,
+            "project": derived,
+            "project_provenance": project_provenance_for_path(
+                working_directory, PROJECT_PROVENANCE_PROVIDER_METADATA
+            ),
+        }
     except Exception:  # noqa: BLE001
         return request
