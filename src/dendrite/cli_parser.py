@@ -1,7 +1,7 @@
 """CLI argument parsing."""
 from __future__ import annotations
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, BooleanOptionalAction
 
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
@@ -68,6 +68,16 @@ def build_parser() -> ArgumentParser:
     coalesce.add_argument("--spool-dir", required=True)
     coalesce.add_argument("--dry-run", action="store_true", help="report only; this is the default")
     coalesce.add_argument("--apply", action="store_true", help="move older duplicates into rollback-preserving coalesced/")
+
+    requeue = subparsers.add_parser("quarantine-requeue", help="selectively requeue bounded recoverable quarantine captures")
+    requeue.add_argument("--spool-dir", required=True, help="capture spool root to inspect or mutate with --apply")
+    requeue.add_argument("--provider", action="append", default=[], help="provider filter; repeatable")
+    requeue.add_argument("--error-class", action="append", default=[], help="quarantine error class filter; repeatable")
+    requeue.add_argument("--dry-run", action="store_true", help="report only; this is the default")
+    requeue.add_argument("--apply", action="store_true", help="move selected quarantine entries to pending")
+    requeue.add_argument("--max-items", type=int, default=100, help="maximum sessions requeued in one apply; must be positive")
+    requeue.add_argument("--require-parse-ok", action=BooleanOptionalAction, default=True, help="select only entries that pass the current parser")
+    requeue.add_argument("--require-project-evidence", action=BooleanOptionalAction, default=True, help="select only entries with non-fallback project evidence")
 
     hook_doctor = subparsers.add_parser("hook-doctor", help="read-only aggregate diagnostics for spools and provider hooks")
     hook_doctor.add_argument("--spool-dir", action="append", required=True, help="spool root to inspect; repeatable for current/legacy roots")
