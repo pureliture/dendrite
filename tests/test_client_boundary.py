@@ -64,3 +64,31 @@ def test_dendrite_source_does_not_contain_server_brain_authority_symbols() -> No
                 violations.append(f"{path.relative_to(PROJECT_ROOT)} contains {fragment}")
 
     assert violations == []
+
+
+def test_dendrite_source_and_tests_contain_no_launchctl_calls() -> None:
+    self_path = Path(__file__).resolve()
+    tests_root = PROJECT_ROOT / "tests"
+    violations: list[str] = []
+    for base in (SRC_ROOT, tests_root):
+        for path in sorted(base.rglob("*.py")):
+            if path.resolve() == self_path:
+                continue
+            text = path.read_text(encoding="utf-8")
+            lowered = text.lower()
+            for marker in ("launchctl", "best_effort_kickstart_launchagent"):
+                if marker in lowered:
+                    violations.append(f"{path.relative_to(PROJECT_ROOT)} contains {marker}")
+            tree = ast.parse(text, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    val_lower = node.value.lower()
+                    for marker in ("launchctl", "best_effort_kickstart_launchagent"):
+                        if marker in val_lower:
+                            violations.append(
+                                f"{path.relative_to(PROJECT_ROOT)}:{node.lineno} string contains {marker}"
+                            )
+                elif isinstance(node, ast.Name) and node.id == "best_effort_kickstart_launchagent":
+                    violations.append(f"{path.relative_to(PROJECT_ROOT)}:{node.lineno} references {node.id}")
+
+    assert violations == []

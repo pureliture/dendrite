@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .capture_spool import TranscriptCaptureSpool
+from .drain_trigger import spawn_detached_drain
 from .providers.normalize import normalize_provider_capture_request
 
 
@@ -88,6 +89,11 @@ def run_headless_capture(
         )
         return agy_rc
 
+    ingress_url = (runtime_env.get("AK_INGRESS_URL") or runtime_env.get("DENDRITE_INGRESS_URL") or "").strip()
+    drain_triggered = False
+    if ingress_url:
+        drain_triggered = spawn_detached_drain(capture_spool=spool, ingress_url=ingress_url)
+
     source_locator = request.get("source_locator") or {}
     print(
         json.dumps(
@@ -100,6 +106,7 @@ def run_headless_capture(
                 "event_type": request["event_type"],
                 "source_locator_hash": source_locator.get("locator_hash", ""),
                 "spool_file": str(path),
+                "drain_triggered": drain_triggered,
             },
             sort_keys=True,
         )

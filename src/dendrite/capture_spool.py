@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time
@@ -48,18 +49,30 @@ class TranscriptCaptureSpool:
     def quarantine_with_failure(self, processing_path: Path | str, failure: dict | None = None) -> Path:
         source = Path(processing_path)
         if failure is not None:
-            request = json.loads(source.read_text(encoding="utf-8"))
-            request["last_failure"] = dict(failure)
-            self._spool.replace_json(source, request)
+            try:
+                request = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                request = None
+            if isinstance(request, dict):
+                request["last_failure"] = dict(failure)
+                self._spool.replace_json(source, request)
         return self._spool.move_to(source, "quarantine")
 
     def requeue_with_failure(self, processing_path: Path | str, failure: dict | None = None) -> Path:
         source = Path(processing_path)
         if failure is not None:
-            request = json.loads(source.read_text(encoding="utf-8"))
+            try:
+                request = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                request = None
+            if not isinstance(request, dict):
+                return self._spool.move_to(source, "quarantine")
             request["last_failure"] = dict(failure)
             self._spool.replace_json(source, request)
         return self._spool.move_to(source, "pending")
+
+    def pending_or_processing_counts(self) -> tuple[int, int]:
+        return count_pending_and_processing(self.root)
 
     def requeue_recoverable_quarantine(
         self, *, max_items: int = 1, max_attempts: int = MAX_QUARANTINE_RETRY_ATTEMPTS
@@ -103,6 +116,30 @@ class TranscriptCaptureSpool:
 
     def depth_counts(self) -> dict[str, int]:
         return self._spool.depth_counts()
+
+
+def count_pending_and_processing(root: Path | str) -> tuple[int, int]:
+    """Count non-symlink *.json files in pending/ and processing/ without mutating disk."""
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise ValueError("capture spool root must not be a symlink")
+    if not root_path.is_dir():
+        return (0, 0)
+    counts: list[int] = []
+    for subdir in ("pending", "processing"):
+        dir_path = root_path / subdir
+        if dir_path.is_symlink():
+            raise ValueError(f"capture spool subdirectory must not be a symlink: {subdir}")
+        if not dir_path.is_dir():
+            counts.append(0)
+            continue
+        count = 0
+        with os.scandir(dir_path) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and not entry.is_symlink() and entry.is_file(follow_symlinks=False):
+                    count += 1
+        counts.append(count)
+    return (counts[0], counts[1])
 
 
 def _is_recoverable_quarantine_request(request: dict, *, max_attempts: int) -> bool:

@@ -290,11 +290,6 @@ def test_hook_doctor_reports_spool_aggregates_and_current_hooks_without_paths(tm
     claude = home / ".claude" / "settings.json"
     claude.parent.mkdir(parents=True)
     claude.write_text(json.dumps({"hooks": {"Stop": [{"command": "dendrite transcript-capture --provider claude --project dendrite --spool <private> --stdin-json --non-fatal"}]}}), encoding="utf-8")
-    agents = home / "Library" / "LaunchAgents"
-    agents.mkdir(parents=True)
-    (agents / "com.dendrite.transcript-drain.plist").write_text(
-        "<plist><string>dendrite transcript-drain --capture-spool &lt;private&gt;</string></plist>", encoding="utf-8"
-    )
 
     report = build_hook_doctor_report([root], home=home)
 
@@ -302,13 +297,15 @@ def test_hook_doctor_reports_spool_aggregates_and_current_hooks_without_paths(tm
     spool = report["spools"][0]
     assert spool["depth_counts"]["pending"] == 1
     assert spool["depth_counts"]["quarantine"] == 1
+    assert spool["stale_warning_present"] is False
+    assert spool["stale_count"] == 0
     assert spool["project_provenance"]["present_count"] == 1
     assert spool["project_provenance"]["missing_count"] == 1
     assert spool["quarantine"]["error_class_counts"] == {"source_parse_failed": 1}
     assert spool["quarantine"]["parse_failure_reason_counts"] == {"missing_terminal_assistant": 1}
     assert report["provider_hooks"]["claude"]["status"] == "ok"
     assert report["provider_hooks"]["omp"]["status"] == "not_configured"
-    assert report["launchagent"]["status"] == "ok"
+    assert report["launchagent"] == {"status": "ok", "finding": "launchagent_absent_expected", "candidate_count": 0}
     serialized = json.dumps(report)
     assert str(root) not in serialized
     assert str(home) not in serialized
@@ -419,16 +416,13 @@ def test_hook_doctor_skips_malformed_unrelated_launchagent_plist(tmp_path):
     agents = home / "Library" / "LaunchAgents"
     agents.mkdir(parents=True)
     (agents / "unrelated.plist").write_text("<plist><dict></dict></plist>junk-after-document", encoding="utf-8")
-    (agents / "com.dendrite.transcript-drain.plist").write_text(
-        "<plist><string>dendrite transcript-drain --capture-spool &lt;private&gt;</string></plist>", encoding="utf-8"
-    )
 
     report = build_hook_doctor_report([root], home=home)
 
-    assert report["launchagent"]["status"] == "ok"
+    assert report["launchagent"] == {"status": "ok", "finding": "launchagent_absent_expected", "candidate_count": 1}
 
 
-def test_hook_doctor_dual_spool_legacy_path_is_not_legacy_runtime(tmp_path):
+def test_hook_doctor_marks_present_drain_launchagent_degraded(tmp_path):
     root = tmp_path / "spool"
     (root / "pending").mkdir(parents=True)
     home = tmp_path / "home"
@@ -445,7 +439,97 @@ def test_hook_doctor_dual_spool_legacy_path_is_not_legacy_runtime(tmp_path):
 
     report = build_hook_doctor_report([root], home=home)
 
-    assert report["launchagent"] == {"status": "ok", "finding": "managed_drain_entry_present", "candidate_count": 1}
+    assert report["status"] == "degraded"
+    assert report["launchagent"] == {
+        "status": "degraded",
+        "finding": "deprecated_drain_launchagent_present",
+        "candidate_count": 1,
+    }
+
+
+def test_hook_doctor_marks_kickstart_label_hook_and_stale_warning_degraded(tmp_path):
+    root = tmp_path / "spool"
+    (root / "pending").mkdir(parents=True)
+    (root / ".stale-spool-warning.json").write_text(
+        json.dumps({"schema_version": "dendrite_stale_spool_warning.v1", "status": "stale_pending_detected", "stale_count": 2}),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    claude = home / ".claude" / "settings.json"
+    claude.parent.mkdir(parents=True)
+    claude.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [
+                        {
+                            "command": (
+                                "dendrite transcript-capture --provider claude --project dendrite "
+                                "--spool <private> --stdin-json --non-fatal --kickstart-label com.dendrite.transcript-drain"
+                            )
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = build_hook_doctor_report([root], home=home)
+
+    assert report["status"] == "degraded"
+    assert report["spools"][0]["stale_warning_present"] is True
+    assert report["spools"][0]["stale_count"] == 2
+    assert report["provider_hooks"]["claude"] == {"status": "degraded", "finding": "legacy_or_unmanaged_capture_entry"}
+    codes = {item["code"] for item in report["findings"]}
+    assert "stale_spool_warning" in codes
+    assert "legacy_or_unmanaged_capture_entry" in codes
+    assert str(root) not in json.dumps(report)
+
+
+def test_quarantine_requeue_recovers_dead_pid_lock_via_shared_drain_lock(tmp_path):
+    from dendrite.drain_lock import LOCK_SCHEMA_VERSION
+    from dendrite.spool_maintenance import requeue_quarantine
+
+    root = tmp_path / "spool"
+    for state in ("pending", "processing", "quarantine", "acked"):
+        (root / state).mkdir(parents=True)
+    source = tmp_path / "session.jsonl"
+    req = _codex_capture_request(source, "dead-lock-session")
+    _write_capture(
+        root / "quarantine" / "recover.json",
+        "codex",
+        "dead-lock-session",
+        failure={"error_class": "ingress_unreachable"},
+    )
+    # Replace with valid capture request carrying source_locator
+    req["last_failure"] = {"error_class": "ingress_unreachable"}
+    (root / "quarantine" / "recover.json").write_text(json.dumps(req), encoding="utf-8")
+    lock_path = root / ".transcript-drain.lock"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "schema_version": LOCK_SCHEMA_VERSION,
+                "pid": 999_999_999,
+                "acquired_at": "2026-01-01T00:00:00+00:00",
+                "acquired_epoch": 1_700_000_000.0,
+                "ttl_seconds": 600.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(lock_path, 0o600)
+
+    report = requeue_quarantine(root, apply=True)
+
+    assert report["status"] == "applied"
+    assert report["requeued_count"] == 1
+    assert report["lock_unavailable"] is False
+    assert lock_path.read_bytes() == b""
+
+
+def _codex_capture_request(source: Path, session: str) -> dict:
+    return _codex_request(source, session)
 
 
 def test_hook_doctor_cli_returns_aggregate_json(tmp_path, monkeypatch, capsys):

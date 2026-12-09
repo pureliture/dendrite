@@ -150,17 +150,20 @@ def test_cli_transcript_capture_spools_stdin_payload_without_leaking_locator(tmp
     assert stored["source_locator"]["runtime_handle"] == str(transcript)
 
 
-def test_cli_transcript_capture_best_effort_kickstarts_after_spooling(tmp_path, monkeypatch, capsys):
+def test_cli_transcript_capture_triggers_detached_drain_after_spooling(tmp_path, monkeypatch, capsys):
+    import sys
+
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = _antigravity_stop_payload(str(transcript))
     calls = []
 
-    def fake_run(*args, **kwargs):
-        calls.append((args, kwargs))
+    def fake_popen(argv, **kwargs):
+        calls.append((list(argv), dict(kwargs)))
+        return object()
 
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-    monkeypatch.setattr("dendrite.cli.subprocess.run", fake_run)
+    monkeypatch.setattr("dendrite.drain_trigger.subprocess.Popen", fake_popen)
 
     assert (
         main(
@@ -173,6 +176,8 @@ def test_cli_transcript_capture_best_effort_kickstarts_after_spooling(tmp_path, 
                 "--spool",
                 str(tmp_path / "capture-spool"),
                 "--stdin-json",
+                "--ingress-url",
+                "http://127.0.0.1:18080",
                 "--kickstart-label",
                 "com.dendrite.transcript-drain",
             ]
@@ -182,10 +187,12 @@ def test_cli_transcript_capture_best_effort_kickstarts_after_spooling(tmp_path, 
 
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "spooled"
-    assert calls
-    argv = calls[0][0][0]
-    assert argv[:2] == ["launchctl", "kickstart"]
-    assert argv[2].endswith("/com.dendrite.transcript-drain")
+    assert output["drain_triggered"] is True
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:5] == [sys.executable, "-m", "dendrite", "transcript-drain", "--once"]
+    assert kwargs["start_new_session"] is True
+    assert kwargs["close_fds"] is True
 
 
 def test_antigravity_capture_rejects_raw_transcript_content(tmp_path):

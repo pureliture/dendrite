@@ -128,3 +128,32 @@ def test_provider_event_normalizer_hashes_raw_prompt() -> None:
 
 def test_no_op_hook_response_is_empty() -> None:
     assert no_op_hook_response("codex") == ""
+
+
+def test_hook_plan_includes_non_mutating_session_start_catchup_and_fallbacks() -> None:
+    expected_supported = {
+        "claude": "SessionStart",
+        "gemini": "SessionStart",
+        "omp": "session_start",
+        "hermes": "on_session_start",
+        "antigravity": "SessionStart",
+        "grok": "SessionStart",
+    }
+    for provider, event in expected_supported.items():
+        plan = build_provider_hook_plan(
+            provider=provider, action="install", ingress_url="http://127.0.0.1:18080"
+        )
+        catchup = plan["session_start_catchup"]
+        assert catchup["supported"] is True
+        assert catchup["event"] == event
+        assert catchup["mutation_performed"] is False
+        assert catchup["planned_argv"][:2] == ["dendrite", "transcript-catchup"]
+        assert "--ingress-url" in catchup["planned_argv"]
+
+    for provider in ("codex", "opencode", "devin"):
+        plan = build_provider_hook_plan(provider=provider, action="install")
+        catchup = plan["session_start_catchup"]
+        assert catchup["supported"] is False
+        assert catchup["fallback"] == "next_capture_detached_drain"
+        assert catchup["planned_argv"] == []
+        assert catchup["mutation_performed"] is False

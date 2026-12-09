@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess  # noqa: F401 -- monkeypatch surface (dendrite.cli.subprocess)
 import sys  # noqa: F401 -- monkeypatch surface
 
 from .cli_handlers import (
@@ -10,6 +9,7 @@ from .cli_handlers import (
     capture_event_from_stdin,
     capture_from_stdin,
     print_json,
+    transcript_catchup,
     transcript_migrate,
 )
 from .cli_parser import build_parser
@@ -52,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
                         action=args.action,
                         project=args.project,
                         capture_spool=args.capture_spool,
+                        ingress_url=args.ingress_url,
                     ),
                     ensure_ascii=False,
                     sort_keys=True,
@@ -61,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "transcript-capture":
         return capture_from_stdin(args)
+
+    if args.command == "transcript-catchup":
+        return transcript_catchup(args)
 
     if args.command == "spool-coalesce":
         if args.apply and args.dry_run:
@@ -142,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
                 target_profile=args.target_profile,
                 max_items=args.max_items,
                 requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
+                lock_ttl_seconds=args.lock_ttl_seconds,
+                stale_warning_seconds=args.stale_warning_seconds,
             )
         else:
             report = drain_transcript_spool_once(
@@ -150,6 +156,8 @@ def main(argv: list[str] | None = None) -> int:
                 target_profile=args.target_profile,
                 max_items=args.max_items,
                 requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
+                lock_ttl_seconds=args.lock_ttl_seconds,
+                stale_warning_seconds=args.stale_warning_seconds,
             )
         print_json(report)
         return 0 if report["status"] in {"idle", "queued", "requeued"} else 1

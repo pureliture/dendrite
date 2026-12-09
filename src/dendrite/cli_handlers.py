@@ -3,25 +3,18 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 from .capture import capture_event
-from .capture_spool import TranscriptCaptureSpool
+from .capture_spool import TranscriptCaptureSpool, count_pending_and_processing
+from .drain_trigger import spawn_detached_drain
 from .providers.normalize import has_workspace_path, normalize_provider_capture_request
 from .session_project_state import default_hermes_session_project_state_path
+from .spool_health import evaluate_stale_spool_warning
+from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
+from .transcript_ingest import IngressQueueClient
 from .migrate_runner import migrate, parse_source_root_overrides
-
-
-def best_effort_kickstart_launchagent(label: str) -> None:
-    subprocess.run(
-        ["launchctl", "kickstart", f"gui/{os.getuid()}/{label}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=2,
-        check=False,
-    )
 
 
 def print_json(payload: dict) -> None:
@@ -138,8 +131,17 @@ def capture_from_stdin(args) -> int:
             )
             return 0
         path = TranscriptCaptureSpool(args.spool).enqueue(request)
-        if args.kickstart_label:
-            best_effort_kickstart_launchagent(args.kickstart_label)
+        ingress_url = (getattr(args, "ingress_url", "") or os.environ.get("DENDRITE_INGRESS_URL", "")).strip()
+        drain_triggered = False
+        if not getattr(args, "no_drain", False) and ingress_url:
+            drain_triggered = spawn_detached_drain(
+                capture_spool=args.spool,
+                ingress_url=ingress_url,
+                extra_spool_dirs=tuple(getattr(args, "extra_spool_dir", ()) or ()),
+                target_profile=getattr(args, "target_profile", "index-transcript-memory"),
+                max_items=getattr(args, "drain_max_items", 20),
+                timeout_seconds=getattr(args, "drain_timeout_seconds", 10.0),
+            )
         source_locator = request.get("source_locator") or {}
         result = {
             "schema_version": "dendrite_transcript_capture_result.v1",
@@ -149,6 +151,7 @@ def capture_from_stdin(args) -> int:
             "project": request["project"],
             "event_type": request["event_type"],
             "source_locator_hash": source_locator.get("locator_hash", ""),
+            "drain_triggered": drain_triggered,
         }
         if request["provider"] != "devin":
             result["spool_file"] = str(path)
@@ -188,3 +191,159 @@ def transcript_migrate(args) -> int:
             }
         )
         return 1
+
+
+def _resolve_catchup_spools(args) -> list[str]:
+    spool_args = [str(s).strip() for s in (getattr(args, "spool_dir", ()) or ()) if str(s or "").strip()]
+    primary = str(getattr(args, "capture_spool", "") or "").strip()
+    if not primary and spool_args:
+        primary = spool_args.pop(0)
+    if not primary:
+        return []
+    ordered: list[str] = [primary]
+    seen: set[str] = {primary}
+    for entry in [*spool_args, *(getattr(args, "extra_spool_dir", ()) or ())]:
+        cleaned = str(entry or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
+
+
+def _evaluate_spools_warning(spool_paths: list[str], threshold_seconds: float) -> tuple[bool, int]:
+    any_warning = False
+    total_stale = 0
+    for spool_path in spool_paths:
+        path = Path(spool_path)
+        if not path.is_dir():
+            continue
+        warning = evaluate_stale_spool_warning(path, threshold_seconds=threshold_seconds)
+        if warning.get("stale_spool_warning"):
+            any_warning = True
+        total_stale += int(warning.get("stale_spool_count") or 0)
+    return any_warning, total_stale
+
+
+def transcript_catchup(args) -> int:
+    non_fatal = bool(getattr(args, "non_fatal", False))
+    try:
+        spool_paths = _resolve_catchup_spools(args)
+        if not spool_paths:
+            print_json(
+                {
+                    "schema_version": "dendrite_transcript_catchup_result.v1",
+                    "status": "error",
+                    "error_class": "spool_required",
+                    "drain_triggered": False,
+                }
+            )
+            return 0 if non_fatal else 2
+
+        total_pending = 0
+        total_processing = 0
+        for spool_path in spool_paths:
+            pending_c, processing_c = count_pending_and_processing(spool_path)
+            total_pending += pending_c
+            total_processing += processing_c
+
+        stale_threshold = float(getattr(args, "stale_warning_seconds", 86400.0))
+        if total_pending + total_processing == 0:
+            stale_warning, stale_count = _evaluate_spools_warning(spool_paths, stale_threshold)
+            print_json(
+                {
+                    "schema_version": "dendrite_transcript_catchup_result.v1",
+                    "status": "idle",
+                    "spool_count": len(spool_paths),
+                    "pending_count": 0,
+                    "processing_count": 0,
+                    "drain_triggered": False,
+                    "network_used": False,
+                    "stale_spool_warning": stale_warning,
+                    "stale_spool_count": stale_count,
+                }
+            )
+            return 0
+
+        ingress_url = (getattr(args, "ingress_url", "") or os.environ.get("DENDRITE_INGRESS_URL", "")).strip()
+        if not ingress_url:
+            stale_warning, stale_count = _evaluate_spools_warning(spool_paths, stale_threshold)
+            print_json(
+                {
+                    "schema_version": "dendrite_transcript_catchup_result.v1",
+                    "status": "error",
+                    "error_class": "ingress_url_required",
+                    "spool_count": len(spool_paths),
+                    "pending_count": total_pending,
+                    "processing_count": total_processing,
+                    "drain_triggered": False,
+                    "stale_spool_warning": stale_warning,
+                    "stale_spool_count": stale_count,
+                }
+            )
+            return 0 if non_fatal else 2
+
+        target_profile = getattr(args, "target_profile", "index-transcript-memory")
+        max_items = int(getattr(args, "max_items", 20))
+        timeout_seconds = float(getattr(args, "timeout_seconds", 10.0))
+        lock_ttl_seconds = float(getattr(args, "lock_ttl_seconds", 600.0))
+
+        if getattr(args, "sync", False):
+            ingress = IngressQueueClient(base_url=ingress_url, timeout_seconds=timeout_seconds)
+            if len(spool_paths) > 1:
+                report = drain_transcript_spools_once(
+                    capture_spools=[TranscriptCaptureSpool(p) for p in spool_paths],
+                    ingress=ingress,
+                    target_profile=target_profile,
+                    max_items=max_items,
+                    lock_ttl_seconds=lock_ttl_seconds,
+                    stale_warning_seconds=stale_threshold,
+                )
+            else:
+                report = drain_transcript_spool_once(
+                    capture_spool=TranscriptCaptureSpool(spool_paths[0]),
+                    ingress=ingress,
+                    target_profile=target_profile,
+                    max_items=max_items,
+                    lock_ttl_seconds=lock_ttl_seconds,
+                    stale_warning_seconds=stale_threshold,
+                )
+            print_json(report)
+            if report["status"] in {"idle", "queued", "requeued"}:
+                return 0
+            return 0 if non_fatal else 1
+
+        stale_warning, stale_count = _evaluate_spools_warning(spool_paths, stale_threshold)
+        triggered = spawn_detached_drain(
+            capture_spool=spool_paths[0],
+            ingress_url=ingress_url,
+            extra_spool_dirs=tuple(spool_paths[1:]),
+            target_profile=target_profile,
+            max_items=max_items,
+            timeout_seconds=timeout_seconds,
+            lock_ttl_seconds=lock_ttl_seconds,
+            stale_warning_seconds=stale_threshold,
+        )
+        print_json(
+            {
+                "schema_version": "dendrite_transcript_catchup_result.v1",
+                "status": "triggered" if triggered else "trigger_failed",
+                "spool_count": len(spool_paths),
+                "pending_count": total_pending,
+                "processing_count": total_processing,
+                "drain_triggered": triggered,
+                "network_used": False,
+                "stale_spool_warning": stale_warning,
+                "stale_spool_count": stale_count,
+            }
+        )
+        return 0 if (triggered or non_fatal) else 1
+    except Exception as exc:
+        print_json(
+            {
+                "schema_version": "dendrite_transcript_catchup_result.v1",
+                "status": "catchup_error",
+                "error_class": exc.__class__.__name__,
+                "drain_triggered": False,
+            }
+        )
+        return 0 if non_fatal else 1

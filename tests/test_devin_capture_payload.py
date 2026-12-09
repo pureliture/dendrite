@@ -361,22 +361,23 @@ def test_cli_transcript_capture_devin_spools_without_spool_file_or_raw_identifie
 
 def test_claude_capture_skips_imported_devin_stop_without_spool_or_kick(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path / "project"))
-    kicked = []
-    monkeypatch.setattr("dendrite.cli_handlers.best_effort_kickstart_launchagent", lambda label: kicked.append(label))
+    triggered = []
+    monkeypatch.setattr("dendrite.cli_handlers.spawn_detached_drain", lambda **kwargs: triggered.append(kwargs) or True)
     payload = _payload()
     payload.pop("transcript_path", None)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
 
     rc = main([
         "transcript-capture", "--provider", "claude", "--project", PROJECT,
-        "--spool", str(tmp_path / "capture-spool"), "--stdin-json", "--kickstart-label", "test-label",
+        "--spool", str(tmp_path / "capture-spool"), "--stdin-json",
+        "--ingress-url", "http://127.0.0.1:18080", "--kickstart-label", "test-label",
     ])
 
     assert rc == 0
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "skipped_foreign_hook"
     assert output["provider"] == "claude"
-    assert kicked == []
+    assert triggered == []
     spool = tmp_path / "capture-spool"
     assert not spool.exists() or not list((spool / "pending").glob("*.json"))
 

@@ -20,11 +20,32 @@
   JSONL을 읽을 때의 기존 줄바꿈 정규화와 비식별화 외에 공백·꼬리 내용을 제거하지 않는다.
   `turn_*`는 기존 opaque 전사의 비어 있지 않은 줄 위치이며 provider 의미상의 대화 턴 수가 아니다.
 
-## 로컬 outbox와 완료 조건
+## 로컬 outbox, one-shot detached drain 및 잠금 회수
 
-drain은 spool별 파일 잠금을 잡아 동시에 두 consumer가 전송하지 않도록 한다.
-잠금을 획득한 새 tick은 중단된 이전 tick의 processing 항목을 pending으로 회수하고,
-저장된 snapshot과 진행 위치로 재개한다. 실행 중인 consumer가 있으면 새 consumer는 건너뛴다.
+상시 주기 LaunchAgent 없이 `transcript-capture` 또는 세션 시작 `transcript-catchup`이
+`--ingress-url`(또는 `DENDRITE_INGRESS_URL`)이 설정된 경우 백그라운드 detached
+`dendrite transcript-drain --once`를 실행한다(기본 `--max-items 20`, `--no-drain`으로
+비활성화 가능). 세션 시작 시 `transcript-catchup`은 `pending/`과 `processing/`이
+모두 비어 있으면 서브프로세스나 네트워크 호출 없이 즉시 `idle`로 종료하고, 1건 이상
+남아 있으면 primary 및 `--extra-spool-dir` spool을 함께 드레인한다.
+
+drain은 spool별 `.transcript-drain.lock` 파일 잠금(`flock LOCK_EX | LOCK_NB`, `0600`)과
+PID·시각·TTL(기본 `600s`) 메타데이터를 사용한다. 잠금을 획득한 새 tick은 중단된 이전
+tick의 `processing/` 항목을 `pending/`으로 회수하고 저장된 snapshot과 진행 위치로 재개하며,
+종료 경계 직전 `pending/` 재확인으로 teardown race를 완화한다. 실행 중인 유효 프로세스가
+있으면 새 consumer는 `already_running`으로 건너뛰고, 죽은 PID나 TTL 초과 hang 락만
+`.transcript-drain.reclaim.lock` 이중 확인 후 원자 교체(`os.replace`)로 안전 회수한다.
+정상 해제 시에는 락 파일을 `unlink()`하지 않고 `0`바이트로 truncate한다.
+
+손상된 JSON이나 비-UTF8 파일이 `pending/`에 유입되어 파싱·검증에 실패하더라도
+`quarantine_with_failure()`/`requeue_with_failure()`는 재파싱 오류로 크래시하지 않고
+원본 바이트 그대로 `quarantine/`으로 격리해 무한 재시도 루프를 차단한다.
+
+`pending/`/`processing/` 항목이 `observed_at` 기준(파싱 불가 시 `st_mtime` fallback)
+`--stale-warning-seconds`(기본 `86400s`, 24시간)를 초과하면 `<spool>/.stale-spool-warning.json`
+(`0600`, raw 경로·식별자·본문 미포함 aggregate 요약)을 기록하고, 적체가 해소되면
+자동 삭제한다. `hook-doctor`는 이 경고 상태 파일과 deprecated drain LaunchAgent 부재를
+함께 점검한다.
 
 전송 시작 시 비식별화된 조각 묶음을 capture spool 아래 `outbox/snapshots`에
 고정한다. 디렉터리 권한은 `0700`, 파일은 `0600`이다. provider hook은 여전히
