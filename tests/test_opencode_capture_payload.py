@@ -669,13 +669,14 @@ def test_opencode_worktree_directory_derives_provenance(tmp_path):
     assert req["project_provenance"] == "derived_worktree"
 
 
-def test_opencode_generic_directory_mints_no_label(tmp_path):
-    db = tmp_path / "opencode.db"
+def test_opencode_container_directory_classifies_multi_repo(tmp_path):
     for i, generic in enumerate(("/Users/example/Projects", "/Users/example/Projects/workspace")):
         db = tmp_path / f'opencode-{i}.db'
         _write_store_with_directory(db, generic)
         req = _normalize_opencode(str(db))
-        assert req["project_provenance"] != "provider_metadata" or req["project"] == "opencode"
+        assert req["project"] == "cross-project"
+        assert req["project_scope_kind"] == "multi_repo"
+        assert req["project_provenance"] == "provider_metadata"
 
 
 def test_opencode_db_missing_or_symlink_fail_closed(tmp_path):
@@ -715,5 +716,6 @@ def test_opencode_empty_directory_fails_closed(tmp_path):
     db = tmp_path / "opencode.db"
     _write_store_with_directory(db, "")
     req = _normalize_opencode(str(db))
-    assert req["project"] == "opencode"
+    assert req["project"] == "unscoped"
+    assert req["project_scope_kind"] == "unscoped"
     assert req["project_provenance"] == "cli_fallback"

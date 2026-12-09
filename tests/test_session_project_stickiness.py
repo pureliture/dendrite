@@ -86,7 +86,8 @@ def test_hermes_sticky_project_is_first_write_wins_even_with_later_workspace(tmp
 
 
 @pytest.mark.parametrize("fallback", ["", "hermes", "metis"])
-def test_hermes_workspace_less_new_session_never_uses_provider_or_profile_label(tmp_path, fallback):
+def test_hermes_profile_cwd_classifies_agent_ops_not_self_label(tmp_path, fallback):
+    """project_scope_kind.v1: `.hermes/profiles/<name>` cwds are agent_ops evidence."""
     db = _make_store(tmp_path / "state.db")
     state_path = tmp_path / "spool" / "state" / "hermes-session-projects.json"
 
@@ -97,7 +98,26 @@ def test_hermes_workspace_less_new_session_never_uses_provider_or_profile_label(
         session_project_state_path=state_path,
     )
 
+    assert request["project"] == "ops-metis"
+    assert request["project_scope_kind"] == "agent_ops"
+    assert request["project"] not in {"hermes", "metis"}
+    assert request["public_summary"]["project"] == request["project"]
+
+
+@pytest.mark.parametrize("fallback", ["", "hermes", "metis"])
+def test_hermes_workspace_less_new_session_never_uses_provider_or_profile_label(tmp_path, fallback):
+    db = _make_store(tmp_path / "state.db")
+    state_path = tmp_path / "spool" / "state" / "hermes-session-projects.json"
+
+    request = normalize_provider_capture_request(
+        "hermes",
+        _hermes_payload(db),
+        project=fallback,
+        session_project_state_path=state_path,
+    )
+
     assert request["project"].startswith("unresolved-hermes-")
+    assert request["project_scope_kind"] == "unscoped"
     assert request["project"] not in {"hermes", "metis"}
     assert request["project_provenance"] == "unknown_fallback"
     assert request["public_summary"]["project"] == request["project"]

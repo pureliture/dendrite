@@ -21,6 +21,11 @@ from ..hermes_profiles import (
 from ..redaction import redact_text_v2
 from ..session_project_state import SessionProjectStore
 from .project_metadata import home_directory_path, omp_session_cwd, opencode_session_directory
+from .project_scope import (
+    SCOPE_REPO,
+    classify_project_scope,
+    project_scope_kind_for_label,
+)
 from .locators import (
     provider_session_id,
     resolve_devin_session_locator,
@@ -184,6 +189,16 @@ def _looks_like_provider_storage_path(value: str) -> bool:
     if _contains_subsequence(parts, [".grok", "sessions"]) or ".grok" in parts:
         return True
     if ".hermes" in parts:
+        idx = parts.index(".hermes")
+        rest = parts[idx + 1:]
+        if not rest:
+            return False
+        if rest[:1] == ["profiles"]:
+            if len(rest) < 2:
+                return False
+            tail = rest[2:]
+            if not tail or tail[0] == "workspace":
+                return False
         return True
     if "opencode.db" in parts or ".opencode" in parts:
         return True
@@ -255,8 +270,7 @@ def resolve_hermes_project_with_provenance(
             return sticky["project"], PROJECT_PROVENANCE_SESSION_STICKY
 
     for path, payload_provenance in _iter_project_source_entries(payload):
-        project = canonicalize_project(path)
-        provenance = project_provenance_for_path(path, payload_provenance)
+        project, provenance = scoped_or_canonical_project(path, payload_provenance)
         if store is not None and project and record_session_project:
             record, existed = store.get_or_put(
                 session_id_hash,
@@ -269,10 +283,7 @@ def resolve_hermes_project_with_provenance(
         return project, provenance
 
     if is_valid_explicit_project_fallback("hermes", fallback, profile=profile):
-        return (
-            canonicalize_project(fallback),
-            project_provenance_for_path(fallback, fallback_provenance),
-        )
+        return scoped_or_canonical_project(fallback, fallback_provenance)
     unresolved_provenance = (
         PROJECT_PROVENANCE_MIGRATION_FALLBACK
         if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK
@@ -281,21 +292,40 @@ def resolve_hermes_project_with_provenance(
     return unresolved_hermes_project(session_id_hash), unresolved_provenance
 
 
+def scoped_or_canonical_project(raw_path: str, provenance: str) -> tuple[str, str]:
+    """(project, provenance) for path evidence, applying project_scope_kind.v1.
+
+    agent_ops / multi_repo / unscoped paths yield their closed-vocabulary
+    scoped label; anything else keeps the canonical repo name.
+    """
+    kind, label = classify_project_scope(raw_path, home_dir=home_directory_path())
+    if kind == SCOPE_REPO:
+        return canonicalize_project(raw_path), project_provenance_for_path(raw_path, provenance)
+    return label, project_provenance_for_path(raw_path, provenance)
+
+
 def metadata_project_with_provenance(raw_cwd: str) -> tuple[str, str]:
     """Canonical project + provenance for a provider-metadata cwd, fail-closed.
 
-    Empty values, provider storage paths, the home directory and generic
-    container directories never mint a label.
+    Empty values, provider storage paths, the home directory and unscoped
+    special paths never mint a label. agent_ops / multi_repo container cwds
+    yield their closed-vocabulary scoped label instead of falling through
+    to a provider self-label.
     """
     usable = _usable_project_source_path(raw_cwd)
     if not usable:
         return "", ""
     if usable.rstrip("/") == home_directory_path().rstrip("/"):
         return "", ""
-    project = canonicalize_project(usable)
-    if not project or project.strip().lower() in GENERIC_PROJECT_TOKENS:
-        return "", ""
-    return project, project_provenance_for_path(usable, PROJECT_PROVENANCE_PROVIDER_METADATA)
+    kind, label = classify_project_scope(usable, home_dir=home_directory_path())
+    if kind == SCOPE_REPO:
+        project = canonicalize_project(usable)
+        if not project or project.strip().lower() in GENERIC_PROJECT_TOKENS:
+            return "", ""
+        return project, project_provenance_for_path(usable, PROJECT_PROVENANCE_PROVIDER_METADATA)
+    if kind in ("agent_ops", "multi_repo"):
+        return label, project_provenance_for_path(usable, PROJECT_PROVENANCE_PROVIDER_METADATA)
+    return "", ""
 
 
 def resolve_project_with_provenance(
@@ -308,7 +338,7 @@ def resolve_project_with_provenance(
     locator: str = "",
 ) -> tuple[str, str]:
     for path, payload_provenance in _iter_project_source_entries(payload):
-        return canonicalize_project(path), project_provenance_for_path(path, payload_provenance)
+        return scoped_or_canonical_project(path, payload_provenance)
     if provider == "omp" and locator:
         project, provenance = metadata_project_with_provenance(omp_session_cwd(locator))
         if project:
@@ -327,25 +357,18 @@ def resolve_project_with_provenance(
 
         metadata_project = resolve_antigravity_path_backed_project(conversation_id)
         if metadata_project:
-            return (
-                canonicalize_project(metadata_project),
-                project_provenance_for_path(metadata_project, PROJECT_PROVENANCE_PROVIDER_METADATA),
-            )
+            return scoped_or_canonical_project(metadata_project, PROJECT_PROVENANCE_PROVIDER_METADATA)
         if is_valid_explicit_project_fallback(provider, fallback):
-            return (
-                canonicalize_project(fallback),
-                project_provenance_for_path(fallback, fallback_provenance),
-            )
+            return scoped_or_canonical_project(fallback, fallback_provenance)
         if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK:
             return unresolved_provider_project(provider, session_id_hash), PROJECT_PROVENANCE_MIGRATION_FALLBACK
         if conversation_id:
             return session_project_fallback(conversation_id), PROJECT_PROVENANCE_UNKNOWN_FALLBACK
     if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK and not is_valid_explicit_project_fallback(provider, fallback):
         return unresolved_provider_project(provider, session_id_hash), PROJECT_PROVENANCE_MIGRATION_FALLBACK
-    return (
-        canonicalize_project(fallback),
-        project_provenance_for_path(fallback, fallback_provenance),
-    )
+    if is_valid_explicit_project_fallback(provider, fallback):
+        return scoped_or_canonical_project(fallback, fallback_provenance)
+    return "unscoped", fallback_provenance
 
 
 def resolve_project(payload: dict, fallback: str, *, provider: str = "") -> str:
@@ -401,9 +424,11 @@ def normalize_provider_capture_request(
         if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK and not is_valid_explicit_project_fallback(provider, project_input):
             project = unresolved_provider_project(provider, session_id_hash)
             project_provenance = PROJECT_PROVENANCE_MIGRATION_FALLBACK
+        elif is_valid_explicit_project_fallback(provider, project_input):
+            project, project_provenance = scoped_or_canonical_project(project_input, fallback_provenance)
         else:
-            project = canonicalize_project(project_input)
-            project_provenance = project_provenance_for_path(project_input, fallback_provenance)
+            project = "unscoped"
+            project_provenance = fallback_provenance
     elif provider == "hermes":
         project, project_provenance = resolve_hermes_project_with_provenance(
             payload,
@@ -437,10 +462,12 @@ def normalize_provider_capture_request(
     ])
     observed_at = now_iso() if provider == "devin" else str(payload.get("observed_at") or payload.get("timestamp") or now_iso())
     request_id = "req_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    project_scope_kind = project_scope_kind_for_label(project)
     public_summary = {
         "provider": provider,
         "project": project,
         "project_provenance": project_provenance,
+        "project_scope_kind": project_scope_kind,
         "source_status": source_status,
         "source_locator_hash": locator_hash,
         "source_locator_version_hash": locator_version_hash,
@@ -457,6 +484,7 @@ def normalize_provider_capture_request(
         "provider": provider,
         "project": project,
         "project_provenance": project_provenance,
+        "project_scope_kind": project_scope_kind,
         "event_type": event_type,
         "observed_at": observed_at,
         "session_id_hash": session_id_hash,

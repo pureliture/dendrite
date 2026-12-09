@@ -183,6 +183,8 @@ def pack_part(
         metadata["hermes_profile"] = str(request["hermes_profile"])
     if request.get("project_provenance"):
         metadata["project_provenance"] = str(request["project_provenance"])
+    if request.get("project_scope_kind"):
+        metadata["project_scope_kind"] = str(request["project_scope_kind"])
     body = _render_markdown(metadata, content)
     content_hash = sha256(body)
     filename = (
@@ -270,6 +272,14 @@ def _devin_project_derived_request(request: dict) -> dict:
             Path(str(trusted)), str(request.get("session_id") or "")
         )
         derived = derive_devin_project_label(working_directory, str(request.get("project") or "devin-cli"))
+        if working_directory:
+            from .providers.normalize import scoped_or_canonical_project
+
+            scoped, _prov = scoped_or_canonical_project(
+                str(working_directory), PROJECT_PROVENANCE_PROVIDER_METADATA
+            )
+            if scoped:
+                derived = scoped
         if not derived or derived == request.get("project"):
             return request
         return {
