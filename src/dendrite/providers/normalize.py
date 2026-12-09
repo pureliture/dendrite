@@ -20,6 +20,7 @@ from ..hermes_profiles import (
 )
 from ..redaction import redact_text_v2
 from ..session_project_state import SessionProjectStore
+from .project_metadata import home_directory_path, omp_session_cwd, opencode_session_directory
 from .locators import (
     provider_session_id,
     resolve_devin_session_locator,
@@ -82,6 +83,9 @@ PROJECT_FALLBACK_PROVENANCE_VALUES = frozenset({
     PROJECT_PROVENANCE_MIGRATION_FALLBACK,
 })
 WORKTREE_PROJECT_MARKERS = (".claude-worktrees", "claude-worktrees", ".worktrees")
+# Canonical results that mean "container/home", never a project: metadata
+# resolution must fail closed rather than mint a fake label for them.
+GENERIC_PROJECT_TOKENS = frozenset({"projects", "workspace", "users", "home"})
 DEVIN_OPAQUE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
@@ -277,6 +281,23 @@ def resolve_hermes_project_with_provenance(
     return unresolved_hermes_project(session_id_hash), unresolved_provenance
 
 
+def metadata_project_with_provenance(raw_cwd: str) -> tuple[str, str]:
+    """Canonical project + provenance for a provider-metadata cwd, fail-closed.
+
+    Empty values, provider storage paths, the home directory and generic
+    container directories never mint a label.
+    """
+    usable = _usable_project_source_path(raw_cwd)
+    if not usable:
+        return "", ""
+    if usable.rstrip("/") == home_directory_path().rstrip("/"):
+        return "", ""
+    project = canonicalize_project(usable)
+    if not project or project.strip().lower() in GENERIC_PROJECT_TOKENS:
+        return "", ""
+    return project, project_provenance_for_path(usable, PROJECT_PROVENANCE_PROVIDER_METADATA)
+
+
 def resolve_project_with_provenance(
     payload: dict,
     fallback: str,
@@ -284,9 +305,22 @@ def resolve_project_with_provenance(
     provider: str = "",
     fallback_provenance: str = PROJECT_PROVENANCE_CLI_FALLBACK,
     session_id_hash: str = "",
+    locator: str = "",
 ) -> tuple[str, str]:
     for path, payload_provenance in _iter_project_source_entries(payload):
         return canonicalize_project(path), project_provenance_for_path(path, payload_provenance)
+    if provider == "omp" and locator:
+        project, provenance = metadata_project_with_provenance(omp_session_cwd(locator))
+        if project:
+            return project, provenance
+    if provider == "opencode" and locator:
+        from .locators import opencode_session_id
+
+        project, provenance = metadata_project_with_provenance(
+            opencode_session_directory(locator, opencode_session_id(payload))
+        )
+        if project:
+            return project, provenance
     if provider == "antigravity":
         conversation_id = provider_session_id(provider, payload)
         from .antigravity import resolve_antigravity_path_backed_project, session_project_fallback
@@ -387,6 +421,7 @@ def normalize_provider_capture_request(
             provider=provider,
             fallback_provenance=fallback_provenance,
             session_id_hash=session_id_hash,
+            locator=locator,
         )
     agent_id = hermes_agent_id(hermes_profile) if provider == "hermes" else f"{provider}-transcript-capture"
     locator_hash = sha256(locator) if locator else ""

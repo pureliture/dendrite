@@ -625,3 +625,95 @@ def test_cli_transcript_capture_opencode_spools_without_leaking_path(tmp_path, m
     assert OPENCODE_SESSION_ID not in output_text
     pending = next((tmp_path / "capture-spool" / "pending").glob("*.json"))
     assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+
+
+# --- provider-metadata project resolution (opencode session_v2 directory) ------
+
+
+def _write_store_with_directory(path: Path, directory, *, session_id: str = OPENCODE_SESSION_ID) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT)")
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, directory, path) VALUES (?, ?, ?, ?)",
+            (session_id, "proj-1", directory, None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _normalize_opencode(db_path: str, project: str = "opencode") -> dict:
+    payload = {
+        "hook_event_name": "session_idle",
+        "session_id": OPENCODE_SESSION_ID,
+        "opencode_db_path": db_path,
+        "workspacePaths": [],
+    }
+    return normalize_provider_capture_request("opencode", payload, project=project)
+
+
+def test_opencode_directory_beats_provider_self_fallback(tmp_path):
+    db = tmp_path / "opencode.db"
+    _write_store_with_directory(db, "/Users/example/Projects/dendrite")
+    req = _normalize_opencode(str(db))
+    assert req["project"] == "dendrite"
+    assert req["project_provenance"] == "provider_metadata"
+
+
+def test_opencode_worktree_directory_derives_provenance(tmp_path):
+    db = tmp_path / "opencode.db"
+    _write_store_with_directory(db, "/Users/example/Projects/dendrite/.worktrees/feat-x")
+    req = _normalize_opencode(str(db))
+    assert req["project"] == "dendrite"
+    assert req["project_provenance"] == "derived_worktree"
+
+
+def test_opencode_generic_directory_mints_no_label(tmp_path):
+    db = tmp_path / "opencode.db"
+    for i, generic in enumerate(("/Users/example/Projects", "/Users/example/Projects/workspace")):
+        db = tmp_path / f'opencode-{i}.db'
+        _write_store_with_directory(db, generic)
+        req = _normalize_opencode(str(db))
+        assert req["project_provenance"] != "provider_metadata" or req["project"] == "opencode"
+
+
+def test_opencode_db_missing_or_symlink_fail_closed(tmp_path):
+    from dendrite.providers.project_metadata import opencode_session_directory
+    assert opencode_session_directory(str(tmp_path / "absent.db"), OPENCODE_SESSION_ID) == ""
+    real = tmp_path / "real.db"
+    _write_store_with_directory(real, "/Users/example/Projects/dendrite")
+    link = tmp_path / "link.db"
+    link.symlink_to(real)
+    assert opencode_session_directory(str(link), OPENCODE_SESSION_ID) == ""
+
+
+def test_opencode_unknown_session_or_bad_id_fail_closed(tmp_path):
+    from dendrite.providers.project_metadata import opencode_session_directory
+    db = tmp_path / "opencode.db"
+    _write_store_with_directory(db, "/Users/example/Projects/dendrite")
+    assert opencode_session_directory(str(db), "ses_doesnotexist") == ""
+    assert opencode_session_directory(str(db), "bad id;drop") == ""
+    assert opencode_session_directory(str(db), "") == ""
+
+
+def test_opencode_payload_workspace_still_wins_over_metadata(tmp_path):
+    db = tmp_path / "opencode.db"
+    _write_store_with_directory(db, "/Users/example/Projects/from-metadata")
+    payload = {
+        "hook_event_name": "session_idle",
+        "session_id": OPENCODE_SESSION_ID,
+        "opencode_db_path": str(db),
+        "workspacePaths": ["/Users/example/Projects/from-payload"],
+    }
+    req = normalize_provider_capture_request("opencode", payload, project="opencode")
+    assert req["project"] == "from-payload"
+    assert req["project_provenance"] == "payload_workspace"
+
+
+def test_opencode_empty_directory_fails_closed(tmp_path):
+    db = tmp_path / "opencode.db"
+    _write_store_with_directory(db, "")
+    req = _normalize_opencode(str(db))
+    assert req["project"] == "opencode"
+    assert req["project_provenance"] == "cli_fallback"
