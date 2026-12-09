@@ -71,7 +71,7 @@ def test_headless_capture_uses_newest_existing_session_when_no_new_session(tmp_p
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "spooled"
     stored = json.loads(next((spool / "pending").glob("*.json")).read_text(encoding="utf-8"))
-    assert stored["project"] == "workspace"
+    assert stored["project"] == "cross-project"
     assert "session-existing" in stored["source_locator"]["runtime_handle"]
 
 

@@ -384,15 +384,27 @@ def test_omp_header_cwd_worktree_derives_provenance(tmp_path):
     assert req["project_provenance"] == "derived_worktree"
 
 
-def test_omp_header_generic_cwd_mints_no_label(tmp_path):
+def test_omp_header_container_cwd_classifies_multi_repo(tmp_path):
+    """Multi-repo container cwds classify cross-project instead of self-labeling."""
     target = tmp_path / "s.jsonl"
-    for generic in ("/Users/example/Projects", "/Users/example/Projects/workspace", "/tmp"):
+    for generic in ("/Users/example/Projects", "/Users/example/Projects/workspace"):
         _write_omp_session_with_cwd(target, generic)
         req = normalize_provider_capture_request(
             "omp", {**_omp_session_payload(str(target)), "workspacePaths": []}, project="omp"
-        ) if generic != "/tmp" else None
-        if req is not None and generic != "/tmp":
-            assert req["project"] == "omp" or req["project_provenance"] != "provider_metadata"
+        )
+        assert req["project"] == "cross-project"
+        assert req["project_scope_kind"] == "multi_repo"
+        assert req["project_provenance"] == "provider_metadata"
+
+
+def test_omp_header_unscoped_cwd_fails_closed_to_unscoped(tmp_path):
+    target = tmp_path / "s.jsonl"
+    _write_omp_session_with_cwd(target, "/tmp")
+    req = normalize_provider_capture_request(
+        "omp", {**_omp_session_payload(str(target)), "workspacePaths": []}, project="omp"
+    )
+    assert req["project"] == "unscoped"
+    assert req["project_scope_kind"] == "unscoped"
 
 
 def test_omp_body_cwd_lines_are_never_used(tmp_path):
