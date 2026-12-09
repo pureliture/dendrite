@@ -375,6 +375,14 @@ def test_yaml_values_with_brace_tail_are_redacted(text):
     assert "}" not in redact_public_ingress_text(text)
 
 
+def test_yaml_tokens_value_after_comma_terminated_line_is_redacted():
+    text = "usage: 1,\napi_tokens: 12345} next"
+
+    redacted = redact_public_ingress_text(text)
+
+    assert redacted == "usage: 1,\n<redacted:secret> next"
+
+
 @pytest.mark.parametrize(
     "text",
     ['{"a": 1, "input_tokens": 5}**', '{\\"input_tokens\\": 5}~', "{ input_tokens: 5 }", "{a: 1, input_tokens:5};"],
