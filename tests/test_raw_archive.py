@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 
 from dendrite import cli as dendrite_cli
+from dendrite.cli_parser import build_parser
 from dendrite.raw_cli import drain_main
 from dendrite.raw_credential import RawCredentialStore
-from dendrite.raw_drain import drain_raw_archive_spool_once
+from dendrite.raw_drain import DEFAULT_MAX_BYTES, drain_raw_archive_spool_once
 from dendrite.raw_spool import (
     RawArchiveSpool,
     build_capture_request,
@@ -235,30 +236,121 @@ def test_drain_unreachable_retains(env):
     assert pending_payloads(env)[0]["last_error_class"] == "ingress_unreachable"
 
 
-def test_drain_413_retains_original_and_notifies(env, fake_ingress):
+def test_raw_drain_default_max_bytes_is_256mib():
+    assert DEFAULT_MAX_BYTES == 256 * 1024 * 1024 == 268435456
+    args = build_parser().parse_args(
+        ["raw-archive-drain", "--spool", "/tmp/spool", "--ingress-url", "http://127.0.0.1:9"]
+    )
+    assert args.max_bytes == 268435456
+
+
+def test_drain_max_bytes_boundary_exact_size_passes(env, fake_ingress):
+    base_url, state = fake_ingress
+    size = env["source"].stat().st_size
+    capture(env)
+    report = drain(env, base_url, max_bytes=size)
+    assert report["status"] == "acked"
+    assert len(state["requests"]) == 1
+    # One byte over the same boundary quarantines without a POST.
+    capture(env)
+    report2 = drain(env, base_url, max_bytes=size - 1)
+    assert report2["status"] == "oversized"
+    assert report2["items"][0]["size_bucket"] == "lt_1mib"
+    assert len(state["requests"]) == 1
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].depth_counts()["pending"] == 0
+
+
+def test_drain_default_gate_quarantines_sparse_over_256mib(env, fake_ingress):
+    base_url, state = fake_ingress
+    big = env["source_root"] / "proj" / "big.jsonl"
+    with big.open("wb") as handle:
+        handle.truncate(DEFAULT_MAX_BYTES + 1)
+    request = build_capture_request(
+        provider="omp",
+        source_path=str(big),
+        session_id=SESSION_ID,
+        machine_id="machine-1",
+        allowed_roots=[env["source_root"]],
+    )
+    env["spool"].enqueue(request)
+    report = drain(env, base_url)
+    assert report["status"] == "oversized"
+    assert state["requests"] == []
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert report["items"][0]["size_bucket"] == "from_256mib_to_1gib"
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "payload_too_large"
+    assert entries[0]["size_bucket"] == "from_256mib_to_1gib"
+    notes = env["spool"].read_notifications()
+    assert any(
+        n["reason"] == "payload_too_large" and n["size_bucket"] == "from_256mib_to_1gib" for n in notes
+    )
+    # Exact byte count, body, full path, and session id stay out of results.
+    exposed = json.dumps({"report": report, "entries": entries, "notes": notes})
+    assert str(DEFAULT_MAX_BYTES + 1) not in exposed
+    assert SECRET_BODY not in exposed
+    assert str(big) not in exposed
+    assert SESSION_ID not in exposed
+
+
+def test_drain_413_quarantines_and_notifies(env, fake_ingress):
     base_url, state = fake_ingress
     state["status"] = 413
     capture(env)
     report = drain(env, base_url)
     assert report["status"] == "oversized"
-    assert env["spool"].depth_counts()["pending"] == 1
-    assert env["spool"].depth_counts()["quarantine"] == 0
-    payload = pending_payloads(env)[0]
-    assert payload["attempts"] == 0
-    assert payload["last_error_class"] == "payload_too_large"
+    assert report["oversized"] == 1
+    assert report["items"][0]["size_bucket"] == "lt_1mib"
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "payload_too_large"
+    assert entries[0]["http_status"] == 413
+    assert entries[0]["size_bucket"] == "lt_1mib"
     notes = env["spool"].read_notifications()
-    assert any(n["reason"] == "payload_too_large" and n["http_status"] == 413 for n in notes)
+    assert any(
+        n["reason"] == "payload_too_large" and n["http_status"] == 413 and n["size_bucket"] == "lt_1mib"
+        for n in notes
+    )
+    assert all(
+        set(n) <= {"at", "reason", "source_locator_hash", "content_sha256", "http_status", "size_bucket"}
+        for n in notes
+    )
     assert env["source"].read_bytes() == (SECRET_BODY + "\nsecond line\n").encode()
+    # Quarantined entries are skipped by later drains (no repeated POST).
+    report2 = drain(env, base_url)
+    assert report2["status"] == "idle"
+    assert report2["attempted"] == 0
+    assert len(state["requests"]) == 1
+    assert env["spool"].depth_counts()["quarantine"] == 1
 
 
-def test_drain_local_oversize_skips_post_and_retains(env, fake_ingress):
+def test_drain_local_oversize_skips_post_and_quarantines(env, fake_ingress):
     base_url, state = fake_ingress
     capture(env)
     report = drain(env, base_url, max_bytes=4)
     assert report["status"] == "oversized"
+    assert report["items"][0]["size_bucket"] == "lt_1mib"
     assert state["requests"] == []
-    assert env["spool"].depth_counts()["pending"] == 1
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "payload_too_large"
+    assert entries[0]["size_bucket"] == "lt_1mib"
     assert any(n["reason"] == "payload_too_large" for n in env["spool"].read_notifications())
+    # Later drains skip the quarantined entry instead of retrying it.
+    report2 = drain(env, base_url, max_bytes=4)
+    assert report2["attempted"] == 0
+    assert state["requests"] == []
+    # Explicit requeue (quarantine CLI path) makes it drainable again.
+    moved = env["spool"].requeue_quarantine(all_entries=True)
+    assert len(moved) == 1
+    assert env["spool"].depth_counts()["pending"] == 1
+    report3 = drain(env, base_url)
+    assert report3["status"] == "acked"
+    assert len(state["requests"]) == 1
 
 
 def test_hash_mismatch_retries_then_quarantines(env, fake_ingress):

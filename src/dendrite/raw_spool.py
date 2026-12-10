@@ -313,6 +313,7 @@ class RawArchiveSpool:
         source_locator_hash: str = "",
         content_sha256: str = "",
         http_status: int | None = None,
+        size_bucket: str = "",
     ) -> None:
         record = {
             "at": utc_now_iso(),
@@ -321,6 +322,8 @@ class RawArchiveSpool:
             "content_sha256": content_sha256 or "",
             "http_status": http_status,
         }
+        if size_bucket:
+            record["size_bucket"] = safe_error_token(size_bucket, "unknown")
         path = self.root / NOTIFICATIONS_FILENAME
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -395,6 +398,7 @@ class RawArchiveSpool:
                     "content_sha256": str(payload.get("last_content_sha256") or payload.get("content_sha256") or ""),
                     "reason": safe_error_token(payload.get("last_error_class"), "quarantined"),
                     "http_status": payload.get("last_http_status"),
+                    "size_bucket": safe_error_token(payload.get("size_bucket"), "unknown"),
                     "attempts": int(payload.get("attempts") or 0) if str(payload.get("attempts") or 0).isdigit() else 0,
                     "observed_at": str(payload.get("observed_at") or ""),
                 }
@@ -419,6 +423,7 @@ class RawArchiveSpool:
             payload.pop("last_error_class", None)
             payload.pop("last_http_status", None)
             payload.pop("quarantined_at", None)
+            payload.pop("size_bucket", None)
             payload["requeued_at"] = utc_now_iso()
             self._spool.replace_json(path, payload)
             self._spool.move_to(path, "pending")

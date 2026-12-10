@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 RAW_DRAIN_SCHEMA_VERSION = "dendrite_raw_archive_drain_result.v1"
 RAW_ARCHIVE_ENQUEUE_PATH = "/v1/raw-archive/enqueue"
-DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_ATTEMPTS = 8
 RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
 _CHUNK = 1024 * 1024
@@ -321,15 +321,10 @@ def _process_one(
         except OSError:
             return quota(payload, "source_missing", None)
         if declared_size > max_bytes:
-            spool.requeue_with_failure(
-                claimed,
-                {"attempts": attempts, "last_error_class": "payload_too_large",
-                 "last_http_status": 413, "last_content_size": declared_size},
+            return _quarantine_oversized(
+                spool, claimed, locator_hash=locator_hash, content_sha256="",
+                size=declared_size, attempts=attempts,
             )
-            spool.notify(reason="payload_too_large", source_locator_hash=locator_hash, http_status=413)
-            _log_outcome("oversized", locator_hash=locator_hash, content_sha256="",
-                         reason="payload_too_large", attempts=attempts)
-            return _item(locator_hash, "", "oversized", "payload_too_large", 413)
         snapshot = _snapshot_to_temp(spool, resolved)
         if snapshot is None:
             return quota(payload, "hash_mismatch", None)
@@ -355,19 +350,10 @@ def _process_one(
     enriched = dict(payload, _content_sha256=content_sha256, _content_size=size)
     try:
         if size > max_bytes:
-            failure = {
-                "attempts": attempts,
-                "last_error_class": "payload_too_large",
-                "last_http_status": 413,
-                "last_content_sha256": content_sha256,
-                "last_content_size": size,
-            }
-            spool.requeue_with_failure(claimed, failure)
-            spool.notify(reason="payload_too_large", source_locator_hash=locator_hash,
-                         content_sha256=content_sha256, http_status=413)
-            _log_outcome("oversized", locator_hash=locator_hash, content_sha256=content_sha256,
-                         reason="payload_too_large", attempts=attempts)
-            return _item(locator_hash, content_sha256, "oversized", "payload_too_large", 413)
+            return _quarantine_oversized(
+                spool, claimed, locator_hash=locator_hash, content_sha256=content_sha256,
+                size=size, attempts=attempts,
+            )
         session_header = str(payload.get("session_id_hash") or "")
         if not session_header:
             raw_session = str(payload.get("session_id") or "")
@@ -408,19 +394,10 @@ def _process_one(
                      reason=f"http_{status}", attempts=attempts)
         return _item(locator_hash, content_sha256, "acked", f"http_{status}", status)
     if status == 413:
-        failure = {
-            "attempts": attempts,
-            "last_error_class": "payload_too_large",
-            "last_http_status": 413,
-            "last_content_sha256": content_sha256,
-            "last_content_size": size,
-        }
-        spool.requeue_with_failure(claimed, failure)
-        spool.notify(reason="payload_too_large", source_locator_hash=locator_hash,
-                     content_sha256=content_sha256, http_status=413)
-        _log_outcome("oversized", locator_hash=locator_hash, content_sha256=content_sha256,
-                     reason="payload_too_large", attempts=attempts)
-        return _item(locator_hash, content_sha256, "oversized", "payload_too_large", 413)
+        return _quarantine_oversized(
+            spool, claimed, locator_hash=locator_hash, content_sha256=content_sha256,
+            size=size, attempts=attempts,
+        )
     if status == 400 and error_token == "hash_mismatch":
         return quota(enriched, "hash_mismatch", status)
     if status in RETRYABLE_HTTP_STATUSES or 500 <= status < 600 or status in {401}:
@@ -449,8 +426,33 @@ def _attempts(payload: dict) -> int:
         return 0
 
 
-def _item(locator_hash: str, content_sha256: str, outcome_class: str, reason: str, http_status) -> dict:
-    return {
+def _size_bucket(size) -> str:
+    """Coarse size class for oversized reports.
+
+    Exact byte counts stay in the private spool payload; notifications,
+    result items, and quarantine listings expose only this bucket.
+    """
+    try:
+        n = int(size)
+    except (TypeError, ValueError):
+        return "unknown"
+    if n < 0:
+        return "unknown"
+    if n < 1024 * 1024:
+        return "lt_1mib"
+    if n < 16 * 1024 * 1024:
+        return "from_1mib_to_16mib"
+    if n < 64 * 1024 * 1024:
+        return "from_16mib_to_64mib"
+    if n < 256 * 1024 * 1024:
+        return "from_64mib_to_256mib"
+    if n < 1024 * 1024 * 1024:
+        return "from_256mib_to_1gib"
+    return "over_1gib"
+
+
+def _item(locator_hash: str, content_sha256: str, outcome_class: str, reason: str, http_status, *, size_bucket: str | None = None) -> dict:
+    item = {
         "source_locator_hash": locator_hash,
         "content_sha256": content_sha256,
         "outcome": outcome_class,
@@ -458,6 +460,48 @@ def _item(locator_hash: str, content_sha256: str, outcome_class: str, reason: st
         "reason": safe_error_token(reason, "unknown"),
         "http_status": http_status,
     }
+    if size_bucket is not None:
+        item["size_bucket"] = size_bucket
+    return item
+
+
+def _quarantine_oversized(
+    spool: RawArchiveSpool,
+    claimed: Path,
+    *,
+    locator_hash: str,
+    content_sha256: str,
+    size: int,
+    attempts: int,
+) -> dict:
+    """Explicitly quarantine an over-limit entry so later drains skip it.
+
+    Used for both the local pre-send gate and a server 413. The outcome
+    class stays ``oversized`` for report accounting; the spool entry lands
+    in ``quarantine/`` (listable/requeueable via the raw quarantine CLI).
+    """
+    bucket = _size_bucket(size)
+    spool.quarantine_with_failure(
+        claimed,
+        {
+            "attempts": attempts,
+            "last_error_class": "payload_too_large",
+            "last_http_status": 413,
+            "last_content_sha256": content_sha256,
+            "last_content_size": size,
+            "size_bucket": bucket,
+        },
+    )
+    spool.notify(
+        reason="payload_too_large",
+        source_locator_hash=locator_hash,
+        content_sha256=content_sha256,
+        http_status=413,
+        size_bucket=bucket,
+    )
+    _log_outcome("oversized", locator_hash=locator_hash, content_sha256=content_sha256,
+                 reason="payload_too_large", attempts=attempts)
+    return _item(locator_hash, content_sha256, "oversized", "payload_too_large", 413, size_bucket=bucket)
 
 
 def _snapshot_to_temp(spool: RawArchiveSpool, resolved: Path) -> tuple[Path, str, int] | None:

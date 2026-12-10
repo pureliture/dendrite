@@ -175,6 +175,44 @@ def test_sqlite_drain_ships_extracted_bytes_not_whole_db(
     assert spool.depth_counts()["acked"] == 1
 
 
+def test_sqlite_extracted_over_max_bytes_quarantines_without_post(tmp_path):
+    db = make_hermes_db(tmp_path / "store" / "state.db")
+    adapter = HermesSqliteRawSourceAdapter()
+    extracted = adapter.read_raw_bytes(
+        {"source_path": db, "session_id": "sess-a", "provider": "hermes"}
+    )
+    spool = RawArchiveSpool(tmp_path / "spool")
+    request = build_capture_request(
+        provider="hermes",
+        source_path=str(db),
+        session_id="sess-a",
+        machine_id="machine-1",
+        allowed_roots=[tmp_path / "store"],
+    )
+    spool.enqueue(request)
+    client = StubClient()
+    kwargs = {
+        "spool": spool,
+        "client": client,
+        "credential_store": credential(tmp_path),
+        "allowed_roots": [tmp_path / "store"],
+        "max_bytes": len(extracted) - 1,
+    }
+    report = drain_raw_archive_spool_once(**kwargs)
+    assert report["status"] == "oversized"
+    assert report["items"][0]["size_bucket"] == "lt_1mib"
+    assert client.calls == []
+    assert spool.depth_counts()["pending"] == 0
+    assert spool.depth_counts()["quarantine"] == 1
+    entries = spool.list_quarantine()
+    assert entries[0]["reason"] == "payload_too_large"
+    assert entries[0]["size_bucket"] == "lt_1mib"
+    # Quarantined: a later drain does not retry the extraction/POST.
+    report2 = drain_raw_archive_spool_once(**kwargs)
+    assert report2["attempted"] == 0
+    assert client.calls == []
+
+
 def test_capture_resolves_opencode_default_db_from_session_only(tmp_path, monkeypatch):
     db = make_opencode_db(tmp_path / "store" / "opencode.db")
     monkeypatch.setenv("OPENCODE_DB_PATH", str(db))
