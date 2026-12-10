@@ -23,6 +23,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 
 from .cli_handlers import print_json
 from .providers.registry import supported_names
@@ -54,6 +55,44 @@ class DispatchInputError(ValueError):
 
 Runner = Callable[..., subprocess.CompletedProcess]
 DrainSpawner = Callable[[Sequence[str]], bool]
+
+
+def _resolve_child_command(
+    command: str,
+    *,
+    dendrite_command: str,
+    dispatcher_argv0: str | None = None,
+) -> str:
+    """Resolve one bare child name to an existing sibling file, else keep it.
+
+    Only bare names (no path separator) are resolved; an absolute or
+    relative path given explicitly is respected verbatim. Bare names are
+    looked up first next to ``dendrite_command`` when that command carries
+    a directory part, then next to the dispatcher executable
+    (``sys.argv[0]``). This keeps hook environments whose PATH lacks the
+    venv bin directory from failing with ``dispatch_launch_failed`` while
+    never spawning a sibling that does not exist as a file.
+    """
+    cmd = str(command or "")
+    if not cmd or "/" in cmd:
+        return cmd
+    directories: list[Path] = []
+    dendrite_path = str(dendrite_command or "")
+    if "/" in dendrite_path:
+        directories.append(Path(dendrite_path).parent)
+    argv0 = dispatcher_argv0
+    if argv0 is None:
+        argv0 = sys.argv[0] if sys.argv else ""
+    if "/" in str(argv0):
+        directories.append(Path(str(argv0)).parent)
+    for directory in directories:
+        candidate = directory / cmd
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return cmd
 
 
 def _default_runner(argv: Sequence[str], *, input_bytes: bytes, timeout_seconds: float) -> subprocess.CompletedProcess:
@@ -126,11 +165,13 @@ def build_capture_dispatch_plan(
     no_raw_drain: bool = False,
     allowed_roots: Iterable[str] = (),
 ) -> dict:
-    """Plan both capture calls for one hook payload (no execution, no reads).
+    """Plan both capture calls for one hook payload (no execution, no payload reads).
 
     ``--project`` is only planned when given; transcript-capture itself
     enforces it for non-hermes providers, so a missing project fails that one
-    lane without blocking the raw lane.
+    lane without blocking the raw lane. Bare child names are sibling-resolved
+    by existence check only (see ``_resolve_child_command``); explicit paths
+    are used verbatim.
     """
     resolved_provider = resolve_provider(payload, provider)
     if not str(transcript_spool or "").strip():
@@ -139,7 +180,7 @@ def build_capture_dispatch_plan(
         raise DispatchInputError("raw_spool_required")
 
     transcript_argv = [
-        dendrite_command,
+        _resolve_child_command(str(dendrite_command), dendrite_command=str(dendrite_command)),
         TRANSCRIPT_CAPTURE_NAME,
         "--provider",
         resolved_provider,
@@ -155,7 +196,7 @@ def build_capture_dispatch_plan(
         transcript_argv.extend(["--hermes-profile", str(hermes_profile).strip()])
 
     raw_argv = [
-        raw_capture_command,
+        _resolve_child_command(str(raw_capture_command), dendrite_command=str(dendrite_command)),
         "--provider",
         resolved_provider,
         "--spool",
@@ -174,7 +215,7 @@ def build_capture_dispatch_plan(
     ingress = str(ingress_url or "").strip()
     if ingress and not no_raw_drain:
         drain_argv = [
-            str(raw_drain_command or RAW_DRAIN_NAME),
+            _resolve_child_command(str(raw_drain_command or RAW_DRAIN_NAME), dendrite_command=str(dendrite_command)),
             "--once",
             "--spool",
             str(raw_spool),
