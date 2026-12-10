@@ -109,3 +109,71 @@ def test_headless_capture_returns_agy_rc_when_transcript_is_missing(tmp_path, ca
     captured = capsys.readouterr()
     assert "no transcript found for capture" in captured.err
     assert "transcript.jsonl" not in captured.err
+
+
+def test_headless_capture_triggers_detached_drain_only_when_ingress_env_set(tmp_path, monkeypatch, capsys) -> None:
+    brain = tmp_path / "brain"
+    spool = tmp_path / "spool"
+    launch_dir = tmp_path / "Projects" / "example-project"
+    launch_dir.mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(
+        "dendrite.agy_headless_capture.spawn_detached_drain",
+        lambda **kwargs: calls.append(kwargs) or True,
+    )
+
+    counter = 0
+
+    def fake_agy(argv):
+        nonlocal counter
+        counter += 1
+        _write_antigravity_transcript(brain, f"session-with-url-{counter}")
+        return SimpleNamespace(returncode=0)
+
+    # Without ingress env -> no drain triggered
+    rc_no_url = run_headless_capture(
+        ["--print", "hello"],
+        env={"AK_BRAIN": str(brain), "AK_SPOOL": str(spool), "AGY_BIN": "agy"},
+        cwd=launch_dir,
+        run_command=fake_agy,
+    )
+    assert rc_no_url == 0
+    out_no_url = json.loads(capsys.readouterr().out)
+    assert out_no_url["drain_triggered"] is False
+    assert calls == []
+
+    # With DENDRITE_INGRESS_URL -> detached drain triggered
+    rc_with_url = run_headless_capture(
+        ["--print", "hello"],
+        env={
+            "AK_BRAIN": str(brain),
+            "AK_SPOOL": str(spool),
+            "AGY_BIN": "agy",
+            "DENDRITE_INGRESS_URL": "http://127.0.0.1:18080",
+        },
+        cwd=launch_dir,
+        run_command=fake_agy,
+    )
+    assert rc_with_url == 0
+    out_with_url = json.loads(capsys.readouterr().out)
+    assert out_with_url["drain_triggered"] is True
+    assert len(calls) == 1
+    assert calls[0]["capture_spool"] == spool
+    assert calls[0]["ingress_url"] == "http://127.0.0.1:18080"
+
+    # With AK_INGRESS_URL -> detached drain triggered
+    rc_with_ak_url = run_headless_capture(
+        ["--print", "hello"],
+        env={
+            "AK_BRAIN": str(brain),
+            "AK_SPOOL": str(spool),
+            "AGY_BIN": "agy",
+            "AK_INGRESS_URL": "http://127.0.0.1:18080",
+        },
+        cwd=launch_dir,
+        run_command=fake_agy,
+    )
+    assert rc_with_ak_url == 0
+    out_with_ak_url = json.loads(capsys.readouterr().out)
+    assert out_with_ak_url["drain_triggered"] is True
+    assert len(calls) == 2

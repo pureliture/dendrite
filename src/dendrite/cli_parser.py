@@ -1,10 +1,12 @@
 """CLI argument parsing."""
 from __future__ import annotations
 
-from argparse import ArgumentParser, BooleanOptionalAction
+from argparse import SUPPRESS, ArgumentParser, BooleanOptionalAction
 
+from .drain_lock import DEFAULT_LOCK_TTL_SECONDS
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
+from .spool_health import DEFAULT_STALE_WARNING_SECONDS
 
 
 def build_parser() -> ArgumentParser:
@@ -39,6 +41,7 @@ def build_parser() -> ArgumentParser:
     hook_plan.add_argument("--action", required=True, choices=["install", "uninstall"])
     hook_plan.add_argument("--project", default="<project>")
     hook_plan.add_argument("--capture-spool", default="<private-transcript-capture-spool>")
+    hook_plan.add_argument("--ingress-url", default="<approved-ingress-url>")
 
     capture = subparsers.add_parser("transcript-capture", help="enqueue a provider locator-only capture request")
     capture.add_argument("--provider", required=True, choices=list(supported_names()))
@@ -46,9 +49,15 @@ def build_parser() -> ArgumentParser:
     capture.add_argument("--spool", required=True)
     capture.add_argument("--stdin-json", action="store_true", help="read provider hook payload JSON from stdin")
     capture.add_argument("--non-fatal", action="store_true", help="return success after reporting capture errors")
-    capture.add_argument("--kickstart-label", help="best-effort launchctl kickstart label after spooling")
+    capture.add_argument("--kickstart-label", default="", help=SUPPRESS)
     capture.add_argument("--hermes-profile", default="", help="Hermes profile name for profile-scoped capture")
     capture.add_argument("--require-workspace-path", action="store_true", help="skip capture when provider payload has no usable workspace path")
+    capture.add_argument("--ingress-url", default="", help="optional approved ingress URL for detached one-shot drain; falls back to DENDRITE_INGRESS_URL")
+    capture.add_argument("--no-drain", action="store_true", help="spool only without spawning a detached drain")
+    capture.add_argument("--drain-max-items", type=int, default=20)
+    capture.add_argument("--drain-timeout-seconds", type=float, default=10.0)
+    capture.add_argument("--target-profile", default="index-transcript-memory")
+    capture.add_argument("--extra-spool-dir", action="append", default=[], help="additional spool root for detached drain; repeatable")
 
     drain = subparsers.add_parser("transcript-drain", help="drain locator-only transcript capture spool to ingress")
     drain.add_argument("--once", action="store_true", help="run one bounded drain tick")
@@ -57,12 +66,24 @@ def build_parser() -> ArgumentParser:
     drain.add_argument("--extra-spool-dir", action="append", default=[], help="additional spool root after --capture-spool for one shared bounded drain budget; repeatable")
     drain.add_argument("--ingress-url", required=True)
     drain.add_argument("--target-profile", default="index-transcript-memory")
-    drain.add_argument("--max-items", type=int, default=5, help="maximum capture requests per tick; multipart POSTs use the internal bounded part budget")
+    drain.add_argument("--max-items", type=int, default=20, help="maximum capture requests per tick; multipart POSTs use the internal bounded part budget")
     drain.add_argument("--timeout-seconds", type=float, default=10.0)
     drain.add_argument("--requeue-recoverable-quarantine", action="store_true")
-    drain.add_argument("--runtime-dir", default="")
-    drain.add_argument("--scheduler-id", default="")
-    drain.add_argument("--scheduler-command-kind", default="")
+    drain.add_argument("--lock-ttl-seconds", type=float, default=DEFAULT_LOCK_TTL_SECONDS)
+    drain.add_argument("--stale-warning-seconds", type=float, default=DEFAULT_STALE_WARNING_SECONDS)
+
+    catchup = subparsers.add_parser("transcript-catchup", help="check pending/processing spools on session start and trigger drain if needed")
+    catchup.add_argument("--spool", "--capture-spool", dest="capture_spool", default="", help="primary capture spool root")
+    catchup.add_argument("--spool-dir", action="append", default=[], help="spool root to inspect and drain; repeatable")
+    catchup.add_argument("--extra-spool-dir", action="append", default=[], help="additional spool root after primary spool; repeatable")
+    catchup.add_argument("--ingress-url", default="", help="approved ingress URL; falls back to DENDRITE_INGRESS_URL")
+    catchup.add_argument("--target-profile", default="index-transcript-memory")
+    catchup.add_argument("--max-items", type=int, default=20)
+    catchup.add_argument("--timeout-seconds", type=float, default=10.0)
+    catchup.add_argument("--lock-ttl-seconds", type=float, default=DEFAULT_LOCK_TTL_SECONDS)
+    catchup.add_argument("--stale-warning-seconds", type=float, default=DEFAULT_STALE_WARNING_SECONDS)
+    catchup.add_argument("--sync", action="store_true", help="run bounded drain synchronously instead of spawning a detached process")
+    catchup.add_argument("--non-fatal", action="store_true", help="return zero after reporting catch-up errors")
 
     coalesce = subparsers.add_parser("spool-coalesce", help="report or preserve duplicate pending capture requests")
     coalesce.add_argument("--spool-dir", required=True)

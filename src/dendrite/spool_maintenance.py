@@ -1,10 +1,8 @@
 """Read-only spool diagnostics and bounded spool maintenance operations."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import plistlib
 import re
 import uuid
 from datetime import datetime
@@ -13,6 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .drain_builder import adapter_for
+from .drain_lock import DrainLock
 from .drain_utils import classify_error as _classify_error, parse_failure_reason as _extract_parse_failure_reason
 from .providers.locators import validate_trusted_devin_store_path
 from .providers.normalize import (
@@ -26,6 +25,7 @@ from .providers.normalize import (
 )
 from .providers.registry import supported_names
 from .source_adapters.devin import read_devin_session_working_directory
+from .spool_health import read_stale_spool_warning_summary
 
 COALESCE_SCHEMA_VERSION = "dendrite_spool_coalesce.v1"
 HOOK_DOCTOR_SCHEMA_VERSION = "dendrite_hook_doctor.v1"
@@ -72,11 +72,10 @@ _PROVIDER_HOOK_FILES = {
     "antigravity": ((".gemini", "config", "hooks.json"),),
     "hermes": ((".hermes", "config.yaml"),),
 }
-_LEGACY_MARKERS = ("session-compactor", "rag-ingress", "workspace-advisor")
+_LEGACY_MARKERS = ("session-compactor", "rag-ingress", "workspace-advisor", "--kickstart" + "-label")
 _SECRETISH_MARKERS = ("BACKEND_" + "API_KEY", "PRIVATE KEY-----", "xoxb-", "ghp_")
 _SUPPORTED_PROVIDERS = frozenset(supported_names())
 _SAFE_COUNTER_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
-_SPOOL_OPTION_VALUE_RE = re.compile(r"(--(?:capture-spool|spool-dir|extra-spool-dir)(?:\s+|=))(?:'[^']*'|\"[^\"]*\"|\S+)")
 
 
 def coalesce_spool_duplicates(root: Path | str, *, apply: bool = False) -> dict:
@@ -326,8 +325,8 @@ def requeue_quarantine(
     lock_unavailable = False
 
     if apply and selected:
-        lock_fd = _try_acquire_drain_lock(root)
-        if lock_fd is None:
+        drain_lock = _try_acquire_drain_lock(root)
+        if drain_lock is None:
             lock_unavailable = True
         else:
             try:
@@ -367,7 +366,7 @@ def requeue_quarantine(
                     except (OSError, TypeError, ValueError):
                         move_failed_count += 1
             finally:
-                os.close(lock_fd)
+                drain_lock.release()
 
     status = "dry_run"
     if apply:
@@ -481,18 +480,15 @@ def _devin_source_working_directory(request: dict) -> str:
     return working_directory if working_directory.startswith("/") else ""
 
 
-def _try_acquire_drain_lock(root: Path) -> int | None:
+def _try_acquire_drain_lock(root: Path) -> DrainLock | None:
+    lock = DrainLock(root)
     try:
-        fd = os.open(root / ".transcript-drain.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        result = lock.acquire()
     except OSError:
         return None
-    try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
+    if not result.acquired:
         return None
-    return fd
+    return lock
 
 
 def _replace_json_atomic(path: Path, payload: dict) -> None:
@@ -531,6 +527,9 @@ def build_hook_doctor_report(
             degraded = True
         if report["scan_truncated"]:
             findings.append({"scope": report["label"], "code": "scan_truncated", "severity": "degraded"})
+            degraded = True
+        if report["stale_warning_present"]:
+            findings.append({"scope": report["label"], "code": "stale_spool_warning", "severity": "degraded"})
             degraded = True
 
     hooks = _hook_reports(home, project_roots=project_roots)
@@ -610,12 +609,15 @@ def _spool_report(root: Path, *, label: str) -> dict:
     if coalesced.is_dir():
         counts["coalesced"] = len(list(coalesced.glob("*.json")))
     total_provenance = provenance_present + provenance_missing
+    stale_summary = read_stale_spool_warning_summary(root)
     return {
         "label": label,
         "missing": not root.is_dir(),
         "depth_counts": counts,
         "scanned_file_count": scanned,
         "scan_truncated": truncated,
+        "stale_warning_present": stale_summary["stale_warning_present"],
+        "stale_count": stale_summary["stale_count"],
         "provider_counts": dict(sorted(provider_counts.items())),
         "project_provenance": {
             "present_count": provenance_present,
@@ -731,40 +733,26 @@ def _launchagent_report(home: Path) -> dict:
     directory = home / "Library" / "LaunchAgents"
     candidates = sorted(directory.glob("*.plist")) if directory.is_dir() else []
     saw_drain = False
-    saw_current = False
-    saw_legacy = False
     for path in candidates[:200]:
         try:
             raw = path.read_bytes()
         except OSError:
-            saw_legacy = True
+            saw_drain = True
             continue
-        if b"transcript-drain" not in raw.lower():
-            continue
-        saw_drain = True
-        try:
-            parsed = plistlib.loads(raw)
-            normalized = " ".join(" ".join(value for _key, value in _walk_json_strings(parsed)).split()).lower()
-        except Exception:
-            normalized = " ".join(raw.decode("utf-8", errors="replace").split()).lower()
-        legacy_spool = str(home / "Library" / "Application Support" / "session-compactor" / "spool").lower()
-        marker_text = normalized.replace(legacy_spool, "<legacy-spool>")
-        marker_text = _SPOOL_OPTION_VALUE_RE.sub(r"\1<spool>", marker_text)
-        if any(marker in marker_text for marker in _LEGACY_MARKERS) or any(
-            marker.lower() in marker_text for marker in _SECRETISH_MARKERS
-        ):
-            saw_legacy = True
-        elif "dendrite" in normalized and "--capture-spool" in normalized:
-            saw_current = True
-        else:
-            saw_legacy = True
-    if not saw_drain:
-        return {"status": "not_configured", "finding": "not_configured", "candidate_count": len(candidates)}
-    if saw_legacy:
-        return {"status": "degraded", "finding": "legacy_or_unmanaged_drain_entry", "candidate_count": len(candidates)}
-    if saw_current:
-        return {"status": "ok", "finding": "managed_drain_entry_present", "candidate_count": len(candidates)}
-    return {"status": "degraded", "finding": "managed_drain_entry_missing", "candidate_count": len(candidates)}
+        if b"transcript-drain" in raw.lower():
+            saw_drain = True
+            break
+    if saw_drain:
+        return {
+            "status": "degraded",
+            "finding": "deprecated_drain_launchagent_present",
+            "candidate_count": len(candidates),
+        }
+    return {
+        "status": "ok",
+        "finding": "launchagent_absent_expected",
+        "candidate_count": len(candidates),
+    }
 
 
 def _public_provider(provider: str) -> str:

@@ -6,14 +6,14 @@ failures are quarantined.
 """
 from __future__ import annotations
 
-import fcntl
 import json
-import os
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 from .capture_spool import TranscriptCaptureSpool
+from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
 from .providers.normalize import validate_capture_request
+from .spool_health import DEFAULT_STALE_WARNING_SECONDS, evaluate_stale_spool_warning
 from .transcript_ingest import IngressQueueClient
 from .transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION, TranscriptOutbox
 from .drain_builder import PackedTranscriptDocument, queue_source
@@ -52,14 +52,42 @@ def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
     return _build(request)
 
 
+def _evaluate_warning_safe(root: Path, threshold_seconds: float) -> dict:
+    try:
+        return evaluate_stale_spool_warning(root, threshold_seconds=threshold_seconds)
+    except (OSError, ValueError):
+        return {"stale_spool_warning": False, "stale_spool_count": 0, "oldest_age_seconds": 0}
+
+
+def _drain_status_from_counts(
+    *,
+    retry_pending: int,
+    quarantined: int,
+    queued: int,
+    queued_parts: int,
+    requeued: int,
+) -> str:
+    if retry_pending:
+        return "retry_pending"
+    if quarantined:
+        return "quarantined"
+    if queued or queued_parts:
+        return "queued"
+    if requeued:
+        return "requeued"
+    return "idle"
+
+
 def drain_transcript_spool_once(
     *,
     capture_spool: TranscriptCaptureSpool,
     ingress: IngressQueueClient,
     target_profile: str,
-    max_items: int = 5,
+    max_items: int = 20,
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
+    lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
+    stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
 ) -> dict:
     def empty_report(**updates):
         report = _drain_transcript_spool_once(
@@ -67,43 +95,93 @@ def drain_transcript_spool_once(
             max_items=0, max_parts_per_tick=max_parts_per_tick,
         )
         report["recovered_processing_count"] = 0
+        report["stale_lock_recovered"] = False
+        report["stale_lock_reason"] = ""
+        report["stale_spool_warning"] = False
+        report["stale_spool_count"] = 0
         report.update(updates)
         return report
 
+    lock = DrainLock(capture_spool.root, ttl_seconds=lock_ttl_seconds)
     try:
-        fd = os.open(capture_spool.root / ".transcript-drain.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_result = lock.acquire()
     except OSError:
         return empty_report(
             status="retry_pending", last_status="retry_pending", last_error_class="delivery_state_unavailable"
         )
+    if not lock_result.acquired:
+        return empty_report(last_status="already_running")
     try:
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return empty_report(last_status="already_running")
-        except OSError:
-            return empty_report(
-                status="retry_pending", last_status="retry_pending", last_error_class="delivery_state_unavailable"
-            )
+        requeue_limit = max(max_items, 100) if max_items > 0 else 0
         try:
             recovered = capture_spool.requeue_stale_processing(
-                max_age_seconds=0, max_items=max(max_items, 0)
+                max_age_seconds=0, max_items=requeue_limit
             )
         except OSError:
             return empty_report(
-                status="retry_pending", last_status="retry_pending", last_error_class="delivery_state_unavailable"
+                status="retry_pending",
+                last_status="retry_pending",
+                last_error_class="delivery_state_unavailable",
+                stale_lock_recovered=lock_result.stale_recovered,
+                stale_lock_reason=lock_result.stale_reason,
             )
         report = _drain_transcript_spool_once(
             capture_spool=capture_spool, ingress=ingress, target_profile=target_profile,
             max_items=max_items, max_parts_per_tick=max_parts_per_tick,
             requeue_recoverable_quarantine=requeue_recoverable_quarantine,
         )
+        # Teardown race mitigation: if new pending items arrived before release and
+        # budget remains, run one follow-up pass within remaining limits.
+        remaining_items = max(max_items, 0) - int(report.get("attempted_count") or 0)
+        remaining_parts = max(max_parts_per_tick, 0) - int(report.get("post_attempt_count") or 0)
+        if report["status"] in {"idle", "queued"} and remaining_items > 0 and remaining_parts > 0:
+            try:
+                pending_count, _ = capture_spool.pending_or_processing_counts()
+            except (OSError, ValueError):
+                pending_count = 0
+            if pending_count > 0:
+                extra = _drain_transcript_spool_once(
+                    capture_spool=capture_spool,
+                    ingress=ingress,
+                    target_profile=target_profile,
+                    max_items=remaining_items,
+                    max_parts_per_tick=remaining_parts,
+                    requeue_recoverable_quarantine=False,
+                )
+                for key in (
+                    "attempted_count",
+                    "queued_count",
+                    "queued_part_count",
+                    "post_attempt_count",
+                    "delivery_pending_count",
+                    "quarantined_count",
+                    "retry_pending_count",
+                ):
+                    report[key] = int(report.get(key) or 0) + int(extra.get(key) or 0)
+                if extra.get("last_status") != "idle":
+                    report["last_status"] = extra["last_status"]
+                if extra.get("last_error_class"):
+                    report["last_error_class"] = extra["last_error_class"]
+                report["mutation_performed"] = bool(report["mutation_performed"] or extra.get("mutation_performed"))
+                report["network_used"] = bool(report["network_used"] or extra.get("network_used"))
+                report["status"] = _drain_status_from_counts(
+                    retry_pending=int(report["retry_pending_count"]),
+                    quarantined=int(report["quarantined_count"]),
+                    queued=int(report["queued_count"]),
+                    queued_parts=int(report["queued_part_count"]),
+                    requeued=int(report["requeued_recoverable_count"]),
+                )
+
+        warning = _evaluate_warning_safe(capture_spool.root, stale_warning_seconds)
         report["recovered_processing_count"] = recovered
         report["mutation_performed"] = report["mutation_performed"] or bool(recovered)
+        report["stale_lock_recovered"] = lock_result.stale_recovered
+        report["stale_lock_reason"] = lock_result.stale_reason
+        report["stale_spool_warning"] = bool(warning.get("stale_spool_warning"))
+        report["stale_spool_count"] = int(warning.get("stale_spool_count") or 0)
         return report
     finally:
-        os.close(fd)
+        lock.release()
 
 
 def _with_progress_history(claimed: Path, failure: dict) -> dict:
@@ -128,7 +206,7 @@ def _budget_deferral_record(claimed: Path) -> dict:
 
 def _drain_transcript_spool_once(
     *, capture_spool: TranscriptCaptureSpool, ingress: IngressQueueClient,
-    target_profile: str, max_items: int = 5,
+    target_profile: str, max_items: int = 20,
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
 ) -> dict:
@@ -327,9 +405,11 @@ def drain_transcript_spools_once(
     capture_spools: list[TranscriptCaptureSpool],
     ingress: IngressQueueClient,
     target_profile: str,
-    max_items: int = 5,
+    max_items: int = 20,
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
+    lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
+    stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
 ) -> dict:
     """Drain multiple independent spools sequentially under one item/part budget.
 
@@ -345,6 +425,9 @@ def drain_transcript_spools_once(
     totals = Counter()
     network_used = False
     requeued_total = 0
+    stale_lock_recovered_count = 0
+    stale_spool_warning = False
+    stale_spool_count = 0
     last_status = "idle"
     last_error_class = ""
     for index, capture_spool in enumerate(capture_spools, start=1):
@@ -358,6 +441,8 @@ def drain_transcript_spools_once(
             max_items=remaining_items,
             max_parts_per_tick=remaining_parts,
             requeue_recoverable_quarantine=requeue_recoverable_quarantine,
+            lock_ttl_seconds=lock_ttl_seconds,
+            stale_warning_seconds=stale_warning_seconds,
         )
         attempted = int(report.get("attempted_count") or 0)
         parts = int(report.get("queued_part_count") or 0)
@@ -365,6 +450,11 @@ def drain_transcript_spools_once(
         remaining_parts = max(remaining_parts - int(report.get("post_attempt_count") or parts), 0)
         network_used = network_used or bool(report.get("network_used"))
         requeued_total += int(report.get("requeued_recoverable_count") or 0)
+        if report.get("stale_lock_recovered"):
+            stale_lock_recovered_count += 1
+        if report.get("stale_spool_warning"):
+            stale_spool_warning = True
+        stale_spool_count += int(report.get("stale_spool_count") or 0)
         for key in ("attempted_count", "queued_count", "queued_part_count", "post_attempt_count", "delivery_pending_count", "quarantined_count", "retry_pending_count"):
             totals[key] += int(report.get(key) or 0)
         if report.get("last_status") != "idle":
@@ -384,16 +474,13 @@ def drain_transcript_spools_once(
             "last_error_class": report.get("last_error_class"),
         })
 
-    if totals["quarantined_count"]:
-        status = "quarantined"
-    elif totals["retry_pending_count"]:
-        status = "retry_pending"
-    elif totals["queued_count"] or totals["queued_part_count"]:
-        status = "queued"
-    elif requeued_total:
-        status = "requeued"
-    else:
-        status = "idle"
+    status = _drain_status_from_counts(
+        retry_pending=totals["retry_pending_count"],
+        quarantined=totals["quarantined_count"],
+        queued=totals["queued_count"],
+        queued_parts=totals["queued_part_count"],
+        requeued=requeued_total,
+    )
     return {
         "schema_version": DRAIN_SCHEMA_VERSION,
         "status": status,
@@ -408,6 +495,9 @@ def drain_transcript_spools_once(
         "quarantined_count": totals["quarantined_count"],
         "retry_pending_count": totals["retry_pending_count"],
         "requeued_recoverable_count": requeued_total,
+        "stale_lock_recovered_count": stale_lock_recovered_count,
+        "stale_spool_warning": stale_spool_warning,
+        "stale_spool_count": stale_spool_count,
         "last_error_class": last_error_class,
         "mutation_performed": bool(totals["attempted_count"] or requeued_total),
         "network_used": network_used,
