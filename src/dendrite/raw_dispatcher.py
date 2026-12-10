@@ -33,6 +33,7 @@ DISPATCH_RESULT_SCHEMA_VERSION = "dendrite_capture_dispatch_result.v1"
 
 TRANSCRIPT_CAPTURE_NAME = "transcript-capture"
 RAW_CAPTURE_NAME = "raw-archive-capture"
+RAW_DRAIN_NAME = "raw-archive-drain"
 
 # Child result fields safe to surface: statuses and hashes only. Notably
 # absent: spool_file, source paths, session ids, credential material.
@@ -51,8 +52,8 @@ _ERROR_STATUSES = {"error", "capture_error"}
 class DispatchInputError(ValueError):
     """Invalid dispatcher input; message is a safe token, never payload data."""
 
-
 Runner = Callable[..., subprocess.CompletedProcess]
+DrainSpawner = Callable[[Sequence[str]], bool]
 
 
 def _default_runner(argv: Sequence[str], *, input_bytes: bytes, timeout_seconds: float) -> subprocess.CompletedProcess:
@@ -64,6 +65,25 @@ def _default_runner(argv: Sequence[str], *, input_bytes: bytes, timeout_seconds:
         check=False,
         timeout=timeout_seconds,
     )
+
+
+def spawn_detached_raw_drain(argv: Sequence[str]) -> bool:
+    """Spawn one ``raw-archive-drain --once`` detached; False on any failure."""
+    argv_list = [str(part) for part in argv or []]
+    if not argv_list:
+        return False
+    try:
+        subprocess.Popen(
+            argv_list,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def parse_hook_payload(data: bytes) -> dict:
@@ -97,9 +117,13 @@ def build_capture_dispatch_plan(
     raw_spool: str,
     dendrite_command: str = "dendrite",
     raw_capture_command: str = RAW_CAPTURE_NAME,
+    raw_drain_command: str = RAW_DRAIN_NAME,
     ingress_url: str = "",
     hermes_profile: str = "",
     machine_id: str = "",
+    credential_file: str = "",
+    credential_backend: str = "",
+    no_raw_drain: bool = False,
     allowed_roots: Iterable[str] = (),
 ) -> dict:
     """Plan both capture calls for one hook payload (no execution, no reads).
@@ -144,6 +168,29 @@ def build_capture_dispatch_plan(
     for root in allowed_roots or ():
         if str(root or "").strip():
             raw_argv.extend(["--allowed-root", str(root)])
+    # Event-style raw drain trigger (same ingress gate as transcript lane):
+    # planned here, spawned detached by main() after both captures are tried.
+    raw_drain: dict | None = None
+    ingress = str(ingress_url or "").strip()
+    if ingress and not no_raw_drain:
+        drain_argv = [
+            str(raw_drain_command or RAW_DRAIN_NAME),
+            "--once",
+            "--spool",
+            str(raw_spool),
+            "--ingress-url",
+            ingress,
+        ]
+        if str(credential_file or "").strip():
+            drain_argv.extend(["--credential-file", str(credential_file).strip()])
+        if str(credential_backend or "").strip():
+            drain_argv.extend(["--credential-backend", str(credential_backend).strip()])
+        if str(machine_id or "").strip():
+            drain_argv.extend(["--machine-id", str(machine_id).strip()])
+        for root in allowed_roots or ():
+            if str(root or "").strip():
+                drain_argv.extend(["--allowed-root", str(root)])
+        raw_drain = {"name": RAW_DRAIN_NAME, "argv": drain_argv}
 
     return {
         "schema_version": DISPATCH_PLAN_SCHEMA_VERSION,
@@ -153,6 +200,7 @@ def build_capture_dispatch_plan(
             {"name": RAW_CAPTURE_NAME, "argv": raw_argv},
         ],
         "source_read": False,
+        "raw_drain": raw_drain,
     }
 
 
@@ -254,12 +302,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project", default="", help="project label for transcript-capture (required there for non-hermes)")
     parser.add_argument("--transcript-spool", required=True, help="transcript capture spool root")
     parser.add_argument("--raw-spool", required=True, help="raw archive capture spool root")
-    parser.add_argument("--ingress-url", default="", help="optional approved ingress URL forwarded to transcript-capture detached drain")
+    parser.add_argument("--ingress-url", default="", help="optional approved ingress URL forwarded to transcript-capture detached drain and the raw drain trigger")
     parser.add_argument("--hermes-profile", default="", help="Hermes profile for transcript-capture (hermes only)")
     parser.add_argument("--machine-id", default="", help="machine id forwarded to raw-archive-capture")
     parser.add_argument("--allowed-root", action="append", default=[], help="allowed source root for raw-archive-capture; repeatable")
     parser.add_argument("--dendrite-command", default="dendrite", help="transcript-capture executable")
     parser.add_argument("--raw-capture-command", default=RAW_CAPTURE_NAME, help="raw-archive-capture executable")
+    parser.add_argument("--raw-drain-command", default=RAW_DRAIN_NAME, help="raw-archive-drain executable")
+    parser.add_argument("--credential-file", default="", help="credential file forwarded to the raw drain trigger")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"], help="credential backend forwarded to the raw drain trigger")
+    parser.add_argument("--no-raw-drain", action="store_true", help="do not spawn the detached raw-archive-drain trigger")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="per-child timeout")
     parser.add_argument("--dry-run", action="store_true", help="print the dispatch plan only; call neither capture")
     parser.add_argument("--strict", action="store_true", help="exit 1 unless both captures succeed (default: hook-safe exit 0)")
@@ -271,6 +323,7 @@ def main(
     *,
     stdin_bytes: bytes | None = None,
     runner: Runner | None = None,
+    drain_spawner: DrainSpawner | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     data = stdin_bytes if stdin_bytes is not None else sys.stdin.buffer.read()
@@ -288,6 +341,10 @@ def main(
             hermes_profile=args.hermes_profile,
             machine_id=args.machine_id,
             allowed_roots=args.allowed_root,
+            raw_drain_command=args.raw_drain_command,
+            credential_file=args.credential_file,
+            credential_backend=args.credential_backend,
+            no_raw_drain=args.no_raw_drain,
         )
     except DispatchInputError as exc:
         print_json(
@@ -307,6 +364,17 @@ def main(
         runner=runner,
         timeout_seconds=args.timeout_seconds,
     )
+    # Event-style raw drain trigger after both captures were attempted.
+    # Hook-safe: spawn failure only flips the flag, never status/exit.
+    triggered = False
+    raw_drain = plan.get("raw_drain") if isinstance(plan.get("raw_drain"), dict) else {}
+    drain_argv = [str(part) for part in (raw_drain or {}).get("argv") or []]
+    if drain_argv:
+        try:
+            triggered = bool((drain_spawner or spawn_detached_raw_drain)(drain_argv))
+        except Exception:  # noqa: BLE001 - hook-safe boundary
+            triggered = False
+    report["raw_drain_triggered"] = triggered
     print_json(report)
     if args.strict and report["status"] != "ok":
         return 1
@@ -314,6 +382,7 @@ def main(
 
 
 __all__ = [
+    "RAW_DRAIN_NAME",
     "DISPATCH_PLAN_SCHEMA_VERSION",
     "DISPATCH_RESULT_SCHEMA_VERSION",
     "RAW_CAPTURE_NAME",
@@ -324,4 +393,5 @@ __all__ = [
     "parse_hook_payload",
     "resolve_provider",
     "run_capture_dispatch",
+    "spawn_detached_raw_drain",
 ]

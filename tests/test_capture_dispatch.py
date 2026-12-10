@@ -285,3 +285,118 @@ def test_dispatch_main_missing_provider_calls_neither(capsys):
     assert rc == 2
     assert runner.calls == []
     assert json.loads(capsys.readouterr().out)["error_class"] == "provider_required"
+
+
+# --- (3) raw drain trigger: ingress-gated, opt-out, hook-safe ----------------
+
+
+class _FakeSpawner:
+    def __init__(self, result=True, raises=False):
+        self.calls = []
+        self.result = result
+        self.raises = raises
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        if self.raises:
+            raise OSError("spawn failed")
+        return self.result
+
+
+def _main_argv(*extra):
+    return [
+        "--project", "demo",
+        "--transcript-spool", "/tmp/transcript-spool",
+        "--raw-spool", "/tmp/raw-spool",
+        *extra,
+    ]
+
+
+def test_dispatch_plan_includes_raw_drain_when_ingress_given():
+    plan = _plan(machine_id="machine-1", credential_file="/tmp/cred.json", credential_backend="keychain")
+    drain = plan["raw_drain"]
+    assert drain["name"] == "raw-archive-drain"
+    argv = drain["argv"]
+    assert argv[0] == "raw-archive-drain"
+    assert "--once" in argv
+    assert "--spool" in argv and "/tmp/raw-spool" in argv
+    assert "--ingress-url" in argv and "http://127.0.0.1:18080" in argv
+    assert "--credential-file" in argv and "/tmp/cred.json" in argv
+    assert "--credential-backend" in argv and "keychain" in argv
+    assert "--machine-id" in argv and "machine-1" in argv
+    assert "--allowed-root" in argv and "/Users/test/.claude" in argv
+    # Capture calls stay exactly the two lanes.
+    assert [call["name"] for call in plan["calls"]] == ["transcript-capture", "raw-archive-capture"]
+
+
+def test_dispatch_main_spawns_raw_drain_with_ingress(capsys):
+    runner, spawner = _FakeRunner(), _FakeSpawner()
+    rc = main(
+        _main_argv("--ingress-url", "http://127.0.0.1:18080", "--machine-id", "machine-1"),
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+        drain_spawner=spawner,
+    )
+    assert rc == 0
+    assert len(runner.calls) == 2
+    assert len(spawner.calls) == 1
+    argv = spawner.calls[0]
+    assert argv[0] == "raw-archive-drain" and "--once" in argv
+    assert "--spool" in argv and "/tmp/raw-spool" in argv
+    assert "--machine-id" in argv and "machine-1" in argv
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    assert out["raw_drain_triggered"] is True
+    # No spool path / credential / session leak in the result report.
+    serialized = json.dumps(out)
+    assert "/tmp/raw-spool" not in serialized
+    assert SESSION_ID not in serialized
+
+
+def test_dispatch_main_no_ingress_spawns_no_raw_drain(capsys):
+    runner, spawner = _FakeRunner(), _FakeSpawner()
+    rc = main(
+        _main_argv(),
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+        drain_spawner=spawner,
+    )
+    assert rc == 0
+    assert spawner.calls == []
+    out = json.loads(capsys.readouterr().out)
+    assert out["raw_drain_triggered"] is False
+    assert _plan(ingress_url="")["raw_drain"] is None
+
+
+def test_dispatch_main_no_raw_drain_opt_out(capsys):
+    runner, spawner = _FakeRunner(), _FakeSpawner()
+    rc = main(
+        _main_argv("--ingress-url", "http://127.0.0.1:18080", "--no-raw-drain"),
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+        drain_spawner=spawner,
+    )
+    assert rc == 0
+    assert spawner.calls == []
+    out = json.loads(capsys.readouterr().out)
+    assert out["raw_drain_triggered"] is False
+    assert _plan(no_raw_drain=True)["raw_drain"] is None
+
+
+@pytest.mark.parametrize("spawner", [_FakeSpawner(result=False), _FakeSpawner(raises=True)])
+def test_dispatch_main_raw_drain_failure_never_blocks_capture(capsys, spawner):
+    runner = _FakeRunner()
+    rc = main(
+        _main_argv("--ingress-url", "http://127.0.0.1:18080", "--strict"),
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+        drain_spawner=spawner,
+    )
+    # Hook-safe: drain spawn failure flips only the flag; even --strict
+    # exit/status still reflects capture outcomes only.
+    assert rc == 0
+    assert len(runner.calls) == 2
+    assert len(spawner.calls) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    assert out["raw_drain_triggered"] is False
