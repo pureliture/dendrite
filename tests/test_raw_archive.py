@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import fcntl
 import hashlib
 import json
@@ -13,10 +14,11 @@ from pathlib import Path
 import pytest
 
 from dendrite import cli as dendrite_cli
+from dendrite import raw_cli
 from dendrite.cli_parser import build_parser
 from dendrite.raw_cli import drain_main
 from dendrite.raw_credential import RawCredentialStore
-from dendrite.raw_drain import DEFAULT_MAX_BYTES, drain_raw_archive_spool_once
+from dendrite.raw_drain import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_SECONDS, drain_raw_archive_spool_once
 from dendrite.raw_spool import (
     RawArchiveSpool,
     build_capture_request,
@@ -95,6 +97,17 @@ def env(tmp_path):
         "spool_root": spool_root,
         "credential": credential,
     }
+
+
+def test_raw_drain_default_timeout_is_360_seconds():
+    assert DEFAULT_TIMEOUT_SECONDS == 360.0
+    args = build_parser().parse_args(
+        ["raw-archive-drain", "--spool", "spool", "--ingress-url", "http://127.0.0.1:9"]
+    )
+    assert args.timeout_seconds == 360.0
+    parser = argparse.ArgumentParser()
+    raw_cli._add_drain_args(parser)
+    assert parser.parse_args(["--spool", "spool", "--ingress-url", "http://127.0.0.1:9"]).timeout_seconds == 360.0
 
 
 def capture(env, **overrides):

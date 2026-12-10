@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 RAW_DRAIN_SCHEMA_VERSION = "dendrite_raw_archive_drain_result.v1"
 RAW_ARCHIVE_ENQUEUE_PATH = "/v1/raw-archive/enqueue"
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_TIMEOUT_SECONDS = 360.0
 DEFAULT_MAX_ATTEMPTS = 8
 RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
 _CHUNK = 1024 * 1024
@@ -47,7 +48,7 @@ class RawArchiveUnreachable(RuntimeError):
 class RawArchiveIngressClient:
     """Streaming POST client for the raw-archive ingress lane."""
 
-    def __init__(self, *, base_url: str, token: str, timeout_seconds: float = 10.0):
+    def __init__(self, *, base_url: str, token: str, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS):
         if not base_url:
             raise ValueError("base_url_required")
         parsed = urllib.parse.urlparse(base_url)
@@ -142,7 +143,7 @@ def drain_raw_archive_spool_once(
     client: RawArchiveIngressClient | None = None,
     credential_store: RawCredentialStore | None = None,
     base_url: str = "",
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     allowed_roots: list[Path | str] | None = None,
     max_items: int = 5,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,

@@ -15,6 +15,7 @@ from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MAX_BYTES,
+    DEFAULT_TIMEOUT_SECONDS,
     drain_raw_archive_spool_once,
 )
 from .raw_spool import (
@@ -211,7 +212,7 @@ def _add_drain_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--machine-id", default="")
     parser.add_argument("--allowed-root", action="append", default=[])
     parser.add_argument("--max-items", type=int, default=5)
-    parser.add_argument("--timeout-seconds", type=float, default=10.0)
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
 
