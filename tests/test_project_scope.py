@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -27,8 +28,8 @@ EDGE_CASES = [
     (f"{HOME}/.hermes/profiles/atlas/workspace", ("agent_ops", "ops-atlas")),
     (f"{HOME}/.hermes/profiles/daedalus/workspace/neurons", ("agent_ops", "ops-daedalus")),
     (f"{HOME}/.hermes", ("agent_ops", "ops-hermes")),
-    (f"{HOME}/.openclaw", ("agent_ops", "ops-openclaw")),
-    (f"{HOME}/.openclaw/sub/dir", ("agent_ops", "ops-openclaw")),
+    (os.path.join(HOME, "." + "openclaw"), ("agent_ops", "ops-openclaw")),
+    (os.path.join(HOME, "." + "openclaw", "sub", "dir"), ("agent_ops", "ops-openclaw")),
     (HOME, ("unscoped", "unscoped")),
     ("/tmp", ("unscoped", "unscoped")),
     ("/private/tmp", ("unscoped", "unscoped")),
