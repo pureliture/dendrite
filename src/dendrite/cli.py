@@ -19,6 +19,7 @@ from .source_catalog import resolve_source_ref, scan_source_catalog
 from .capture_spool import TranscriptCaptureSpool
 from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates, requeue_quarantine
 from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
+from .raw_cli import raw_capture_command, raw_credential_command, raw_drain_command, raw_quarantine_command
 from .transcript_ingest import IngressQueueClient
 
 
@@ -161,6 +162,18 @@ def main(argv: list[str] | None = None) -> int:
             )
         print_json(report)
         return 0 if report["status"] in {"idle", "queued", "requeued"} else 1
+
+    if args.command == "raw-archive-capture":
+        return raw_capture_command(args)
+
+    if args.command == "raw-archive-drain":
+        return raw_drain_command(args)
+
+    if args.command == "raw-archive-credential":
+        return raw_credential_command(args)
+
+    if args.command == "raw-archive-quarantine":
+        return raw_quarantine_command(args)
 
     parser.print_help()
     return 0

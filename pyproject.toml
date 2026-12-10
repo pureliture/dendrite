@@ -11,6 +11,10 @@ dependencies = []
 [project.scripts]
 dendrite = "dendrite.cli:main"
 agy-headless-capture = "dendrite.agy_headless_capture:main"
+raw-archive-capture = "dendrite.raw_cli:capture_main"
+raw-archive-drain = "dendrite.raw_cli:drain_main"
+raw-archive-credential = "dendrite.raw_cli:credential_main"
+raw-archive-quarantine = "dendrite.raw_cli:quarantine_main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

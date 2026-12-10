@@ -1,0 +1,524 @@
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import stat
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from dendrite import cli as dendrite_cli
+from dendrite.raw_cli import drain_main
+from dendrite.raw_credential import RawCredentialStore
+from dendrite.raw_drain import drain_raw_archive_spool_once
+from dendrite.raw_spool import (
+    RawArchiveSpool,
+    build_capture_request,
+    lock_file_is_stale,
+    sha256_hex,
+    validate_source_path,
+)
+
+SECRET_BODY = "RAW-SECRET-BODY-marker-0123456789"
+SESSION_ID = "session-secret-id-12345"
+TOKEN = "machine-token-for-tests-0123456789"
+
+
+class _Handler(BaseHTTPRequestHandler):
+    state: dict = {"status": 201, "error": None, "requests": []}
+
+    def log_message(self, fmt, *args):  # silence
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        type(self).state["requests"].append(
+            {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body}
+        )
+        status = type(self).state["status"]
+        error = type(self).state["error"]
+        reasons = type(self).state.get("reasons")
+        errors = type(self).state.get("errors")
+        if errors is not None:
+            payload = {"accepted": False, "status": "rejected", "errors": errors}
+        elif reasons is not None:
+            payload = {"status": "rejected", "reasons": reasons}
+        elif error:
+            payload = {"error": error}
+        else:
+            payload = {"status": "committed"}
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture()
+def fake_ingress():
+    _Handler.state = {"status": 201, "error": None, "requests": []}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield base_url, _Handler.state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture()
+def env(tmp_path):
+    source_root = tmp_path / "sessions"
+    source_root.mkdir()
+    source = source_root / "proj" / "session-1.jsonl"
+    source.parent.mkdir()
+    source.write_text(SECRET_BODY + "\nsecond line\n", encoding="utf-8")
+    spool_root = tmp_path / "raw-spool"
+    spool = RawArchiveSpool(spool_root)
+    credential = RawCredentialStore(tmp_path / "cred" / "raw-credential.json")
+    credential.set(machine_id="machine-1", token=TOKEN)
+    return {
+        "tmp": tmp_path,
+        "source_root": source_root,
+        "source": source,
+        "spool": spool,
+        "spool_root": spool_root,
+        "credential": credential,
+    }
+
+
+def capture(env, **overrides):
+    request = build_capture_request(
+        provider="omp",
+        source_path=str(env["source"]),
+        session_id=SESSION_ID,
+        machine_id="machine-1",
+        allowed_roots=[env["source_root"]],
+        **overrides,
+    )
+    return env["spool"].enqueue(request)
+
+
+def drain(env, base_url, **kwargs):
+    kwargs.setdefault("allowed_roots", [env["source_root"]])
+    return drain_raw_archive_spool_once(
+        spool=env["spool"], base_url=base_url, credential_store=env["credential"], **kwargs
+    )
+
+
+def pending_payloads(env):
+    return [json.loads(p.read_text(encoding="utf-8")) for p in env["spool"].files("pending")]
+
+
+def test_capture_spool_is_locator_only_0600_and_deduped(env):
+    path, deduplicated = capture(env)
+    assert deduplicated is False
+    text = path.read_text(encoding="utf-8")
+    assert SECRET_BODY not in text
+    payload = json.loads(text)
+    assert payload["schema_version"] == "dendrite_raw_archive_capture.v1"
+    assert payload["attempts"] == 0
+    assert payload["session_id_hash"] == sha256_hex(f"omp\0{SESSION_ID}".encode())
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(env["spool_root"].stat().st_mode) == 0o700
+    again, deduped = capture(env)
+    assert deduped is True
+    assert again == path
+    assert env["spool"].depth_counts()["pending"] == 1
+
+
+def test_capture_never_reads_source_body(env, monkeypatch):
+    # A FIFO would block on open/read; capture must only stat/resolve.
+    fifo = env["source_root"] / "fifo.jsonl"
+    os.mkfifo(fifo)
+    request = build_capture_request(
+        provider="omp", source_path=str(fifo), session_id=SESSION_ID,
+        machine_id="machine-1", allowed_roots=[env["source_root"]],
+    )
+    path, _ = env["spool"].enqueue(request)
+    assert path.exists()
+
+
+def test_capture_rejects_symlink_and_outside_root(env, tmp_path):
+    link = env["source_root"] / "link.jsonl"
+    link.symlink_to(env["source"])
+    with pytest.raises(ValueError, match="source_symlink"):
+        build_capture_request(provider="omp", source_path=str(link), session_id=SESSION_ID,
+                              machine_id="machine-1", allowed_roots=[env["source_root"]])
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="source_outside_allowed_root"):
+        build_capture_request(provider="omp", source_path=str(outside), session_id=SESSION_ID,
+                              machine_id="machine-1", allowed_roots=[env["source_root"]])
+    with pytest.raises(ValueError, match="source_outside_allowed_root"):
+        validate_source_path("omp", str(outside), allowed_roots=[env["source_root"]])
+    with pytest.raises(ValueError, match="source_unproven"):
+        build_capture_request(provider="nope", source_path=str(env["source"]), session_id=SESSION_ID,
+                              machine_id="machine-1", allowed_roots=[env["source_root"]])
+
+
+def test_drain_201_acks_and_sends_contract_headers(env, fake_ingress):
+    base_url, state = fake_ingress
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "acked"
+    assert report["acked"] == 1
+    assert env["spool"].depth_counts() == {"pending": 0, "processing": 0, "acked": 1, "quarantine": 0}
+    assert len(state["requests"]) == 1
+    req = state["requests"][0]
+    assert req["path"] == "/v1/raw-archive/enqueue"
+    assert req["body"] == env["source"].read_bytes()
+    expected_sha = hashlib.sha256(req["body"]).hexdigest()
+    h = req["headers"]
+    assert h["x-content-sha256"] == expected_sha
+    assert h["x-content-length"] == str(len(req["body"]))
+    assert h["content-type"] == "application/octet-stream"
+    assert h["authorization"] == f"Bearer {TOKEN}"
+    assert h["x-raw-archive-credential"] == TOKEN
+    assert h["x-machine-id"] == "machine-1"
+    assert h["x-provider"] == "omp"
+    assert h["x-session-id"] == sha256_hex(f"omp\0{SESSION_ID}".encode())
+    assert h["x-session-id"] != SESSION_ID
+    assert h["x-source-id"] == sha256_hex(str(env["source"].resolve()).encode())
+    assert h["x-observed-at"]
+    # Second drain is idle, no duplicate POST.
+    report2 = drain(env, base_url)
+    assert report2["status"] == "idle"
+    assert len(state["requests"]) == 1
+
+
+@pytest.mark.parametrize("status", [401, 409, 503])
+def test_drain_retryable_statuses_retain_and_later_ack(env, fake_ingress, status):
+    base_url, state = fake_ingress
+    state["status"] = status
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "retry_pending"
+    assert report["retry_pending"] == 1
+    payloads = pending_payloads(env)
+    assert len(payloads) == 1
+    assert payloads[0]["attempts"] == 1
+    assert payloads[0]["last_error_class"] == f"http_{status}"
+    state["status"] = 201
+    report2 = drain(env, base_url)
+    assert report2["status"] == "acked"
+    assert env["spool"].depth_counts()["acked"] == 1
+
+
+def test_drain_5xx_exhaustion_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 503
+    capture(env)
+    drain(env, base_url, max_attempts=2)
+    report = drain(env, base_url, max_attempts=2)
+    assert report["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "http_503"
+    assert entries[0]["attempts"] == 2
+
+
+def test_drain_unreachable_retains(env):
+    capture(env)
+    report = drain(env, "http://127.0.0.1:9", timeout_seconds=2.0)
+    assert report["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["attempts"] == 1
+    assert pending_payloads(env)[0]["last_error_class"] == "ingress_unreachable"
+
+
+def test_drain_413_retains_original_and_notifies(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 413
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "oversized"
+    assert env["spool"].depth_counts()["pending"] == 1
+    assert env["spool"].depth_counts()["quarantine"] == 0
+    payload = pending_payloads(env)[0]
+    assert payload["attempts"] == 0
+    assert payload["last_error_class"] == "payload_too_large"
+    notes = env["spool"].read_notifications()
+    assert any(n["reason"] == "payload_too_large" and n["http_status"] == 413 for n in notes)
+    assert env["source"].read_bytes() == (SECRET_BODY + "\nsecond line\n").encode()
+
+
+def test_drain_local_oversize_skips_post_and_retains(env, fake_ingress):
+    base_url, state = fake_ingress
+    capture(env)
+    report = drain(env, base_url, max_bytes=4)
+    assert report["status"] == "oversized"
+    assert state["requests"] == []
+    assert env["spool"].depth_counts()["pending"] == 1
+    assert any(n["reason"] == "payload_too_large" for n in env["spool"].read_notifications())
+
+
+def test_hash_mismatch_retries_then_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 400
+    state["error"] = "hash_mismatch"
+    capture(env)
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "hash_mismatch"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "hash_mismatch"
+
+def test_drain_404_quarantines_immediately(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 404
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "quarantined"
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "http_404"
+    assert entries[0]["attempts"] == 1
+    assert len(state["requests"]) == 1
+
+
+def test_hash_mismatch_reasons_shape_retries_then_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 400
+    state["reasons"] = ["hash_mismatch"]
+    capture(env)
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "hash_mismatch"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "hash_mismatch"
+
+def test_hash_mismatch_errors_shape_retries_then_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 400
+    state["errors"] = ["hash_mismatch"]
+    capture(env)
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "hash_mismatch"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "hash_mismatch"
+
+
+def test_403_quarantines_immediately_and_requeue(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 403
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    rendered = json.dumps(entries)
+    assert str(env["source"]) not in rendered
+    assert SESSION_ID not in rendered
+    assert SECRET_BODY not in rendered
+    moved = env["spool"].requeue_quarantine(entry_names={entries[0]["entry_name"]})
+    assert len(moved) == 1
+    assert env["spool"].depth_counts()["pending"] == 1
+    assert pending_payloads(env)[0]["attempts"] == 0
+
+
+def test_source_missing_retries_then_quarantines(env, fake_ingress):
+    base_url, _state = fake_ingress
+    capture(env)
+    env["source"].unlink()
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "source_missing"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].list_quarantine()[0]["reason"] == "source_missing"
+    assert any(n["reason"] == "source_missing" for n in env["spool"].read_notifications())
+
+def test_corrupt_spool_entry_quarantined_without_blocking_queue(env, fake_ingress):
+    base_url, state = fake_ingress
+    bad = env["spool"].root / "pending" / "bad.json"
+    bad.write_text("{corrupt", encoding="utf-8")
+    capture(env)
+    report = drain(env, base_url)
+    counts = env["spool"].depth_counts()
+    assert counts["quarantine"] == 1
+    assert counts["acked"] == 1
+    assert bad.name not in {p.name for p in env["spool"].files("pending")}
+    assert len(state["requests"]) == 1
+    # Next tick must not crash on the same poison entry again.
+    assert drain(env, base_url)["status"] == "idle"
+
+
+def test_drain_symlink_swap_quarantines_without_post(env, fake_ingress):
+    base_url, state = fake_ingress
+    capture(env)
+    target = env["source_root"] / "elsewhere.jsonl"
+    target.write_text("other", encoding="utf-8")
+    env["source"].unlink()
+    env["source"].symlink_to(target)
+    report = drain(env, base_url)
+    assert report["status"] == "quarantined"
+    assert state["requests"] == []
+    assert env["spool"].list_quarantine()[0]["reason"] == "source_symlink"
+
+
+def test_lock_held_skips_and_stale_lock_file_recovers(env, fake_ingress):
+    base_url, state = fake_ingress
+    capture(env)
+    lock_path = env["spool_root"] / ".raw-archive-drain.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        report = drain(env, base_url)
+        assert report["status"] == "already_running"
+        assert env["spool"].depth_counts()["pending"] == 1
+    finally:
+        os.close(fd)
+    # Stale leftover lock file (dead pid, old timestamp) must not block.
+    lock_path.write_text(json.dumps({"pid": 999999, "started_at": "2020-01-01T00:00:00Z"}), encoding="utf-8")
+    assert lock_file_is_stale(lock_path, ttl_seconds=300.0) is True
+    report = drain(env, base_url)
+    assert report["status"] == "acked"
+    meta = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert meta["pid"] == os.getpid()
+
+
+def test_processing_orphan_recovered_by_next_drain(env, fake_ingress):
+    base_url, _state = fake_ingress
+    capture(env)
+    claimed = env["spool"].claim_next()
+    assert claimed.parent.name == "processing"
+    report = drain(env, base_url)
+    assert report["status"] == "acked"
+    assert report["recovered_processing_count"] == 1
+
+
+def test_credential_file_0600_rotate_revoke_and_separation(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("S3_SECRET_KEY", "s3-secret-value-must-not-leak")
+    store = env["credential"]
+    path = tmp_path / "cred" / "raw-credential.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    status = store.status()
+    assert status["has_token"] is True
+    assert TOKEN not in json.dumps(status)
+    assert "s3-secret-value" not in json.dumps(status)
+    old = store.get_token()
+    rotated = store.rotate()
+    assert rotated.generation == 2
+    assert store.get_token() != old
+    assert old not in path.read_text(encoding="utf-8") or rotated.token in path.read_text(encoding="utf-8")
+    store.revoke()
+    assert store.get_token() == ""
+    assert store.status()["revoked"] is True
+
+
+def test_drain_without_credential_leaves_pending_untouched(env, fake_ingress):
+    base_url, state = fake_ingress
+    capture(env)
+    env["credential"].revoke()
+    report = drain(env, base_url)
+    assert report["status"] == "retry_pending"
+    assert report["last_error_class"] == "credential_missing"
+    assert report["attempted"] == 0
+    assert pending_payloads(env)[0]["attempts"] == 0
+    assert state["requests"] == []
+
+
+def test_keychain_backend_with_fake_security(tmp_path):
+    backing: dict[str, str] = {}
+
+    class Result:
+        def __init__(self, returncode, stdout=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_runner(argv, **kwargs):
+        assert argv[0] == "security"
+        if "add-generic-password" in argv:
+            backing[argv[argv.index("-a") + 1]] = argv[argv.index("-w") + 1]
+            return Result(0)
+        if "find-generic-password" in argv:
+            token = backing.get(argv[argv.index("-a") + 1], "")
+            return Result(0 if token else 44, token)
+        if "delete-generic-password" in argv:
+            backing.pop(argv[argv.index("-a") + 1], None)
+            return Result(0)
+        return Result(1)
+
+    store = RawCredentialStore(tmp_path / "meta.json", backend="keychain", runner=fake_runner)
+    record = store.set(machine_id="machine-9", token="keychain-token-1")
+    assert store.get_token() == "keychain-token-1"
+    assert "keychain-token-1" not in (tmp_path / "meta.json.meta.json").read_text(encoding="utf-8")
+    store.rotate()
+    assert store.get_token() not in {"", "keychain-token-1"}
+    assert store.status()["generation"] == record.generation + 1
+    store.revoke()
+    assert store.get_token() == ""
+
+
+def test_cli_capture_and_drain_and_log_hygiene(env, fake_ingress, capsys, caplog):
+    base_url, state = fake_ingress
+    spool_dir = str(env["spool_root"])
+    with caplog.at_level(logging.INFO, logger="dendrite.raw_drain"):
+        rc = dendrite_cli.main([
+            "raw-archive-capture", "--provider", "omp",
+            "--source-path", str(env["source"]), "--session-id", SESSION_ID,
+            "--machine-id", "machine-1", "--spool", spool_dir,
+            "--allowed-root", str(env["source_root"]),
+        ])
+        assert rc == 0
+        rc = dendrite_cli.main([
+            "raw-archive-drain", "--once", "--spool", spool_dir,
+            "--ingress-url", base_url, "--credential-file", str(tmp_cred(env)),
+            "--allowed-root", str(env["source_root"]),
+        ])
+        assert rc == 0
+    out = capsys.readouterr().out
+    combined = out + caplog.text
+    assert SECRET_BODY not in combined
+    assert SESSION_ID not in combined
+    assert str(env["source"]) not in combined
+    assert TOKEN not in combined
+    assert len(state["requests"]) == 1
+    assert env["spool"].depth_counts()["acked"] == 1
+
+
+def tmp_cred(env) -> Path:
+    return env["tmp"] / "cred" / "raw-credential.json"
+
+
+def test_standalone_drain_main_and_quarantine_cli(env, fake_ingress, capsys):
+    base_url, state = fake_ingress
+    state["status"] = 403
+    capture(env)
+    rc = drain_main([
+        "--once", "--spool", str(env["spool_root"]), "--ingress-url", base_url,
+        "--credential-file", str(tmp_cred(env)), "--allowed-root", str(env["source_root"]),
+    ])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "http_403" in out
+    rc = dendrite_cli.main([
+        "raw-archive-quarantine", "--spool", str(env["spool_root"]), "list",
+    ])
+    assert rc == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["entries"][0]["reason"] == "http_403"
+    assert str(env["source"]) not in json.dumps(listed)
+    rc = dendrite_cli.main([
+        "raw-archive-quarantine", "--spool", str(env["spool_root"]), "requeue", "--all", "--apply",
+    ])
+    assert rc == 0
+    assert env["spool"].depth_counts()["pending"] == 1

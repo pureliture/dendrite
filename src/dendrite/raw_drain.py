@@ -1,0 +1,467 @@
+"""One-shot raw-archive drain: spool -> POST /v1/raw-archive/enqueue.
+
+Reads each source once through a stable fd into a 0600 snapshot temp
+file, computes SHA-256/size from exactly the bytes sent, and classifies
+the ingress response per the raw-archive contract. Logs and reports
+carry hashes and reason tokens only -- never source bodies, source
+paths, session ids, or credential material.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from .raw_credential import RawCredentialStore
+from .raw_spool import (
+    RawArchiveSpool,
+    RawSourceRejected,
+    safe_error_token,
+    sha256_hex,
+    utc_now_iso,
+    validate_source_path,
+)
+
+logger = logging.getLogger(__name__)
+
+RAW_DRAIN_SCHEMA_VERSION = "dendrite_raw_archive_drain_result.v1"
+RAW_ARCHIVE_ENQUEUE_PATH = "/v1/raw-archive/enqueue"
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_ATTEMPTS = 8
+RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
+_CHUNK = 1024 * 1024
+
+
+class RawArchiveUnreachable(RuntimeError):
+    pass
+
+
+class RawArchiveIngressClient:
+    """Streaming POST client for the raw-archive ingress lane."""
+
+    def __init__(self, *, base_url: str, token: str, timeout_seconds: float = 10.0):
+        if not base_url:
+            raise ValueError("base_url_required")
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("base_url_invalid")
+        if parsed.username or parsed.password:
+            raise ValueError("base_url_invalid")
+        self.base_url = base_url.rstrip("/")
+        self._token = token
+        self.timeout_seconds = timeout_seconds
+
+    def enqueue_stream(
+        self,
+        stream,
+        *,
+        size: int,
+        content_sha256: str,
+        provider: str,
+        machine_id: str,
+        session_id_header: str,
+        source_id: str,
+        observed_at: str,
+    ) -> tuple[int, str]:
+        """POST the snapshot stream; returns (http_status, error_token)."""
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._token}",
+            "X-Raw-Archive-Credential": self._token,
+            "X-Provider": provider,
+            "X-Machine-Id": machine_id,
+            "X-Session-Id": session_id_header,
+            "X-Source-Id": source_id,
+            "X-Content-Sha256": content_sha256,
+            "X-Content-Length": str(size),
+            "X-Observed-At": observed_at,
+        }
+        request = urllib.request.Request(
+            f"{self.base_url}{RAW_ARCHIVE_ENQUEUE_PATH}",
+            data=stream,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                status = int(response.status)
+                response.read(4096)  # discard; never logged
+                return status, ""
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), _safe_error_token_from_body(exc)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            raise RawArchiveUnreachable("ingress_unreachable") from exc
+
+
+def _safe_error_token_from_body(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read(4096).decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    try:
+        payload = json.loads(raw or "{}")
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("reasons", "errors"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, str):
+                    token = safe_error_token(item, "")
+                    if token:
+                        return token
+    for key in ("error", "status", "error_class"):
+        token = safe_error_token(payload.get(key), "")
+        if token:
+            return token
+    return ""
+
+
+def _log_outcome(outcome: str, *, locator_hash: str, content_sha256: str, reason: str, attempts: int) -> None:
+    logger.info(
+        "raw_archive_drain outcome=%s source_hash=%s content_sha256=%s reason=%s attempts=%s",
+        outcome, locator_hash, content_sha256, reason, attempts,
+    )
+
+
+def drain_raw_archive_spool_once(
+    *,
+    spool: RawArchiveSpool,
+    client: RawArchiveIngressClient | None = None,
+    credential_store: RawCredentialStore | None = None,
+    base_url: str = "",
+    timeout_seconds: float = 10.0,
+    allowed_roots: list[Path | str] | None = None,
+    max_items: int = 5,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    stale_processing_seconds: float = 0.0,
+) -> dict:
+    store = credential_store or RawCredentialStore()
+    token = store.get_token()
+    report: dict = {
+        "schema_version": RAW_DRAIN_SCHEMA_VERSION,
+        "status": "idle",
+        "attempted": 0,
+        "acked": 0,
+        "retry_pending": 0,
+        "quarantined": 0,
+        "oversized": 0,
+        "recovered_processing_count": 0,
+        "stale_count": 0,
+        "items": [],
+    }
+    if not token:
+        report["status"] = "retry_pending"
+        report["last_error_class"] = "credential_missing"
+        report["depth_counts"] = spool.depth_counts()
+        return report
+    ingress = client or RawArchiveIngressClient(
+        base_url=base_url, token=token, timeout_seconds=timeout_seconds
+    )
+    with spool.acquire_lock() as acquired:
+        if not acquired:
+            report["status"] = "already_running"
+            report["lock_stale"] = spool.lock_is_stale()
+            report["depth_counts"] = spool.depth_counts()
+            return report
+        report["recovered_processing_count"] = spool.recover_processing(
+            stale_seconds=stale_processing_seconds
+        )
+        report["stale_count"] = spool.write_stale_warning()
+        # Snapshot the pending queue first: a requeued retry must not be
+        # claimed again within the same tick.
+        pending_snapshot = spool.files("pending")[: max(0, max_items)]
+        for pending_path in pending_snapshot:
+            if not pending_path.exists():
+                continue
+            claimed = spool.claim(pending_path)
+            report["attempted"] += 1
+            outcome = _process_one(
+                spool,
+                claimed,
+                ingress=ingress,
+                allowed_roots=allowed_roots,
+                max_attempts=max_attempts,
+                max_bytes=max_bytes,
+            )
+            report["items"].append(outcome)
+            bucket = outcome["outcome_class"]
+            if bucket == "acked":
+                report["acked"] += 1
+            elif bucket == "retry_pending":
+                report["retry_pending"] += 1
+            elif bucket == "quarantined":
+                report["quarantined"] += 1
+            elif bucket == "oversized":
+                report["oversized"] += 1
+        report["depth_counts"] = spool.depth_counts()
+    if report["attempted"] == 0:
+        report["status"] = "idle"
+    elif report["retry_pending"]:
+        report["status"] = "retry_pending"
+    elif report["quarantined"]:
+        report["status"] = "quarantined"
+    elif report["oversized"]:
+        report["status"] = "oversized"
+    else:
+        report["status"] = "acked"
+    return report
+
+
+def _process_one(
+    spool: RawArchiveSpool,
+    claimed: Path,
+    *,
+    ingress: RawArchiveIngressClient,
+    allowed_roots,
+    max_attempts: int,
+    max_bytes: int,
+) -> dict:
+    try:
+        payload = spool.read_payload(claimed)
+    except (OSError, ValueError):
+        spool.quarantine_with_failure(
+            claimed,
+            {"attempts": 0, "last_error_class": "invalid_spool_entry", "last_http_status": None},
+        )
+        spool.notify(reason="invalid_spool_entry")
+        return _item("", "", "quarantined", "invalid_spool_entry", None)
+    locator_hash = str(payload.get("source_locator_hash") or "")
+    attempts = _attempts(payload)
+
+    def quota(requeue_payload: dict, reason: str, http_status) -> dict:
+        """Shared retry/quarantine accounting for retryable failures."""
+        new_attempts = attempts + 1
+        failure = {
+            "attempts": new_attempts,
+            "last_error_class": reason,
+            "last_http_status": http_status,
+            "last_content_sha256": requeue_payload.get("_content_sha256", payload.get("last_content_sha256", "")),
+            "last_content_size": requeue_payload.get("_content_size", payload.get("last_content_size")),
+        }
+        failure = {k: v for k, v in failure.items() if not k.startswith("_")}
+        if new_attempts >= max_attempts:
+            spool.quarantine_with_failure(claimed, failure)
+            spool.notify(
+                reason=reason,
+                source_locator_hash=locator_hash,
+                content_sha256=str(failure.get("last_content_sha256") or ""),
+                http_status=http_status if isinstance(http_status, int) else None,
+            )
+            _log_outcome("quarantined", locator_hash=locator_hash,
+                         content_sha256=str(failure.get("last_content_sha256") or ""),
+                         reason=reason, attempts=new_attempts)
+            return _item(locator_hash, str(failure.get("last_content_sha256") or ""), "quarantined", reason, http_status)
+        spool.requeue_with_failure(claimed, failure)
+        _log_outcome("retry_pending", locator_hash=locator_hash,
+                     content_sha256=str(failure.get("last_content_sha256") or ""),
+                     reason=reason, attempts=new_attempts)
+        return _item(locator_hash, str(failure.get("last_content_sha256") or ""), "retry_pending", reason, http_status)
+
+    provider = str(payload.get("provider") or "")
+    source_path = str(payload.get("source_path") or "")
+    if not source_path or not provider:
+        spool.quarantine_with_failure(
+            claimed,
+            {"attempts": attempts, "last_error_class": "invalid_spool_entry", "last_http_status": None},
+        )
+        spool.notify(reason="invalid_spool_entry", source_locator_hash=locator_hash)
+        return _item(locator_hash, "", "quarantined", "invalid_spool_entry", None)
+
+    try:
+        resolved = validate_source_path(provider, source_path, allowed_roots=allowed_roots)
+    except RawSourceRejected as exc:
+        reason = safe_error_token(str(exc), "source_policy_blocked")
+        spool.quarantine_with_failure(
+            claimed,
+            {"attempts": attempts, "last_error_class": reason, "last_http_status": None},
+        )
+        spool.notify(reason=reason, source_locator_hash=locator_hash)
+        _log_outcome("quarantined", locator_hash=locator_hash, content_sha256="", reason=reason, attempts=attempts)
+        return _item(locator_hash, "", "quarantined", reason, None)
+    except ValueError:
+        reason = "source_unproven"
+        spool.quarantine_with_failure(
+            claimed,
+            {"attempts": attempts, "last_error_class": reason, "last_http_status": None},
+        )
+        spool.notify(reason=reason, source_locator_hash=locator_hash)
+        return _item(locator_hash, "", "quarantined", reason, None)
+
+    if locator_hash and sha256_hex(str(resolved).encode("utf-8")) != locator_hash:
+        return quota(payload, "hash_mismatch", None)
+    if not resolved.is_file():
+        return quota(payload, "source_missing", None)
+    try:
+        declared_size = resolved.stat().st_size
+    except OSError:
+        return quota(payload, "source_missing", None)
+    if declared_size > max_bytes:
+        spool.requeue_with_failure(
+            claimed,
+            {"attempts": attempts, "last_error_class": "payload_too_large",
+             "last_http_status": 413, "last_content_size": declared_size},
+        )
+        spool.notify(reason="payload_too_large", source_locator_hash=locator_hash, http_status=413)
+        _log_outcome("oversized", locator_hash=locator_hash, content_sha256="",
+                     reason="payload_too_large", attempts=attempts)
+        return _item(locator_hash, "", "oversized", "payload_too_large", 413)
+
+    snapshot = _snapshot_to_temp(spool, resolved)
+    if snapshot is None:
+        return quota(payload, "hash_mismatch", None)
+    temp_path, content_sha256, size = snapshot
+    enriched = dict(payload, _content_sha256=content_sha256, _content_size=size)
+    try:
+        if size > max_bytes:
+            failure = {
+                "attempts": attempts,
+                "last_error_class": "payload_too_large",
+                "last_http_status": 413,
+                "last_content_sha256": content_sha256,
+                "last_content_size": size,
+            }
+            spool.requeue_with_failure(claimed, failure)
+            spool.notify(reason="payload_too_large", source_locator_hash=locator_hash,
+                         content_sha256=content_sha256, http_status=413)
+            _log_outcome("oversized", locator_hash=locator_hash, content_sha256=content_sha256,
+                         reason="payload_too_large", attempts=attempts)
+            return _item(locator_hash, content_sha256, "oversized", "payload_too_large", 413)
+        session_header = str(payload.get("session_id_hash") or "")
+        if not session_header:
+            raw_session = str(payload.get("session_id") or "")
+            session_header = sha256_hex(f"{provider}\0{raw_session}".encode("utf-8")) if raw_session else ""
+        with open(temp_path, "rb") as stream:
+            try:
+                status, error_token = ingress.enqueue_stream(
+                    stream,
+                    size=size,
+                    content_sha256=content_sha256,
+                    provider=provider,
+                    machine_id=str(payload.get("machine_id") or ""),
+                    session_id_header=session_header,
+                    source_id=locator_hash,
+                    observed_at=str(payload.get("observed_at") or utc_now_iso()),
+                )
+            except RawArchiveUnreachable:
+                return quota(enriched, "ingress_unreachable", None)
+            except TimeoutError:
+                return quota(enriched, "ingress_timeout", None)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+    if status in {200, 201}:
+        payload.update(
+            {
+                "last_content_sha256": content_sha256,
+                "content_sha256": content_sha256,
+                "last_content_size": size,
+                "committed_http_status": status,
+            }
+        )
+        payload.pop("last_error_class", None)
+        payload.pop("last_http_status", None)
+        spool.update(claimed, payload)
+        spool.ack(claimed)
+        _log_outcome("acked", locator_hash=locator_hash, content_sha256=content_sha256,
+                     reason=f"http_{status}", attempts=attempts)
+        return _item(locator_hash, content_sha256, "acked", f"http_{status}", status)
+    if status == 413:
+        failure = {
+            "attempts": attempts,
+            "last_error_class": "payload_too_large",
+            "last_http_status": 413,
+            "last_content_sha256": content_sha256,
+            "last_content_size": size,
+        }
+        spool.requeue_with_failure(claimed, failure)
+        spool.notify(reason="payload_too_large", source_locator_hash=locator_hash,
+                     content_sha256=content_sha256, http_status=413)
+        _log_outcome("oversized", locator_hash=locator_hash, content_sha256=content_sha256,
+                     reason="payload_too_large", attempts=attempts)
+        return _item(locator_hash, content_sha256, "oversized", "payload_too_large", 413)
+    if status == 400 and error_token == "hash_mismatch":
+        return quota(enriched, "hash_mismatch", status)
+    if status in RETRYABLE_HTTP_STATUSES or 500 <= status < 600 or status in {401}:
+        return quota(enriched, f"http_{status}", status)
+    # 403 and all other 4xx are permanent per contract.
+    reason = f"http_{status}"
+    failure = {
+        "attempts": attempts + 1,
+        "last_error_class": reason,
+        "last_http_status": status,
+        "last_content_sha256": content_sha256,
+        "last_content_size": size,
+    }
+    spool.quarantine_with_failure(claimed, failure)
+    spool.notify(reason=reason, source_locator_hash=locator_hash,
+                 content_sha256=content_sha256, http_status=status)
+    _log_outcome("quarantined", locator_hash=locator_hash, content_sha256=content_sha256,
+                 reason=reason, attempts=attempts + 1)
+    return _item(locator_hash, content_sha256, "quarantined", reason, status)
+
+
+def _attempts(payload: dict) -> int:
+    try:
+        return max(0, int(payload.get("attempts") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _item(locator_hash: str, content_sha256: str, outcome_class: str, reason: str, http_status) -> dict:
+    return {
+        "source_locator_hash": locator_hash,
+        "content_sha256": content_sha256,
+        "outcome": outcome_class,
+        "outcome_class": outcome_class,
+        "reason": safe_error_token(reason, "unknown"),
+        "http_status": http_status,
+    }
+
+
+def _snapshot_to_temp(spool: RawArchiveSpool, resolved: Path) -> tuple[Path, str, int] | None:
+    """Hash+size+snapshot in one pass over a stable fd; None if file changed."""
+    try:
+        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    temp_path: Path | None = None
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        size = 0
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".raw-snapshot-", dir=spool.root / "processing")
+        temp_path = Path(tmp_name)
+        os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "wb") as out:
+            while True:
+                chunk = os.read(fd, _CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
+        after = os.fstat(fd)
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)  # noqa: E731
+        if identity(before) != identity(after) or size != after.st_size:
+            temp_path.unlink(missing_ok=True)
+            return None
+        return temp_path, digest.hexdigest(), size
+    except OSError:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        return None
+    finally:
+        os.close(fd)
