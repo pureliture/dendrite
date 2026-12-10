@@ -7,6 +7,7 @@ from .drain_lock import DEFAULT_LOCK_TTL_SECONDS
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS
+from .raw_drain import DEFAULT_MAX_BYTES
 
 
 def build_parser() -> ArgumentParser:
@@ -157,7 +158,7 @@ def build_parser() -> ArgumentParser:
     raw_drain.add_argument("--max-items", type=int, default=5)
     raw_drain.add_argument("--timeout-seconds", type=float, default=10.0)
     raw_drain.add_argument("--max-attempts", type=int, default=8)
-    raw_drain.add_argument("--max-bytes", type=int, default=67108864)
+    raw_drain.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
 
     raw_credential = subparsers.add_parser("raw-archive-credential", help="manage the per-machine raw archive ingress credential")
     raw_credential.add_argument("--credential-file", default="")
