@@ -43,7 +43,13 @@ class _Handler(BaseHTTPRequestHandler):
         )
         status = type(self).state["status"]
         error = type(self).state["error"]
-        payload = {"error": error} if error else {"status": "committed"}
+        reasons = type(self).state.get("reasons")
+        if reasons is not None:
+            payload = {"status": "rejected", "reasons": reasons}
+        elif error:
+            payload = {"error": error}
+        else:
+            payload = {"status": "committed"}
         data = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -256,6 +262,33 @@ def test_hash_mismatch_retries_then_quarantines(env, fake_ingress):
     base_url, state = fake_ingress
     state["status"] = 400
     state["error"] = "hash_mismatch"
+    capture(env)
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "hash_mismatch"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "hash_mismatch"
+
+def test_drain_404_quarantines_immediately(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 404
+    capture(env)
+    report = drain(env, base_url)
+    assert report["status"] == "quarantined"
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "http_404"
+    assert entries[0]["attempts"] == 1
+    assert len(state["requests"]) == 1
+
+
+def test_hash_mismatch_reasons_shape_retries_then_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 400
+    state["reasons"] = ["hash_mismatch"]
     capture(env)
     first = drain(env, base_url, max_attempts=2)
     assert first["status"] == "retry_pending"

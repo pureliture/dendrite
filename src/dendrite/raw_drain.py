@@ -35,7 +35,7 @@ RAW_DRAIN_SCHEMA_VERSION = "dendrite_raw_archive_drain_result.v1"
 RAW_ARCHIVE_ENQUEUE_PATH = "/v1/raw-archive/enqueue"
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_ATTEMPTS = 8
-RETRYABLE_HTTP_STATUSES = {404, 408, 409, 425, 429}
+RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
 _CHUNK = 1024 * 1024
 
 
@@ -113,6 +113,13 @@ def _safe_error_token_from_body(exc: urllib.error.HTTPError) -> str:
         return ""
     if not isinstance(payload, dict):
         return ""
+    reasons = payload.get("reasons")
+    if isinstance(reasons, list):
+        for item in reasons:
+            if isinstance(item, str):
+                token = safe_error_token(item, "")
+                if token:
+                    return token
     for key in ("error", "status", "error_class"):
         token = safe_error_token(payload.get(key), "")
         if token:
