@@ -44,7 +44,10 @@ class _Handler(BaseHTTPRequestHandler):
         status = type(self).state["status"]
         error = type(self).state["error"]
         reasons = type(self).state.get("reasons")
-        if reasons is not None:
+        errors = type(self).state.get("errors")
+        if errors is not None:
+            payload = {"accepted": False, "status": "rejected", "errors": errors}
+        elif reasons is not None:
             payload = {"status": "rejected", "reasons": reasons}
         elif error:
             payload = {"error": error}
@@ -289,6 +292,19 @@ def test_hash_mismatch_reasons_shape_retries_then_quarantines(env, fake_ingress)
     base_url, state = fake_ingress
     state["status"] = 400
     state["reasons"] = ["hash_mismatch"]
+    capture(env)
+    first = drain(env, base_url, max_attempts=2)
+    assert first["status"] == "retry_pending"
+    assert pending_payloads(env)[0]["last_error_class"] == "hash_mismatch"
+    second = drain(env, base_url, max_attempts=2)
+    assert second["status"] == "quarantined"
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "hash_mismatch"
+
+def test_hash_mismatch_errors_shape_retries_then_quarantines(env, fake_ingress):
+    base_url, state = fake_ingress
+    state["status"] = 400
+    state["errors"] = ["hash_mismatch"]
     capture(env)
     first = drain(env, base_url, max_attempts=2)
     assert first["status"] == "retry_pending"

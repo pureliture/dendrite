@@ -113,13 +113,14 @@ def _safe_error_token_from_body(exc: urllib.error.HTTPError) -> str:
         return ""
     if not isinstance(payload, dict):
         return ""
-    reasons = payload.get("reasons")
-    if isinstance(reasons, list):
-        for item in reasons:
-            if isinstance(item, str):
-                token = safe_error_token(item, "")
-                if token:
-                    return token
+    for key in ("reasons", "errors"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, str):
+                    token = safe_error_token(item, "")
+                    if token:
+                        return token
     for key in ("error", "status", "error_class"):
         token = safe_error_token(payload.get(key), "")
         if token:
