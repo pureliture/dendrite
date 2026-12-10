@@ -37,7 +37,7 @@ def _capture_payload_from_args(args) -> dict:
             raise ValueError("invalid_capture_request")
     provider = getattr(args, "provider", "") or str(fields.get("provider") or "")
     session_id = getattr(args, "session_id", "") or str(
-        fields.get("session_id") or fields.get("sessionId") or ""
+        fields.get("session_id") or fields.get("sessionId") or fields.get("sessionID") or ""
     )
     source_path = getattr(args, "source_path", "") or ""
     if not source_path:
@@ -53,6 +53,7 @@ def _capture_payload_from_args(args) -> dict:
         session_id=session_id,
         machine_id=machine_id or None,
         allowed_roots=list(getattr(args, "allowed_root", None) or []) or None,
+        source_payload=fields,
     )
 
 

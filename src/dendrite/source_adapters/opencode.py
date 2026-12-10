@@ -48,7 +48,12 @@ def enumerate_opencode_sessions(db_path) -> list[str]:
     return [str(row[0]) for row in rows if row[0] is not None]
 
 
-def read_opencode_session_text(path: Path, session_id: str) -> str:
+def read_opencode_session_rows(path: Path, session_id: str) -> list[dict]:
+    """Raw session_message rows for one session, in seq/rowid order.
+
+    Shared row selection for the redacted text lane and the raw bytes
+    lane: same table/columns/order predicate, no redaction here.
+    """
     if not session_id:
         raise ValueError("source_unreadable")
     conn = readonly_wal_connection(path)
@@ -63,24 +68,24 @@ def read_opencode_session_text(path: Path, session_id: str) -> str:
         order_by = "seq" if "seq" in columns else "rowid"
         try:
             rows = conn.execute(
-                f"SELECT type, data FROM {OPENCODE_MESSAGES_TABLE} WHERE session_id = ? ORDER BY {order_by}",
+                f"SELECT {order_by} AS _order, rowid AS _rowid, type, data "
+                f"FROM {OPENCODE_MESSAGES_TABLE} WHERE session_id = ? ORDER BY _order, rowid",
                 (session_id,),
             ).fetchall()
         except sqlite3.Error as exc:
             raise ValueError("source_unreadable") from exc
     finally:
         conn.close()
+    return [
+        {"order": row["_order"], "rowid": row["_rowid"], "type": row["type"], "data": row["data"]}
+        for row in rows
+    ]
+
+
+def read_opencode_session_text(path: Path, session_id: str) -> str:
     lines: list[str] = []
-    for row in rows:
-        try:
-            msg_type = str(row["type"] or "")
-        except (KeyError, IndexError):
-            continue
-        try:
-            data = row["data"]
-        except (KeyError, IndexError):
-            continue
-        lines.extend(opencode_message_lines(msg_type, data))
+    for row in read_opencode_session_rows(path, session_id):
+        lines.extend(opencode_message_lines(str(row["type"] or ""), row["data"]))
     return "\n".join(lines)
 
 

@@ -48,31 +48,44 @@ def enumerate_hermes_sessions(db_path) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
-def read_hermes_session_text(path: Path, session_id: str) -> str:
+def read_hermes_session_rows(path: Path, session_id: str) -> list[dict]:
+    """Raw messages rows for one session (all columns), timestamp/rowid order.
+
+    Shared row selection for the redacted text lane and the raw bytes
+    lane: same table/columns/order predicate, no redaction here. The
+    rowid tiebreak makes equal timestamps deterministic.
+    """
     conn = readonly_wal_connection(path)
     try:
         conn.row_factory = sqlite3.Row
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({HERMES_MESSAGES_TABLE})")}
         if "content" not in columns:
             raise ValueError("source_unreadable")
-        order_by = "timestamp" if "timestamp" in columns else "rowid"
+        order_by = "timestamp, rowid" if "timestamp" in columns else "rowid"
         where, params = "", ()
         if "session_id" in columns:
             if not session_id:
                 raise ValueError("source_unreadable")
             where, params = "WHERE session_id = ?", (session_id,)
-        select = "role, content" if "role" in columns else "content"
-        query = f"SELECT {select} FROM {HERMES_MESSAGES_TABLE} {where} ORDER BY {order_by}"
+        query = f"SELECT *, rowid AS _rowid FROM {HERMES_MESSAGES_TABLE} {where} ORDER BY {order_by}"
         rows = conn.execute(query, params).fetchall()
     except sqlite3.Error as exc:
         raise ValueError("source_unreadable") from exc
     finally:
         conn.close()
-    keys = set(rows[0].keys()) if rows else set()
-    lines = []
+    records = []
     for row in rows:
-        content = row["content"] if "content" in keys else ""
+        record = {key: row[key] for key in row.keys() if key != "_rowid"}
+        record["rowid"] = row["_rowid"]
+        records.append(record)
+    return records
+
+
+def read_hermes_session_text(path: Path, session_id: str) -> str:
+    lines = []
+    for row in read_hermes_session_rows(path, session_id):
+        content = row.get("content")
         content = "" if content is None else str(content)
-        role = str(row["role"]) if "role" in keys and row["role"] is not None else ""
+        role = str(row["role"]) if row.get("role") is not None else ""
         lines.append(f"{role}: {content}" if role else content)
     return "\n".join(lines)

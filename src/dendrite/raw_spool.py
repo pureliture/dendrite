@@ -143,6 +143,7 @@ def build_capture_request(
     machine_id: str | None = None,
     allowed_roots: list[Path | str] | None = None,
     observed_at: str | None = None,
+    source_payload: dict | None = None,
 ) -> dict:
     """Build a locator-only capture payload. Never reads the source body."""
     if not is_known_provider(provider):
@@ -153,6 +154,15 @@ def build_capture_request(
     machine = str(machine_id or default_machine_id())
     if not _MACHINE_ID.match(machine):
         raise ValueError("machine_id_invalid")
+    if not str(source_path or "").strip():
+        # Session-only live payload (SQLite providers): resolve the
+        # default store path from migrate_roots defaults; "" fails
+        # closed in validate_source_path below.
+        from .raw_source_adapters import resolve_default_raw_source_path
+
+        source_path = resolve_default_raw_source_path(provider, source_payload or {})
+        if not str(source_path or "").strip():
+            raise ValueError("source_path_required")
     lexical = _absolute(Path(str(source_path)))
     resolved = validate_source_path(provider, lexical, allowed_roots=allowed_roots)
     return {

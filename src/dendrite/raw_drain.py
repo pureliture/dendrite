@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 
 from .raw_credential import RawCredentialStore
+from .raw_source_adapters import FileRawSourceAdapter, raw_adapter_for
 from .raw_spool import (
     RawArchiveSpool,
     RawSourceRejected,
@@ -302,26 +303,54 @@ def _process_one(
 
     if locator_hash and sha256_hex(str(resolved).encode("utf-8")) != locator_hash:
         return quota(payload, "hash_mismatch", None)
-    if not resolved.is_file():
-        return quota(payload, "source_missing", None)
     try:
-        declared_size = resolved.stat().st_size
-    except OSError:
-        return quota(payload, "source_missing", None)
-    if declared_size > max_bytes:
-        spool.requeue_with_failure(
+        adapter = raw_adapter_for(provider)
+    except ValueError:
+        reason = "source_unproven"
+        spool.quarantine_with_failure(
             claimed,
-            {"attempts": attempts, "last_error_class": "payload_too_large",
-             "last_http_status": 413, "last_content_size": declared_size},
+            {"attempts": attempts, "last_error_class": reason, "last_http_status": None},
         )
-        spool.notify(reason="payload_too_large", source_locator_hash=locator_hash, http_status=413)
-        _log_outcome("oversized", locator_hash=locator_hash, content_sha256="",
-                     reason="payload_too_large", attempts=attempts)
-        return _item(locator_hash, "", "oversized", "payload_too_large", 413)
-
-    snapshot = _snapshot_to_temp(spool, resolved)
-    if snapshot is None:
-        return quota(payload, "hash_mismatch", None)
+        spool.notify(reason=reason, source_locator_hash=locator_hash)
+        return _item(locator_hash, "", "quarantined", reason, None)
+    if isinstance(adapter, FileRawSourceAdapter):
+        if not resolved.is_file():
+            return quota(payload, "source_missing", None)
+        try:
+            declared_size = resolved.stat().st_size
+        except OSError:
+            return quota(payload, "source_missing", None)
+        if declared_size > max_bytes:
+            spool.requeue_with_failure(
+                claimed,
+                {"attempts": attempts, "last_error_class": "payload_too_large",
+                 "last_http_status": 413, "last_content_size": declared_size},
+            )
+            spool.notify(reason="payload_too_large", source_locator_hash=locator_hash, http_status=413)
+            _log_outcome("oversized", locator_hash=locator_hash, content_sha256="",
+                         reason="payload_too_large", attempts=attempts)
+            return _item(locator_hash, "", "oversized", "payload_too_large", 413)
+        snapshot = _snapshot_to_temp(spool, resolved)
+        if snapshot is None:
+            return quota(payload, "hash_mismatch", None)
+    else:
+        # SQLite store: extract one session's rows; the whole DB file is
+        # never shipped, so its declared size is not the payload size.
+        if not resolved.is_file():
+            return quota(payload, "source_missing", None)
+        try:
+            extracted = adapter.read_raw_bytes(
+                {
+                    "provider": provider,
+                    "session_id": str(
+                        payload.get("session_id") or payload.get("sessionId") or payload.get("sessionID") or ""
+                    ),
+                    "source_path": resolved,
+                }
+            )
+        except ValueError:
+            return quota(payload, "source_unreadable", None)
+        snapshot = _bytes_to_temp(spool, extracted)
     temp_path, content_sha256, size = snapshot
     enriched = dict(payload, _content_sha256=content_sha256, _content_size=size)
     try:
@@ -465,3 +494,13 @@ def _snapshot_to_temp(spool: RawArchiveSpool, resolved: Path) -> tuple[Path, str
         return None
     finally:
         os.close(fd)
+
+
+def _bytes_to_temp(spool: RawArchiveSpool, data: bytes) -> tuple[Path, str, int]:
+    """Write extracted bytes to a 0600 snapshot temp; hash is over *data*."""
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".raw-snapshot-", dir=spool.root / "processing")
+    temp_path = Path(tmp_name)
+    os.fchmod(tmp_fd, 0o600)
+    with os.fdopen(tmp_fd, "wb") as out:
+        out.write(data)
+    return temp_path, hashlib.sha256(data).hexdigest(), len(data)
