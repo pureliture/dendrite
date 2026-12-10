@@ -152,6 +152,7 @@ def build_parser() -> ArgumentParser:
     raw_drain.add_argument("--ingress-url", required=True)
     raw_drain.add_argument("--credential-file", default="")
     raw_drain.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    raw_drain.add_argument("--machine-id", default="")
     raw_drain.add_argument("--allowed-root", action="append", default=[])
     raw_drain.add_argument("--max-items", type=int, default=5)
     raw_drain.add_argument("--timeout-seconds", type=float, default=10.0)

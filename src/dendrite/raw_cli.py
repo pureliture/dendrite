@@ -207,6 +207,7 @@ def _add_drain_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ingress-url", required=True)
     parser.add_argument("--credential-file", default="")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    parser.add_argument("--machine-id", default="")
     parser.add_argument("--allowed-root", action="append", default=[])
     parser.add_argument("--max-items", type=int, default=5)
     parser.add_argument("--timeout-seconds", type=float, default=10.0)
