@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+import pytest
+
+from dendrite.providers.hook_plan import build_provider_hook_plan
+from dendrite.providers.registry import supported_names
+from dendrite.raw_dispatcher import (
+    build_capture_dispatch_plan,
+    main,
+    run_capture_dispatch,
+)
+
+SECRET_BODY = "RAW-SECRET-BODY-marker-0123456789"
+SESSION_ID = "session-secret-id-12345"
+PRIVATE_SPOOL_FILE = "/private/tmp/secret-spool/request.json"
+
+
+def _collect_argvs(node, *, key="planned_argv"):
+    found = []
+    if isinstance(node, dict):
+        for name, value in node.items():
+            if name == key and isinstance(value, list) and value and all(
+                isinstance(part, str) for part in value
+            ):
+                found.append(value)
+            found.extend(_collect_argvs(value, key=key))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_argvs(item, key=key))
+    return found
+
+
+# --- (1) hook plan boundary: redacted-only, no raw/dispatch command anywhere ---
+
+
+@pytest.mark.parametrize("provider", list(supported_names()))
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+def test_hook_plan_output_contains_no_raw_command(provider, action):
+    plan = build_provider_hook_plan(
+        provider=provider,
+        action=action,
+        project="<project>",
+        capture_spool="<private-transcript-capture-spool>",
+        ingress_url="<approved-ingress-url>",
+    )
+    serialized = json.dumps(plan, sort_keys=True).lower()
+    for forbidden in (
+        "raw-archive-capture",
+        "raw-archive-drain",
+        "raw-archive",
+        "raw_archive",
+        "capture-dispatch",
+        "raw_dispatcher",
+    ):
+        assert forbidden not in serialized
+
+    # Every planned argv anywhere (top-level, session_start_catchup,
+    # provider_config managed_entry hooks) is a transcript lane command.
+    argvs = _collect_argvs(plan)
+    # managed_entry hooks nest argv inside a shell-joined command string;
+    # the serialized check above covers those, list argvs are checked here.
+    for argv in argvs:
+        assert argv[1] in {"transcript-capture", "transcript-catchup"}
+    if plan.get("planned_argv"):
+        assert plan["planned_argv"][1] == "transcript-capture"
+    catchup = plan.get("session_start_catchup") or {}
+    if catchup.get("planned_argv"):
+        assert catchup["planned_argv"][1] == "transcript-catchup"
+
+
+def test_hook_plan_managed_entry_command_is_transcript_only():
+    plan = build_provider_hook_plan(
+        provider="opencode",
+        action="install",
+        project="<project>",
+        capture_spool="<private-transcript-capture-spool>",
+        ingress_url="<approved-ingress-url>",
+    )
+    entry = (plan.get("provider_config") or {}).get("managed_entry") or {}
+    serialized = json.dumps(entry, sort_keys=True).lower()
+    assert "raw" not in serialized
+    assert "capture-dispatch" not in serialized
+    for hook in entry.get("hooks") or []:
+        assert "transcript-capture" in hook.get("command", "")
+
+
+# --- (2) dispatcher plans and calls both captures ------------------------------
+
+
+def _payload(**overrides):
+    payload = {
+        "provider": "claude",
+        "session_id": SESSION_ID,
+        "transcript_path": "/Users/test/.claude/projects/demo/session.jsonl",
+        "cwd": "/Users/test/demo",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _plan(payload=None, **overrides):
+    kwargs = {
+        "project": "demo",
+        "transcript_spool": "/tmp/transcript-spool",
+        "raw_spool": "/tmp/raw-spool",
+        "ingress_url": "http://127.0.0.1:18080",
+        "allowed_roots": ["/Users/test/.claude"],
+    }
+    kwargs.update(overrides)
+    return build_capture_dispatch_plan(payload or _payload(), **kwargs)
+
+
+class _FakeRunner:
+    def __init__(self, transcript_status="spooled", raw_status="spooled"):
+        self.calls = []
+        self.transcript_status = transcript_status
+        self.raw_status = raw_status
+
+    def __call__(self, argv, *, input_bytes, timeout_seconds):
+        self.calls.append((list(argv), input_bytes))
+        if "transcript-capture" in argv:
+            body = {
+                "schema_version": "dendrite_transcript_capture_result.v1",
+                "status": self.transcript_status,
+                "provider": "claude",
+                "project": "demo",
+                "event_type": "Stop",
+                "source_locator_hash": "a" * 64,
+                "spool_file": PRIVATE_SPOOL_FILE,
+                "drain_triggered": True,
+            }
+            rc = 0 if self.transcript_status != "capture_error" else 1
+        else:
+            body = {
+                "status": self.raw_status,
+                "provider": "claude",
+                "source_locator_hash": "b" * 64,
+                "session_id_hash": "c" * 64,
+                "entry_name": "entry.json",
+            }
+            rc = 0 if self.raw_status != "error" else 1
+        return subprocess.CompletedProcess(
+            argv, rc, stdout=(json.dumps(body) + "\n").encode(), stderr=b""
+        )
+
+
+def test_dispatch_plan_calls_both_captures_locator_only():
+    plan = _plan()
+    assert plan["source_read"] is False
+    assert [call["name"] for call in plan["calls"]] == [
+        "transcript-capture",
+        "raw-archive-capture",
+    ]
+    transcript_argv, raw_argv = (call["argv"] for call in plan["calls"])
+    assert transcript_argv[:2] == ["dendrite", "transcript-capture"]
+    assert "--provider" in transcript_argv and "claude" in transcript_argv
+    assert "--project" in transcript_argv and "demo" in transcript_argv
+    assert "--spool" in transcript_argv and "/tmp/transcript-spool" in transcript_argv
+    assert "--stdin-json" in transcript_argv and "--non-fatal" in transcript_argv
+    assert "--ingress-url" in transcript_argv
+
+    assert raw_argv[0] == "raw-archive-capture"
+    assert "--spool" in raw_argv and "/tmp/raw-spool" in raw_argv
+    assert "--stdin-json" in raw_argv and "--non-fatal" in raw_argv
+    assert "--allowed-root" in raw_argv and "/Users/test/.claude" in raw_argv
+    # Provider override wins over payload; project omitted for hermes path
+    # stays the child's concern, but provider resolution is dispatcher-side.
+    assert _plan(provider="gemini")["provider"] == "gemini"
+
+
+def test_dispatch_run_calls_both_and_surfaces_only_safe_fields():
+    payload_bytes = json.dumps(_payload()).encode()
+    runner = _FakeRunner()
+    report = run_capture_dispatch(payload_bytes, _plan(), runner=runner)
+
+    assert [argv for argv, _ in runner.calls]
+    assert len(runner.calls) == 2
+    # Same original payload bytes forwarded unchanged to each lane.
+    assert all(sent == payload_bytes for _, sent in runner.calls)
+    assert "transcript-capture" in runner.calls[0][0]
+    assert "raw-archive-capture" in runner.calls[1][0]
+
+    assert report["status"] == "ok"
+    assert [call["status"] for call in report["calls"]] == ["spooled", "spooled"]
+    serialized = json.dumps(report)
+    assert SECRET_BODY not in serialized
+    assert SESSION_ID not in serialized
+    assert PRIVATE_SPOOL_FILE not in serialized
+    assert "session.jsonl" not in serialized
+
+
+def test_dispatch_partial_failure_still_calls_both_lanes():
+    runner = _FakeRunner(transcript_status="capture_error")
+    report = run_capture_dispatch(
+        json.dumps(_payload()).encode(), _plan(), runner=runner
+    )
+    assert len(runner.calls) == 2
+    assert report["status"] == "partial"
+    assert report["calls"][0]["status"] == "capture_error"
+    assert report["calls"][1]["status"] == "spooled"
+
+
+def test_dispatch_never_opens_source_file(tmp_path):
+    # A FIFO blocks on open-for-read until a writer appears; if the
+    # dispatcher tried to read the payload's source it would hang here.
+    fifo = tmp_path / "source.jsonl"
+    os.mkfifo(fifo)
+    payload = _payload(transcript_path=str(fifo))
+    runner = _FakeRunner()
+    report = run_capture_dispatch(
+        json.dumps(payload).encode(), _plan(), runner=runner, timeout_seconds=5.0
+    )
+    assert report["status"] == "ok"
+    assert len(runner.calls) == 2
+
+
+def test_dispatch_main_dry_run_calls_neither(capsys):
+    runner = _FakeRunner()
+    rc = main(
+        [
+            "--project", "demo",
+            "--transcript-spool", "/tmp/transcript-spool",
+            "--raw-spool", "/tmp/raw-spool",
+            "--dry-run",
+        ],
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+    )
+    assert rc == 0
+    assert runner.calls == []
+    out = json.loads(capsys.readouterr().out)
+    assert [call["name"] for call in out["calls"]] == [
+        "transcript-capture",
+        "raw-archive-capture",
+    ]
+
+
+def test_dispatch_main_strict_exit_code_on_partial(capsys):
+    runner = _FakeRunner(raw_status="error")
+    rc = main(
+        [
+            "--project", "demo",
+            "--transcript-spool", "/tmp/transcript-spool",
+            "--raw-spool", "/tmp/raw-spool",
+            "--strict",
+        ],
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+    )
+    assert rc == 1
+    assert len(runner.calls) == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "partial"
+    assert SESSION_ID not in json.dumps(out)
+
+
+def test_dispatch_main_invalid_payload_calls_neither_and_leaks_nothing(capsys):
+    runner = _FakeRunner()
+    rc = main(
+        ["--transcript-spool", "/tmp/t", "--raw-spool", "/tmp/r"],
+        stdin_bytes=b"not json " + SESSION_ID.encode(),
+        runner=runner,
+    )
+    assert rc == 2
+    assert runner.calls == []
+    out = capsys.readouterr().out
+    assert json.loads(out)["error_class"] == "invalid_payload_json"
+    assert SESSION_ID not in out
+    assert SECRET_BODY not in out
+
+
+def test_dispatch_main_missing_provider_calls_neither(capsys):
+    runner = _FakeRunner()
+    payload = _payload()
+    del payload["provider"]
+    rc = main(
+        ["--transcript-spool", "/tmp/t", "--raw-spool", "/tmp/r"],
+        stdin_bytes=json.dumps(payload).encode(),
+        runner=runner,
+    )
+    assert rc == 2
+    assert runner.calls == []
+    assert json.loads(capsys.readouterr().out)["error_class"] == "provider_required"

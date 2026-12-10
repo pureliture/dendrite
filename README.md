@@ -176,6 +176,7 @@ query, native memory, GC safety는 `neurons` 책임이다.
 <tr><td><code>dendrite source-catalog resolve</code></td><td>private <b>same-device</b> index에서 <code>SourceRef</code>를 해석. <code>--approval-ref</code>·<code>--expected-content-hash</code>·<code>--max-bytes</code>로 게이트.</td></tr>
 <tr><td><code>dendrite provider doctor</code></td><td>provider source contract readiness 확인.</td></tr>
 <tr><td><code>dendrite provider hook-plan</code></td><td>non-mutating provider hook plan 출력.</td></tr>
+<tr><td><code>dendrite-capture-dispatch</code></td><td>hook plan 밖의 별도 1회성 dispatcher. locator-only hook payload(stdin JSON)를 그대로 <code>dendrite transcript-capture</code>와 <code>raw-archive-capture</code>에 전달해 두 lane 모두 spool. 원문 파일을 읽지 않으며, child 결과는 hash/status allowlist만 출력. <code>--dry-run</code>은 계획만 출력하고 호출하지 않음.</td></tr>
 <tr><td><code>agy-headless-capture</code></td><td>headless Antigravity run 실행 후 launch-dir label과 transcript locator만 capture spool에 기록.</td></tr>
 </tbody>
 </table>
@@ -183,6 +184,11 @@ query, native memory, GC safety는 `neurons` 책임이다.
 > 🔐 **same-device 원칙.** `source-catalog resolve`는 private index가 만들어진 **같은 기기**에서만
 > 동작하고, raw 본문은 `--max-bytes`(기본 4096) 한도와 approval 게이트 안에서만 노출된다.
 > private path·token·raw `dataset_id`/`document_id`는 public 출력에 쓰지 않는다.
+
+> ⚠️ **dispatcher 설치/사용 전 승인 필요.** `dendrite provider hook-plan`은 redacted-only를 유지한다
+> (`transcript-capture`만 계획하고 raw 명령을 넣지 않는다). `dendrite-capture-dispatch`를 provider hook의
+> 대상으로 설치하거나 실제 payload로 사용하는 것은 별도 명시 승인과 rollback 경로가 있을 때만 한다.
+> 이 저장소는 live hook 설치를 수행하지 않으며, dispatcher는 원문을 읽지 않고 locator-only payload만 전달한다.
 
 <br/>
 
