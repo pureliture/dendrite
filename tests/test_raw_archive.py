@@ -296,6 +296,20 @@ def test_source_missing_retries_then_quarantines(env, fake_ingress):
     assert env["spool"].list_quarantine()[0]["reason"] == "source_missing"
     assert any(n["reason"] == "source_missing" for n in env["spool"].read_notifications())
 
+def test_corrupt_spool_entry_quarantined_without_blocking_queue(env, fake_ingress):
+    base_url, state = fake_ingress
+    bad = env["spool"].root / "pending" / "bad.json"
+    bad.write_text("{corrupt", encoding="utf-8")
+    capture(env)
+    report = drain(env, base_url)
+    counts = env["spool"].depth_counts()
+    assert counts["quarantine"] == 1
+    assert counts["acked"] == 1
+    assert bad.name not in {p.name for p in env["spool"].files("pending")}
+    assert len(state["requests"]) == 1
+    # Next tick must not crash on the same poison entry again.
+    assert drain(env, base_url)["status"] == "idle"
+
 
 def test_drain_symlink_swap_quarantines_without_post(env, fake_ingress):
     base_url, state = fake_ingress

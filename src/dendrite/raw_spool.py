@@ -259,7 +259,12 @@ class RawArchiveSpool:
         return self._spool.move_to(pending_path, "processing")
 
     def quarantine_with_failure(self, path: Path, failure: dict) -> Path:
-        payload = self.read_payload(path)
+        try:
+            payload = self.read_payload(path)
+        except (OSError, ValueError):
+            # Corrupt entry: preserve bytes as-is in quarantine instead of
+            # crashing the drain loop on every tick (poison entry).
+            return self._spool.move_to(path, "quarantine")
         payload.update(failure)
         payload["quarantined_at"] = utc_now_iso()
         self._spool.replace_json(path, payload)
