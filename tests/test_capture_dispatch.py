@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -17,6 +18,13 @@ from dendrite.raw_dispatcher import (
 SECRET_BODY = "RAW-SECRET-BODY-marker-0123456789"
 SESSION_ID = "session-secret-id-12345"
 PRIVATE_SPOOL_FILE = "/private/tmp/secret-spool/request.json"
+
+@pytest.fixture(autouse=True)
+def _dispatcher_argv0_without_directory(monkeypatch):
+    # Sibling resolution keys off sys.argv[0]; pin it to a bare name so the
+    # bare-name assertions stay hermetic wherever pytest itself lives.
+    # Sibling tests below override argv[0] with a temp bin directory.
+    monkeypatch.setattr(sys, "argv", ["pytest"])
 
 
 def _collect_argvs(node, *, key="planned_argv"):
@@ -400,3 +408,103 @@ def test_dispatch_main_raw_drain_failure_never_blocks_capture(capsys, spawner):
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "ok"
     assert out["raw_drain_triggered"] is False
+
+# --- (4) sibling resolution: bare names only, explicit paths verbatim -------
+
+
+def _make_bin_dir(parent, *names):
+    bin_dir = parent / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (bin_dir / name).touch()
+    return bin_dir
+
+
+def test_dispatch_bare_names_resolve_to_dispatcher_siblings(tmp_path, monkeypatch):
+    bin_dir = _make_bin_dir(
+        tmp_path,
+        "dendrite-capture-dispatch",
+        "dendrite",
+        "raw-archive-capture",
+        "raw-archive-drain",
+    )
+    monkeypatch.setattr(sys, "argv", [str(bin_dir / "dendrite-capture-dispatch")])
+    # Hook environment: PATH carries no venv bin, so resolution must come
+    # from the sibling files alone, never from PATH lookup.
+    monkeypatch.setenv("PATH", str(tmp_path / "no-venv-bin"))
+    runner, spawner = _FakeRunner(), _FakeSpawner()
+    rc = main(
+        _main_argv("--ingress-url", "http://127.0.0.1:18080"),
+        stdin_bytes=json.dumps(_payload()).encode(),
+        runner=runner,
+        drain_spawner=spawner,
+    )
+    assert rc == 0
+    assert [argv[0] for argv, _ in runner.calls] == [
+        str(bin_dir / "dendrite"),
+        str(bin_dir / "raw-archive-capture"),
+    ]
+    assert spawner.calls[0][0] == str(bin_dir / "raw-archive-drain")
+    assert _plan()["source_read"] is False
+
+
+def test_dispatch_bare_names_resolve_next_to_dendrite_command(tmp_path):
+    bin_dir = _make_bin_dir(tmp_path, "dendrite", "raw-archive-capture", "raw-archive-drain")
+    plan = _plan(dendrite_command=str(bin_dir / "dendrite"))
+    transcript_argv, raw_argv = (call["argv"] for call in plan["calls"])
+    assert transcript_argv[0] == str(bin_dir / "dendrite")
+    assert raw_argv[0] == str(bin_dir / "raw-archive-capture")
+    assert plan["raw_drain"]["argv"][0] == str(bin_dir / "raw-archive-drain")
+
+
+def test_dispatch_dendrite_command_dir_wins_over_dispatcher_dir(tmp_path, monkeypatch):
+    dispatcher_dir = _make_bin_dir(
+        tmp_path / "dispatcher", "dendrite-capture-dispatch", "raw-archive-capture", "raw-archive-drain"
+    )
+    dendrite_dir = _make_bin_dir(
+        tmp_path / "venv", "dendrite", "raw-archive-capture", "raw-archive-drain"
+    )
+    monkeypatch.setattr(sys, "argv", [str(dispatcher_dir / "dendrite-capture-dispatch")])
+    plan = _plan(dendrite_command=str(dendrite_dir / "dendrite"))
+    _, raw_argv = (call["argv"] for call in plan["calls"])
+    assert raw_argv[0] == str(dendrite_dir / "raw-archive-capture")
+    assert plan["raw_drain"]["argv"][0] == str(dendrite_dir / "raw-archive-drain")
+
+
+def test_dispatch_explicit_absolute_commands_are_respected(tmp_path, monkeypatch):
+    bin_dir = _make_bin_dir(
+        tmp_path,
+        "dendrite-capture-dispatch",
+        "dendrite",
+        "raw-archive-capture",
+        "raw-archive-drain",
+    )
+    monkeypatch.setattr(sys, "argv", [str(bin_dir / "dendrite-capture-dispatch")])
+    plan = _plan(
+        dendrite_command="/opt/custom/dendrite",
+        raw_capture_command="/opt/custom/raw-archive-capture",
+        raw_drain_command="/opt/custom/raw-archive-drain",
+    )
+    transcript_argv, raw_argv = (call["argv"] for call in plan["calls"])
+    assert transcript_argv[0] == "/opt/custom/dendrite"
+    assert raw_argv[0] == "/opt/custom/raw-archive-capture"
+    assert plan["raw_drain"]["argv"][0] == "/opt/custom/raw-archive-drain"
+
+
+def test_dispatch_missing_siblings_fall_back_to_bare(tmp_path, monkeypatch):
+    bin_dir = _make_bin_dir(tmp_path, "dendrite-capture-dispatch")
+    # A directory with the child's name is not a launchable file.
+    (bin_dir / "raw-archive-capture").mkdir()
+    monkeypatch.setattr(sys, "argv", [str(bin_dir / "dendrite-capture-dispatch")])
+    explicit = str(tmp_path / "venv" / "bin" / "dendrite")
+    plan = _plan(dendrite_command=explicit)
+    transcript_argv, raw_argv = (call["argv"] for call in plan["calls"])
+    assert transcript_argv[0] == explicit
+    assert raw_argv[0] == "raw-archive-capture"
+    assert plan["raw_drain"]["argv"][0] == "raw-archive-drain"
+    # Bare dendrite-command with no sibling anywhere keeps the old behavior.
+    bare_plan = _plan()
+    bare_transcript_argv, bare_raw_argv = (call["argv"] for call in bare_plan["calls"])
+    assert bare_transcript_argv[0] == "dendrite"
+    assert bare_raw_argv[0] == "raw-archive-capture"
+    assert bare_plan["raw_drain"]["argv"][0] == "raw-archive-drain"
