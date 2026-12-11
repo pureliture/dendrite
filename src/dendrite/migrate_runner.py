@@ -173,7 +173,7 @@ def migrate(
         elif provider == "opencode":
             summary = _migrate_opencode(roots.get("opencode"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         elif provider == "devin":
-            summary = _migrate_devin(spool, project=project, limit=limit, dry_run=dry_run, report=report)
+            summary = _migrate_devin(roots.get("devin"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         else:
             summary = _migrate_jsonl(provider, roots.get(provider), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         report.by_provider[provider] = summary
@@ -258,15 +258,21 @@ def _migrate_opencode(root: Path | None, spool: TranscriptCaptureSpool | None, *
     return {"status": "ok", "found": len(sessions), "spooled": spooled, "errors": errors}
 
 
-def _migrate_devin(spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
-    from .providers.locators import resolve_devin_session_locator
+def _migrate_devin(root: Path | None, spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
+    db_path = _resolve_devin_store(root)
+    if db_path is None and root is None:
+        # Roots dicts built without a devin entry keep the pre-existing
+        # trusted-locator behaviour; an explicit-but-unresolvable root
+        # fails closed instead of silently falling back to another store.
+        from .providers.locators import resolve_devin_session_locator
 
-    locator = resolve_devin_session_locator()
-    if not locator:
+        try:
+            locator = resolve_devin_session_locator()
+        except ValueError:
+            locator = ""
+        db_path = Path(locator) if locator else None
+    if db_path is None:
         return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
-    from pathlib import Path as _Path
-
-    db_path = _Path(locator)
     if not dry_run and limit is None:
         found = len(enumerate_devin_sessions(db_path))
         return {"status": "bounded_limit_required", "found": found, "spooled": 0, "errors": 0}
@@ -294,6 +300,18 @@ def _resolve_opencode_store(root: Path | None) -> Path | None:
         db_path = candidate / "opencode.db"
         if db_path.is_file() and not db_path.is_symlink():
             return db_path
+    return None
+
+def _resolve_devin_store(root: Path | None) -> Path | None:
+    if root is None:
+        return None
+    candidate = Path(root)
+    if candidate.is_file() and not candidate.is_symlink():
+        return candidate
+    if candidate.is_dir() and not candidate.is_symlink():
+        for db_path in (candidate / "sessions.db", candidate / "cli" / "sessions.db"):
+            if db_path.is_file() and not db_path.is_symlink():
+                return db_path
     return None
 
 

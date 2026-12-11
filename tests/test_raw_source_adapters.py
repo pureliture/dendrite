@@ -64,6 +64,39 @@ def make_hermes_db(path: Path) -> Path:
     conn.close()
     return path
 
+def make_devin_db(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def msg(role: str, content: str, **extra) -> str:
+        payload = {"role": role, "content": content}
+        payload.update(extra)
+        return json.dumps(payload)
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY,main_chain_id INTEGER,working_directory TEXT,created_at INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE message_nodes(session_id TEXT,node_id INTEGER,parent_node_id INTEGER,"
+        "chat_message TEXT,metadata TEXT,UNIQUE(session_id,node_id))"
+    )
+    conn.executemany(
+        "INSERT INTO sessions VALUES (?,?,?,?)",
+        [("sess-a", 1, "/tmp", 1), ("sess-b", 0, "/tmp", 2), ("sess-null", None, "/tmp", 3)],
+    )
+    conn.executemany(
+        "INSERT INTO message_nodes VALUES (?,?,?,?,?)",
+        [
+            ("sess-a", 0, None, msg("user", SECRET, metadata={"is_user_input": True}), None),
+            ("sess-a", 1, 0, msg("assistant", "reply", phase="final_answer"), None),
+            ("sess-a", 50, None, msg("user", "BRANCH-EXCLUDED", metadata={"is_user_input": True}), None),
+            ("sess-b", 0, None, msg("user", "OTHER-SESSION", metadata={"is_user_input": True}), None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return path
+
 
 def parse_jsonl(data: bytes) -> list[dict]:
     return [json.loads(line) for line in data.decode("utf-8").splitlines()]
@@ -274,3 +307,89 @@ def test_cli_live_opencode_payload_session_id_only(tmp_path, monkeypatch):
     assert request["provider"] == "opencode"
     assert request["session_id"] == "sess-a"
     assert request["source_path"] == str(db)
+
+def test_devin_raw_adapter_registered_and_reads_main_chain_only(tmp_path):
+    from dendrite.raw_source_adapters import DevinSqliteRawSourceAdapter
+    from dendrite.source_adapters.devin import read_devin_session_text
+
+    db = make_devin_db(tmp_path / "devin" / "cli" / "sessions.db")
+    adapter = raw_adapter_for("devin")
+    assert isinstance(adapter, DevinSqliteRawSourceAdapter)
+    assert "devin" in raw_supported_names()
+    data = adapter.read_raw_bytes(
+        {"provider": "devin", "source_path": str(db), "session_id": "sess-a"}
+    )
+    rows = parse_jsonl(data)
+    assert rows[0] == {
+        "provider": "devin",
+        "schema": "dendrite_raw_devin_session.v1",
+        "session_id": "sess-a",
+    }
+    assert [row["node_id"] for row in rows[1:]] == [0, 1]
+    assert rows[1]["chat_message"]["content"] == SECRET
+    assert "BRANCH-EXCLUDED" not in data.decode("utf-8")
+    assert "OTHER-SESSION" not in data.decode("utf-8")
+    text = read_devin_session_text(db, "sess-a")
+    assert SECRET in text and "reply" in text
+    with pytest.raises(ValueError):
+        adapter.read_raw_bytes(
+            {"provider": "devin", "source_path": str(db), "session_id": "sess-null"}
+        )
+
+
+def test_devin_default_root_and_capture_resolve_from_session_only(tmp_path, monkeypatch):
+    from dendrite.migrate_roots import default_source_roots
+
+    home = tmp_path / "devin-home"
+    db = make_devin_db(home / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    assert default_source_roots()["devin"] == db
+    request = build_capture_request(
+        provider="devin",
+        source_path="",
+        session_id="sess-a",
+        machine_id="machine-1",
+        allowed_roots=[db.parent],
+    )
+    assert request["source_path"] == str(db)
+    monkeypatch.delenv("DEVIN_SESSIONS_DIR")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert default_source_roots()["devin"] == tmp_path / "xdg" / "devin" / "cli" / "sessions.db"
+
+
+def test_devin_migrate_enumerates_fixture_db_and_spools_requests(tmp_path, monkeypatch):
+    from dendrite.migrate_runner import migrate
+    from dendrite.source_adapters.devin import enumerate_devin_sessions
+
+    home = tmp_path / "devin-home"
+    db = make_devin_db(home / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    assert enumerate_devin_sessions(db) == [("sess-a", 1), ("sess-b", 0)]
+    report = migrate(
+        spool_root=tmp_path / "spool",
+        roots={"devin": db},
+        providers=["devin"],
+        project="devin-cli",
+        limit=10,
+    )
+    assert report["by_provider"]["devin"] == {
+        "status": "ok",
+        "found": 2,
+        "spooled": 2,
+        "errors": 0,
+    }
+    pending = list((tmp_path / "spool" / "pending").glob("*.json"))
+    assert len(pending) == 2
+    assert json.loads(pending[0].read_text(encoding="utf-8"))["provider"] == "devin"
+
+
+def test_cli_parser_provider_choices_include_devin():
+    from dendrite.cli_parser import build_parser
+    from dendrite.providers.registry import supported_names
+
+    assert "devin" in supported_names()
+    parser = build_parser()
+    args = parser.parse_args(["raw-archive-capture", "--provider", "devin", "--spool", "spool"])
+    assert args.provider == "devin"
+    args = parser.parse_args(["provider", "hook-plan", "--provider", "devin", "--action", "install"])
+    assert args.provider == "devin"

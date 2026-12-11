@@ -274,3 +274,63 @@ def enumerate_devin_sessions(path: Path) -> list[tuple[str, int]]:
         if isinstance(session_id, str) and session_id and _valid_node_id(main_chain_id):
             found.append((session_id, main_chain_id))
     return found
+
+def read_devin_session_rows(path: Path, session_id: str) -> list[dict]:
+    """Raw main-chain message_nodes rows for one session, chronological.
+
+    Shared row selection for the raw bytes lane: walks parent links from
+    the session's main_chain_id head, fails closed on a missing/invalid
+    head, dangling node, cycle, or over-long chain, and returns every
+    node's raw columns unredacted in chain order. No trusted-path check
+    here -- capture-time spool validation owns path authority, exactly
+    like the hermes/opencode row readers.
+    """
+    if not session_id:
+        raise ValueError("source_unreadable")
+    conn = readonly_wal_connection(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            session = conn.execute(
+                "SELECT main_chain_id FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise ValueError("source_unreadable") from exc
+        if session is None or not _valid_node_id(session["main_chain_id"]):
+            raise ValueError("source_parse_failed")
+        rows: list[dict] = []
+        seen: set[int] = set()
+        node_id = session["main_chain_id"]
+        while node_id is not None:
+            if len(seen) >= MAX_CHAIN_NODES or node_id in seen:
+                raise ValueError("source_parse_failed")
+            seen.add(node_id)
+            try:
+                row = conn.execute(
+                    "SELECT node_id, parent_node_id, chat_message, metadata "
+                    "FROM message_nodes WHERE session_id = ? AND node_id = ?",
+                    (session_id, node_id),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise ValueError("source_unreadable") from exc
+            if row is None:
+                raise ValueError("source_parse_failed")
+            parent_node_id = row["parent_node_id"]
+            if parent_node_id is not None and not _valid_node_id(parent_node_id):
+                raise ValueError("source_parse_failed")
+            if not _valid_node_id(row["node_id"]):
+                raise ValueError("source_parse_failed")
+            rows.append(
+                {
+                    "node_id": row["node_id"],
+                    "parent_node_id": parent_node_id,
+                    "chat_message": row["chat_message"],
+                    "metadata": row["metadata"],
+                }
+            )
+            node_id = parent_node_id
+    finally:
+        conn.close()
+    rows.reverse()
+    return rows
