@@ -186,6 +186,8 @@ def _looks_like_provider_storage_path(value: str) -> bool:
         return True
     if _contains_subsequence(parts, [".gemini", "antigravity-cli", "brain"]):
         return True
+    if _contains_subsequence(parts, [".gemini", "antigravity", "brain"]):
+        return True
     if _contains_subsequence(parts, [".grok", "sessions"]) or ".grok" in parts:
         return True
     if ".hermes" in parts:

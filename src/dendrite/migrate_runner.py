@@ -1,6 +1,7 @@
 """Bulk migration execution."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .source_adapters.opencode import enumerate_opencode_sessions
 from .source_adapters.devin import enumerate_devin_sessions
 from .hermes_profiles import HermesProfileStore, discover_hermes_profile_stores, slug_hermes_profile
 from .migrate_requests import (
+    build_antigravity_migration_request,
     build_grok_migration_request,
     build_hermes_migration_request,
     build_migration_request,
@@ -72,6 +74,44 @@ def enumerate_grok_sessions(root: Path) -> list[Path]:
     )
 
 
+ANTIGRAVITY_TRANSCRIPT_NAMES = ("transcript_full.jsonl", "transcript.jsonl")
+
+
+def enumerate_antigravity_sessions(root: Path) -> list[Path]:
+    """Enumerate antigravity conversations under a ``brain`` root.
+
+    A conversation is one top-level directory (the ``session_id``); it
+    holds both ``transcript.jsonl`` and ``transcript_full.jsonl`` plus
+    byproducts (step ``*.jsonl`` chunks, ``output.txt``, scratch files).
+    Return exactly one file per conversation: ``transcript_full.jsonl``
+    when present (it is the superset copy), else ``transcript.jsonl``;
+    within a name the shallowest path wins. Byproducts never count, so
+    the same conversation can never be spooled twice.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    priority = {name: rank for rank, name in enumerate(ANTIGRAVITY_TRANSCRIPT_NAMES)}
+    best: dict[str, tuple[tuple[int, int, str], Path]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            name for name in dirnames if not (Path(dirpath) / name).is_symlink()
+        )
+        for name in filenames:
+            if name not in priority:
+                continue
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel_parts = path.relative_to(root).parts
+            conversation = rel_parts[0] if len(rel_parts) > 1 else ""
+            rank = (priority[name], len(rel_parts), str(path))
+            current = best.get(conversation)
+            if current is None or rank < current[0]:
+                best[conversation] = (rank, path)
+    return sorted(path for _rank, path in best.values())
+
+
 @dataclass
 class MigrationReport:
     dry_run: bool = False
@@ -128,6 +168,8 @@ def migrate(
             )
         elif provider == "grok":
             summary = _migrate_grok(roots.get("grok"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
+        elif provider == "antigravity":
+            summary = _migrate_antigravity(roots.get("antigravity"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         elif provider == "opencode":
             summary = _migrate_opencode(roots.get("opencode"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
         elif provider == "devin":
@@ -166,6 +208,26 @@ def _migrate_grok(root: Path | None, spool: TranscriptCaptureSpool | None, *, pr
     for path in files:
         try:
             request = build_grok_migration_request(path, project=project)
+            if not dry_run:
+                spool.enqueue(request)
+            spooled += 1
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            report.record_error_class(exc)
+    return {"status": "ok", "found": len(files), "spooled": spooled, "errors": errors}
+
+
+def _migrate_antigravity(root: Path | None, spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport) -> dict:
+    if not root or not Path(root).is_dir():
+        return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
+    root = Path(root)
+    files = _limit_items(enumerate_antigravity_sessions(root), limit)
+    spooled = errors = 0
+    for path in files:
+        try:
+            rel_parts = path.relative_to(root).parts
+            session_id = rel_parts[0] if len(rel_parts) > 1 else root.name
+            request = build_antigravity_migration_request(path, session_id, project=project)
             if not dry_run:
                 spool.enqueue(request)
             spooled += 1

@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from dendrite.migrate_runner import (
+    build_antigravity_migration_request,
     build_migration_request,
     default_source_roots,
+    enumerate_antigravity_sessions,
     enumerate_sessions,
     discover_hermes_profile_stores,
     migrate,
@@ -57,6 +59,75 @@ def test_enumerate_skips_symlinks(tmp_path):
     link = root / "link.jsonl"
     link.symlink_to(real)
     assert enumerate_sessions(root) == [real]
+
+
+# --- antigravity (brain conversation dirs) ------------------------------------
+
+
+def _make_antigravity_brain(root: Path) -> Path:
+    _make_session(root, "conv-a/.system_generated/logs/transcript.jsonl")
+    _make_session(root, "conv-a/.system_generated/logs/transcript_full.jsonl")
+    _make_session(root, "conv-a/.system_generated/logs/00000000.jsonl")
+    _make_session(root, "conv-a/.system_generated/logs/output.txt")
+    _make_session(root, "conv-b/transcript.jsonl")
+    _make_session(root, "conv-b/transcript_full.jsonl")
+    _make_session(root, "conv-b/chunks/00000000.jsonl")
+    _make_session(root, "conv-b/chunks/00000001.jsonl")
+    _make_session(root, "conv-b/output.txt")
+    _make_session(root, "conv-b/scratch/note.jsonl")
+    return root
+
+
+def test_enumerate_antigravity_one_per_conversation(tmp_path):
+    brain = _make_antigravity_brain(tmp_path / "brain")
+    files = enumerate_antigravity_sessions(brain)
+    assert len(files) == 2
+    assert [p.name for p in files] == ["transcript_full.jsonl", "transcript_full.jsonl"]
+    conversations = {p.relative_to(brain).parts[0] for p in files}
+    assert conversations == {"conv-a", "conv-b"}
+
+
+def test_enumerate_antigravity_missing_root_is_empty(tmp_path):
+    assert enumerate_antigravity_sessions(tmp_path / "nope") == []
+
+
+def test_antigravity_migrate_spools_one_per_conversation(tmp_path):
+    brain = _make_antigravity_brain(tmp_path / "brain")
+    spool = tmp_path / "spool"
+    report = migrate(
+        spool_root=spool, roots={"antigravity": brain}, providers=["antigravity"]
+    )
+    assert report["by_provider"]["antigravity"]["found"] == 2
+    assert report["spooled"] == 2
+    assert report["errors"] == 0
+    requests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((spool / "pending").glob("*.json"))]
+    assert len(requests) == 2
+    assert {req["session_id"] for req in requests} == {"conv-a", "conv-b"}
+    assert all(req["content_policy"] == "locator_only" for req in requests)
+    assert all(
+        req["source_locator"]["runtime_handle"].endswith("transcript_full.jsonl") for req in requests
+    )
+
+
+def test_default_antigravity_root_is_brain(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_BRAIN_ROOT", raising=False)
+    roots = default_source_roots()
+    assert roots["antigravity"] == Path.home() / ".gemini" / "antigravity" / "brain"
+    cli_brain = tmp_path / "antigravity-cli" / "brain"
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(cli_brain))
+    assert default_source_roots()["antigravity"] == cli_brain
+    monkeypatch.delenv("ANTIGRAVITY_BRAIN_ROOT")
+    overridden = parse_source_root_overrides([f"antigravity={cli_brain}"])
+    assert overridden["antigravity"] == cli_brain
+
+
+def test_build_antigravity_migration_request_is_locator_only(tmp_path):
+    path = _make_session(tmp_path / "brain", "conv-x/transcript_full.jsonl")
+    req = build_antigravity_migration_request(path, "conv-x", project="neurons")
+    assert req["provider"] == "antigravity"
+    assert req["session_id"] == "conv-x"
+    assert req["content_policy"] == "locator_only"
+    assert req["source_locator"]["runtime_handle"] == str(path)
 
 
 # --- migrate ------------------------------------------------------------------

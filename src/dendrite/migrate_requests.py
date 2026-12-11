@@ -47,6 +47,19 @@ def build_grok_migration_request(path: Path, *, project: str = "") -> dict:
     )
 
 
+def build_antigravity_migration_request(path: Path, session_id: str, *, project: str = "") -> dict:
+    payload = {
+        "transcript_path": str(path),
+        "session_id": session_id,
+        "sessionId": session_id,
+        "conversationId": session_id,
+        "conversation_id": session_id,
+    }
+    return normalize_provider_capture_request(
+        "antigravity", payload, project=project, fallback_provenance=PROJECT_PROVENANCE_MIGRATION_FALLBACK
+    )
+
+
 def build_opencode_migration_request(db_path: Path, session_id: str, *, project: str = "") -> dict:
     payload = {
         "hook_event_name": "session.idle",
