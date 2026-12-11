@@ -253,11 +253,42 @@ def _valid_session_id(session_id: str) -> bool:
     return bool(re.fullmatch(r"^[A-Za-z0-9_.:-]{8,160}$", session_id or ""))
 
 
+def gemini_session_id(payload: dict) -> str:
+    for key in ("session_id", "sessionId", "sessionID"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    locator = ""
+    for key in ("transcript_path", "transcriptPath", "source_locator", "runtime_handle"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            locator = value
+            break
+    if not locator:
+        return ""
+    name = Path(locator).name
+    for suffix in (".zst", ".jsonl", ".json"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if name.startswith("session-"):
+        # gemini writes session-<timestamp>-<id-prefix>.jsonl; the trailing
+        # token is shared by every split file of one conversation, so
+        # resumed/split files converge on the same session id.
+        token = name.rsplit("-", 1)[-1]
+        return token if _valid_session_id(token) else ""
+    import re
+
+    return name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{5,159}", name) else ""
+
+
 def provider_session_id(provider: str, payload: dict) -> str:
     if provider == "devin":
         return str(payload.get("session_id") or "")
     if provider == "antigravity":
         return str(payload.get("conversationId") or payload.get("conversation_id") or "")
+    if provider == "gemini":
+        return gemini_session_id(payload)
     if provider == "grok":
         return grok_session_id(payload)
     if provider == "opencode":
