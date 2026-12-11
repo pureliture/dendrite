@@ -19,11 +19,20 @@ def default_source_roots() -> dict[str, Path]:
             else home / ".local" / "share" / "opencode" / "opencode.db"
         )
     omp_sessions = Path(os.environ.get("PI_CODING_AGENT_DIR") or (home / ".omp" / "agent")) / "sessions"
+    # antigravity 대화 데이터는 ~/.gemini/antigravity/brain 아래 대화 디렉터리에 있다.
+    # ~/.antigravity는 존재하지 않고, antigravity-cli brain 트리(~/.gemini/
+    # antigravity-cli/brain)는 기본 범위에서 제외한다(--source-root로만 지정).
+    antigravity_brain = os.environ.get("ANTIGRAVITY_BRAIN_ROOT")
+    antigravity_root = (
+        Path(antigravity_brain).expanduser()
+        if antigravity_brain
+        else home / ".gemini" / "antigravity" / "brain"
+    )
     return {
         "codex": codex_home / "sessions",
         "claude": home / ".claude" / "projects",
         "gemini": home / ".gemini",
-        "antigravity": home / ".antigravity",
+        "antigravity": antigravity_root,
         "hermes": hermes_root,
         "grok": grok_home / "sessions",
         "opencode": opencode_db,
