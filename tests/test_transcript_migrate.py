@@ -133,6 +133,34 @@ def test_build_migration_request_is_valid_locator_only(tmp_path):
     assert req["project_provenance"] == "migration_fallback"
 
 
+def test_gemini_migration_request_derives_session_id_from_filename(tmp_path):
+    chats = tmp_path / "gemini" / "tmp" / "proj" / "chats"
+    split_a = _make_session(chats, "session-2026-06-07T04-05-96373a3d.jsonl")
+    split_b = _make_session(chats, "session-2026-06-07T05-11-96373a3d.jsonl")
+    uuid_file = _make_session(chats, "e3e6797f-a3f4-480d-996a-6d7f9b9e570e.jsonl")
+    req_a = build_migration_request("gemini", split_a, project="proj")
+    req_b = build_migration_request("gemini", split_b, project="proj")
+    req_uuid = build_migration_request("gemini", uuid_file, project="proj")
+    # split files of one conversation share the trailing id token
+    assert req_a["session_id"] == "96373a3d"
+    assert req_b["session_id"] == "96373a3d"
+    assert req_a["session_id_hash"] == req_b["session_id_hash"]
+    assert req_uuid["session_id"] == "e3e6797f-a3f4-480d-996a-6d7f9b9e570e"
+    assert req_uuid["session_id_hash"] != req_a["session_id_hash"]
+
+
+def test_gemini_migrate_dry_run_has_no_errors(tmp_path):
+    root = tmp_path / "gemini" / "tmp"
+    _make_session(root / "proj" / "chats", "session-2026-06-07T04-05-96373a3d.jsonl")
+    _make_session(root / "proj" / "chats", "e3e6797f-a3f4-480d-996a-6d7f9b9e570e.jsonl")
+    report = migrate(
+        spool_root=tmp_path / "spool", roots={"gemini": root}, providers=["gemini"], dry_run=True
+    )
+    assert report["errors"] == 0
+    assert report["by_provider"]["gemini"]["found"] == 2
+    assert report["by_provider"]["gemini"]["spooled"] == 2
+
+
 def test_parse_source_root_overrides(tmp_path):
     roots = parse_source_root_overrides([f"gemini={tmp_path}/g", f"antigravity={tmp_path}/a"])
     assert roots["gemini"] == Path(f"{tmp_path}/g")
