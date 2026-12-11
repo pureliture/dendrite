@@ -47,7 +47,16 @@ def _capture_payload_from_args(args) -> dict:
             if isinstance(value, str) and value:
                 source_path = value
                 break
-    machine_id = getattr(args, "machine_id", "") or str(fields.get("machine_id") or "")
+    machine_id = str(getattr(args, "machine_id", "") or "").strip()
+    if not machine_id:
+        machine_id = str(fields.get("machine_id") or "").strip()
+    if not machine_id:
+        # Credential store outranks the host-derived fallback in
+        # build_capture_request: the server derives its expected
+        # machine_id from the credential, so spool entries must match it
+        # or drain is rejected with 403. Empty explicit arg (e.g. an env
+        # var the hook passed through) must not skip this step.
+        machine_id = _credential_store(args).peek_machine_id()
     return build_capture_request(
         provider=provider,
         source_path=source_path,
@@ -191,6 +200,8 @@ def _add_capture_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-path", default="")
     parser.add_argument("--session-id", default="")
     parser.add_argument("--machine-id", default="")
+    parser.add_argument("--credential-file", default="")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
     parser.add_argument("--spool", required=True)
     parser.add_argument("--stdin-json", action="store_true")
     parser.add_argument("--non-fatal", action="store_true")

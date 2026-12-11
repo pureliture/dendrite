@@ -142,6 +142,8 @@ def build_parser() -> ArgumentParser:
     raw_capture.add_argument("--source-path", default="")
     raw_capture.add_argument("--session-id", default="")
     raw_capture.add_argument("--machine-id", default="")
+    raw_capture.add_argument("--credential-file", default="")
+    raw_capture.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
     raw_capture.add_argument("--spool", required=True)
     raw_capture.add_argument("--stdin-json", action="store_true")
     raw_capture.add_argument("--non-fatal", action="store_true")

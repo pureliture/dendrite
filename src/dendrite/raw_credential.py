@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .raw_spool import default_machine_id, utc_now_iso
+from .raw_spool import _MACHINE_ID, default_machine_id, utc_now_iso
 
 DEFAULT_SERVICE = "dendrite-raw-archive"
 ENV_CREDENTIAL_FILE = "DENDRITE_RAW_ARCHIVE_CREDENTIAL_FILE"
@@ -178,6 +178,22 @@ class RawCredentialStore:
         if credential is None or credential.revoked or not credential.token:
             return ""
         return credential.token
+
+    def peek_machine_id(self) -> str:
+        """Stored machine_id for capture resolution (token never exposed).
+
+        Empty when there is no usable credential (missing/revoked/invalid),
+        so callers fall through to their existing default derivation.
+        Never raises: capture resolution must not fail on credential state.
+        """
+        try:
+            credential = self.load()
+        except Exception:  # noqa: BLE001 - resolution falls back to default
+            return ""
+        if credential is None or credential.revoked:
+            return ""
+        machine_id = str(credential.machine_id or "").strip()
+        return machine_id if _MACHINE_ID.match(machine_id) else ""
 
     def set(self, *, machine_id: str | None = None, token: str | None = None) -> MachineCredential:
         machine = str(machine_id or default_machine_id())
