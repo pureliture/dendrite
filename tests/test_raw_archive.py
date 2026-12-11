@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import os
 import stat
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +24,7 @@ from dendrite.raw_cli import drain_main
 from dendrite.raw_credential import RawCredentialStore
 from dendrite.raw_drain import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_SECONDS, drain_raw_archive_spool_once
 from dendrite.raw_spool import (
+    default_machine_id,
     RawArchiveSpool,
     build_capture_request,
     lock_file_is_stale,
@@ -627,3 +632,121 @@ def test_standalone_drain_main_and_quarantine_cli(env, fake_ingress, capsys):
     ])
     assert rc == 0
     assert env["spool"].depth_counts()["pending"] == 1
+
+
+# -- machine_id resolution: arg -> payload -> credential -> host fallback --
+
+def _capture_cli(env, monkeypatch, *extra, stdin_payload=None):
+    argv = [
+        "raw-archive-capture", "--provider", "omp",
+        "--spool", str(env["spool_root"]), "--allowed-root", str(env["source_root"]),
+        *extra,
+    ]
+    if stdin_payload is not None:
+        argv.append("--stdin-json")
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(stdin_payload)))
+    else:
+        argv += ["--source-path", str(env["source"]), "--session-id", SESSION_ID]
+    assert dendrite_cli.main(argv) == 0
+    payloads = pending_payloads(env)
+    assert len(payloads) == 1
+    return payloads[0]
+
+
+def test_capture_machine_id_resolves_from_credential_store(env, monkeypatch, capsys):
+    entry = _capture_cli(
+        env, monkeypatch, "--machine-id", "",
+        "--credential-file", str(tmp_cred(env)),
+    )
+    assert entry["machine_id"] == "machine-1"
+    assert TOKEN not in capsys.readouterr().out
+    spool_text = env["spool"].files("pending")[0].read_text(encoding="utf-8")
+    assert TOKEN not in spool_text
+
+
+def test_capture_explicit_machine_id_wins_over_payload_and_credential(env, monkeypatch):
+    entry = _capture_cli(
+        env, monkeypatch, "--machine-id", "explicit-1",
+        "--credential-file", str(tmp_cred(env)),
+        stdin_payload={
+            "provider": "omp", "session_id": SESSION_ID,
+            "transcript_path": str(env["source"]), "machine_id": "payload-1",
+        },
+    )
+    assert entry["machine_id"] == "explicit-1"
+
+
+def test_capture_payload_machine_id_wins_over_credential(env, monkeypatch):
+    entry = _capture_cli(
+        env, monkeypatch, "--machine-id", "   ",
+        "--credential-file", str(tmp_cred(env)),
+        stdin_payload={
+            "provider": "omp", "session_id": SESSION_ID,
+            "transcript_path": str(env["source"]), "machine_id": "payload-1",
+        },
+    )
+    assert entry["machine_id"] == "payload-1"
+
+
+def test_capture_falls_back_to_default_machine_id_without_credential(env, monkeypatch):
+    entry = _capture_cli(
+        env, monkeypatch, "--machine-id", "",
+        "--credential-file", str(env["tmp"] / "missing-credential.json"),
+    )
+    assert entry["machine_id"] == default_machine_id()
+    assert entry["machine_id"] != "machine-1"
+
+
+def test_credential_peek_machine_id_missing_and_revoked(env, tmp_path):
+    assert RawCredentialStore(tmp_path / "nope.json").peek_machine_id() == ""
+    assert env["credential"].peek_machine_id() == "machine-1"
+    env["credential"].revoke()
+    assert env["credential"].peek_machine_id() == ""
+
+
+def test_capture_via_dispatcher_resolves_credential_machine_id(env, monkeypatch, capsys):
+    from dendrite.raw_dispatcher import main as dispatch_main
+
+    payload = {
+        "provider": "omp", "session_id": SESSION_ID,
+        "transcript_path": str(env["source"]),
+    }
+    seen_argv: list[list[str]] = []
+
+    def runner(argv, input_bytes=None, timeout_seconds=30.0):
+        seen_argv.append(list(argv))
+        if "raw-archive-capture" in argv[0]:
+            monkeypatch.setattr(
+                sys, "stdin", io.StringIO((input_bytes or b"").decode("utf-8"))
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = raw_cli.capture_main(list(argv[1:]))
+            return subprocess.CompletedProcess(
+                argv, rc, stdout=buf.getvalue().encode(), stderr=b""
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=b'{"status": "spooled"}', stderr=b""
+        )
+
+    rc = dispatch_main(
+        [
+            "--project", "demo",
+            "--transcript-spool", str(env["tmp"] / "transcript-spool"),
+            "--raw-spool", str(env["spool_root"]),
+            "--machine-id", "",
+            "--credential-file", str(tmp_cred(env)),
+            "--credential-backend", "file",
+            "--allowed-root", str(env["source_root"]),
+        ],
+        stdin_bytes=json.dumps(payload).encode(),
+        runner=runner,
+    )
+    assert rc == 0
+    raw_argv = next(a for a in seen_argv if "raw-archive-capture" in a[0])
+    assert "--credential-file" in raw_argv
+    assert "--machine-id" not in raw_argv
+    payloads = pending_payloads(env)
+    assert len(payloads) == 1
+    assert payloads[0]["machine_id"] == "machine-1"
+    assert TOKEN not in capsys.readouterr().out

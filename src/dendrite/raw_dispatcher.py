@@ -206,6 +206,10 @@ def build_capture_dispatch_plan(
     ]
     if str(machine_id or "").strip():
         raw_argv.extend(["--machine-id", str(machine_id).strip()])
+    if str(credential_file or "").strip():
+        raw_argv.extend(["--credential-file", str(credential_file).strip()])
+    if str(credential_backend or "").strip():
+        raw_argv.extend(["--credential-backend", str(credential_backend).strip()])
     for root in allowed_roots or ():
         if str(root or "").strip():
             raw_argv.extend(["--allowed-root", str(root)])
@@ -350,8 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dendrite-command", default="dendrite", help="transcript-capture executable")
     parser.add_argument("--raw-capture-command", default=RAW_CAPTURE_NAME, help="raw-archive-capture executable")
     parser.add_argument("--raw-drain-command", default=RAW_DRAIN_NAME, help="raw-archive-drain executable")
-    parser.add_argument("--credential-file", default="", help="credential file forwarded to the raw drain trigger")
-    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"], help="credential backend forwarded to the raw drain trigger")
+    parser.add_argument("--credential-file", default="", help="credential file forwarded to raw-archive-capture (machine_id resolution) and the raw drain trigger")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"], help="credential backend forwarded to raw-archive-capture and the raw drain trigger")
     parser.add_argument("--no-raw-drain", action="store_true", help="do not spawn the detached raw-archive-drain trigger")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="per-child timeout")
     parser.add_argument("--dry-run", action="store_true", help="print the dispatch plan only; call neither capture")

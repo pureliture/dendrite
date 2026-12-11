@@ -337,6 +337,15 @@ def test_dispatch_plan_includes_raw_drain_when_ingress_given():
     assert [call["name"] for call in plan["calls"]] == ["transcript-capture", "raw-archive-capture"]
 
 
+def test_dispatch_plan_forwards_credential_to_raw_capture_without_machine_id():
+    plan = _plan(machine_id="", credential_file="/tmp/cred.json", credential_backend="keychain")
+    raw_argv = plan["calls"][1]["argv"]
+    assert raw_argv[0] == "raw-archive-capture"
+    assert "--credential-file" in raw_argv and "/tmp/cred.json" in raw_argv
+    assert "--credential-backend" in raw_argv and "keychain" in raw_argv
+    assert "--machine-id" not in raw_argv
+
+
 def test_dispatch_main_spawns_raw_drain_with_ingress(capsys):
     runner, spawner = _FakeRunner(), _FakeSpawner()
     rc = main(
