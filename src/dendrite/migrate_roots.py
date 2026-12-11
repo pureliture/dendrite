@@ -28,6 +28,17 @@ def default_source_roots() -> dict[str, Path]:
         if antigravity_brain
         else home / ".gemini" / "antigravity" / "brain"
     )
+    devin_sessions_dir = os.environ.get("DEVIN_SESSIONS_DIR") or ""
+    if devin_sessions_dir and Path(devin_sessions_dir).is_absolute():
+        devin_db = Path(devin_sessions_dir) / "cli" / "sessions.db"
+    else:
+        xdg_data_home = os.environ.get("XDG_DATA_HOME") or ""
+        devin_home = (
+            Path(xdg_data_home)
+            if xdg_data_home and Path(xdg_data_home).is_absolute()
+            else home / ".local" / "share"
+        )
+        devin_db = devin_home / "devin" / "cli" / "sessions.db"
     return {
         "codex": codex_home / "sessions",
         "claude": home / ".claude" / "projects",
@@ -37,4 +48,5 @@ def default_source_roots() -> dict[str, Path]:
         "grok": grok_home / "sessions",
         "opencode": opencode_db,
         "omp": omp_sessions,
+        "devin": devin_db,
     }

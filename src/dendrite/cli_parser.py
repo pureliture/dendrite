@@ -138,7 +138,7 @@ def build_parser() -> ArgumentParser:
 
 
     raw_capture = subparsers.add_parser("raw-archive-capture", help="spool a locator-only raw archive capture (never reads the source)")
-    raw_capture.add_argument("--provider", default="")
+    raw_capture.add_argument("--provider", default="", choices=list(supported_names()))
     raw_capture.add_argument("--source-path", default="")
     raw_capture.add_argument("--session-id", default="")
     raw_capture.add_argument("--machine-id", default="")

@@ -12,10 +12,12 @@ from pathlib import Path
 from ..providers.registry import adapter_kind_for, supported_names
 from .base import RawSourceAdapter
 from .file import FileRawSourceAdapter
+from .devin import DevinSqliteRawSourceAdapter
 from .hermes import HermesSqliteRawSourceAdapter
 from .opencode import OpenCodeSqliteRawSourceAdapter
 
 __all__ = [
+    "DevinSqliteRawSourceAdapter",
     "FileRawSourceAdapter",
     "HermesSqliteRawSourceAdapter",
     "OpenCodeSqliteRawSourceAdapter",
@@ -25,7 +27,7 @@ __all__ = [
     "resolve_default_raw_source_path",
 ]
 
-_SQLITE_KINDS = frozenset({"hermes-sqlite", "opencode-sqlite"})
+_SQLITE_KINDS = frozenset({"hermes-sqlite", "opencode-sqlite", "devin-sqlite"})
 
 
 def raw_adapter_for(provider: str) -> RawSourceAdapter:
@@ -34,6 +36,8 @@ def raw_adapter_for(provider: str) -> RawSourceAdapter:
         return HermesSqliteRawSourceAdapter()
     if kind == "opencode-sqlite":
         return OpenCodeSqliteRawSourceAdapter()
+    if kind == "devin-sqlite":
+        return DevinSqliteRawSourceAdapter()
     return FileRawSourceAdapter()
 
 
@@ -52,9 +56,10 @@ def is_sqlite_raw_provider(provider: str) -> bool:
 def resolve_default_raw_source_path(provider: str, payload: dict | None = None) -> str:
     """Default SQLite store path for a session-only live payload.
 
-    Reuses the migrate_roots defaults: opencode's root entry is the
-    ``opencode.db`` file itself; hermes's root entry is the hermes
-    home, under which the requested profile's ``state.db`` lives.
+    Reuses the migrate_roots defaults: opencode's and devin's root
+    entries are their ``opencode.db``/``sessions.db`` files themselves;
+    hermes's root entry is the hermes home, under which the requested
+    profile's ``state.db`` lives.
     Returns "" unless the resolved store is an existing non-symlink
     file -- never fabricates a path.
     """
@@ -67,6 +72,8 @@ def resolve_default_raw_source_path(provider: str, payload: dict | None = None) 
     candidate: Path | None
     if provider == "opencode":
         candidate = roots.get("opencode")
+    elif provider == "devin":
+        candidate = roots.get("devin")
     elif provider == "hermes":
         root = roots.get("hermes")
         if root is None:
