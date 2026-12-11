@@ -21,16 +21,45 @@ from .migrate_requests import (
 from .migrate_roots import default_source_roots
 
 SESSION_GLOB = "**/*.jsonl"
+SESSION_ZST_GLOB = "**/*.jsonl.zst"
+SESSION_GLOBS = (SESSION_GLOB, SESSION_ZST_GLOB)
 GROK_UPDATES_NAME = "updates.jsonl"
 MIGRATION_PROVIDERS = tuple(supported_names())
 SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset(supported_names())
 
 
-def enumerate_sessions(root: Path, *, pattern: str = SESSION_GLOB) -> list[Path]:
+def _session_stem_key(path: Path) -> tuple[str, str]:
+    name = path.name
+    if name.endswith(".zst"):
+        name = name[: -len(".zst")]
+    if name.endswith(".jsonl"):
+        name = name[: -len(".jsonl")]
+    return (str(path.parent), name)
+
+
+def enumerate_sessions(root: Path, *, pattern: str | None = None) -> list[Path]:
+    """Enumerate session files under ``root``.
+
+    Default includes codex's compressed ``*.jsonl.zst`` copies alongside
+    plain ``*.jsonl``. When the same stem exists in both forms only the
+    plain file is returned (one session must not be counted twice);
+    a lone ``.zst`` is returned as-is. An explicit ``pattern`` narrows
+    the glob to that single pattern.
+    """
     root = Path(root)
     if not root.is_dir():
         return []
-    return sorted(p for p in root.glob(pattern) if p.is_file() and not p.is_symlink())
+    patterns = (pattern,) if pattern else SESSION_GLOBS
+    found: list[Path] = []
+    for pat in patterns:
+        found.extend(p for p in root.glob(pat) if p.is_file() and not p.is_symlink())
+    by_stem: dict[tuple[str, str], Path] = {}
+    for path in found:
+        key = _session_stem_key(path)
+        current = by_stem.get(key)
+        if current is None or (current.name.endswith(".zst") and not path.name.endswith(".zst")):
+            by_stem[key] = path
+    return sorted(by_stem.values())
 
 
 def enumerate_grok_sessions(root: Path) -> list[Path]:
