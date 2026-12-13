@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .capture_spool import TranscriptCaptureSpool
 from .session_project_state import default_hermes_session_project_state_path
-from .providers.registry import supported_names
+from .providers.registry import entry_for, supported_names
 from .source_adapters.hermes import count_hermes_sessions, enumerate_hermes_sessions
 from .source_adapters.opencode import count_opencode_sessions, enumerate_opencode_sessions
 from .source_adapters.devin import count_devin_sessions, enumerate_devin_sessions
@@ -151,31 +151,32 @@ def migrate(
     spool = None if dry_run else TranscriptCaptureSpool(spool_root)
     report = MigrationReport(dry_run=dry_run)
 
+    # Dispatch keyed by the registry's migrate_kind (S3-02), not by
+    # provider name: a new provider only needs a registry entry whose
+    # migrate_kind already has a handler here.
+    handlers = {
+        "hermes": lambda p: _migrate_hermes(
+            roots.get(p),
+            spool,
+            project=project,
+            profiles=hermes_profiles,
+            limit=limit,
+            dry_run=dry_run,
+            report=report,
+            session_project_state_path=default_hermes_session_project_state_path(spool_root),
+        ),
+        "grok": lambda p: _migrate_grok(roots.get(p), spool, project=project, limit=limit, dry_run=dry_run, report=report),
+        "antigravity": lambda p: _migrate_antigravity(roots.get(p), spool, project=project, limit=limit, dry_run=dry_run, report=report),
+        "opencode": lambda p: _migrate_opencode(roots.get(p), spool, project=project, limit=limit, dry_run=dry_run, report=report),
+        "devin": lambda p: _migrate_devin(roots.get(p), spool, project=project, limit=limit, dry_run=dry_run, report=report),
+        "jsonl": lambda p: _migrate_jsonl(p, roots.get(p), spool, project=project, limit=limit, dry_run=dry_run, report=report),
+    }
+
     for provider in providers:
         if provider not in MIGRATION_PROVIDERS:
             report.by_provider[provider] = {"status": "unsupported_provider", "found": 0, "spooled": 0, "errors": 0}
             continue
-        if provider == "hermes":
-            summary = _migrate_hermes(
-                roots.get("hermes"),
-                spool,
-                project=project,
-                profiles=hermes_profiles,
-                limit=limit,
-                dry_run=dry_run,
-                report=report,
-                session_project_state_path=default_hermes_session_project_state_path(spool_root),
-            )
-        elif provider == "grok":
-            summary = _migrate_grok(roots.get("grok"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
-        elif provider == "antigravity":
-            summary = _migrate_antigravity(roots.get("antigravity"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
-        elif provider == "opencode":
-            summary = _migrate_opencode(roots.get("opencode"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
-        elif provider == "devin":
-            summary = _migrate_devin(roots.get("devin"), spool, project=project, limit=limit, dry_run=dry_run, report=report)
-        else:
-            summary = _migrate_jsonl(provider, roots.get(provider), spool, project=project, limit=limit, dry_run=dry_run, report=report)
+        summary = handlers[entry_for(provider).migrate_kind](provider)
         report.by_provider[provider] = summary
         report.spooled += summary["spooled"]
         report.errors += summary["errors"]

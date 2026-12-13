@@ -5,27 +5,18 @@ import hashlib
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
-from .providers.registry import adapter_kind_for
-from .source_adapters.jsonl_adapter import JsonlSourceAdapter, OmpJsonlSourceAdapter
-from .source_adapters.hermes import HermesSqliteSourceAdapter
-from .source_adapters.opencode import OpenCodeSqliteSourceAdapter
-from .source_adapters.devin import DevinSqliteSourceAdapter
+from .providers.registry import entry_for
 
 MAX_TRANSCRIPT_BODY_CHARS = 180_000
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
 
 
 def adapter_for(provider: str):
-    kind = adapter_kind_for(provider)
-    if kind == "hermes-sqlite":
-        return HermesSqliteSourceAdapter()
-    if kind == "opencode-sqlite":
-        return OpenCodeSqliteSourceAdapter()
-    if kind == "omp-jsonl":
-        return OmpJsonlSourceAdapter()
-    if kind == "devin-sqlite":
-        return DevinSqliteSourceAdapter()
-    return JsonlSourceAdapter()
+    """Redacted-lane adapter from the provider registry (S3-02)."""
+    factory = entry_for(provider).transcript_adapter_factory
+    if factory is None:  # pragma: no cover - every registry entry sets one
+        raise ValueError("source_unproven")
+    return factory()
 
 
 @dataclass(frozen=True)
