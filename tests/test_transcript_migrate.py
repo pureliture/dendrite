@@ -16,7 +16,7 @@ from dendrite.migrate_runner import (
     migrate,
     parse_source_root_overrides,
 )
-from dendrite.source_adapters.hermes import enumerate_hermes_sessions
+from dendrite.source_adapters.hermes import count_hermes_sessions, enumerate_hermes_sessions
 
 
 def _make_session(root: Path, rel: str) -> Path:
@@ -278,6 +278,29 @@ def _make_hermes_db_no_session_col(path: Path) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def test_enumerate_hermes_sessions_limit_bounds(tmp_path):
+    db = tmp_path / "state.db"
+    _make_hermes_db(db, {"s-c": [("user", "x")], "s-a": [("user", "y")], "s-b": [("user", "z"), ("assistant", "w")]})
+    assert enumerate_hermes_sessions(db, limit=0) == []
+    assert enumerate_hermes_sessions(db, limit=-1) == []
+    assert enumerate_hermes_sessions(db, limit=2) == ["s-a", "s-b"]
+    assert enumerate_hermes_sessions(db, limit=None) == ["s-a", "s-b", "s-c"]
+    assert enumerate_hermes_sessions(db) == ["s-a", "s-b", "s-c"]
+    assert count_hermes_sessions(db) == 3
+
+
+def test_count_hermes_sessions_no_session_col_and_unusable_db(tmp_path):
+    db = tmp_path / "state.db"
+    _make_hermes_db_no_session_col(db)
+    assert count_hermes_sessions(db) == 1
+    assert enumerate_hermes_sessions(db, limit=2) == [""]
+    assert enumerate_hermes_sessions(db, limit=0) == []
+    bad = tmp_path / "bad.db"
+    bad.write_text("not a sqlite database\n", encoding="utf-8")
+    assert count_hermes_sessions(bad) == 0
+    assert count_hermes_sessions(tmp_path / "missing.db") == 0
 
 
 def test_enumerate_hermes_sessions_distinct_sorted(tmp_path):

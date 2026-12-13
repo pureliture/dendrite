@@ -11,13 +11,16 @@ import sys
 from pathlib import Path
 
 from .cli_handlers import print_json
-from .raw_credential import CredentialMissing, RawCredentialStore
-from .raw_drain import (
-    DEFAULT_MAX_ATTEMPTS,
-    DEFAULT_MAX_BYTES,
-    DEFAULT_TIMEOUT_SECONDS,
-    drain_raw_archive_spool_once,
+from .cli_parser import (
+    _add_capture_args as _cli_add_capture_args,
+    _add_credential_args as _cli_add_credential_args,
+    _add_drain_args as _cli_add_drain_args,
+    _add_quarantine_args as _cli_add_quarantine_args,
+    _add_requeue_args as _cli_add_requeue_args,
+    _add_status_args as _cli_add_status_args,
 )
+from .raw_credential import CredentialMissing, RawCredentialStore
+from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
     RAW_SOURCE_ID_ALIASES,
     RawArchiveSpool,
@@ -196,16 +199,15 @@ def raw_quarantine_command(args) -> int:
 # -- standalone entrypoints (dispatcher calls these by name) ----------------
 
 def _add_capture_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--provider", default="")
-    parser.add_argument("--source-path", default="")
-    parser.add_argument("--session-id", default="")
-    parser.add_argument("--machine-id", default="")
-    parser.add_argument("--credential-file", default="")
-    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
-    parser.add_argument("--spool", required=True)
-    parser.add_argument("--stdin-json", action="store_true")
-    parser.add_argument("--non-fatal", action="store_true")
-    parser.add_argument("--allowed-root", action="append", default=[])
+    _cli_add_capture_args(parser)
+
+
+def _add_status_args(parser: argparse.ArgumentParser) -> None:
+    _cli_add_status_args(parser)
+
+
+def _add_requeue_args(parser: argparse.ArgumentParser) -> None:
+    _cli_add_requeue_args(parser)
 
 
 def capture_main(argv: list[str] | None = None) -> int:
@@ -215,17 +217,7 @@ def capture_main(argv: list[str] | None = None) -> int:
 
 
 def _add_drain_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--spool", required=True)
-    parser.add_argument("--ingress-url", required=True)
-    parser.add_argument("--credential-file", default="")
-    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
-    parser.add_argument("--machine-id", default="")
-    parser.add_argument("--allowed-root", action="append", default=[])
-    parser.add_argument("--max-items", type=int, default=5)
-    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    _cli_add_drain_args(parser)
 
 
 def drain_main(argv: list[str] | None = None) -> int:
@@ -235,8 +227,7 @@ def drain_main(argv: list[str] | None = None) -> int:
 
 
 def _add_credential_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--credential-file", default="")
-    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    _cli_add_credential_args(parser)
 
 
 def credential_main(argv: list[str] | None = None) -> int:
@@ -257,14 +248,11 @@ def credential_main(argv: list[str] | None = None) -> int:
 
 def quarantine_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="raw-archive-quarantine")
-    parser.add_argument("--spool", required=True)
+    _cli_add_quarantine_args(parser)
     sub = parser.add_subparsers(dest="raw_quarantine_command")
     sub.add_parser("list")
     requeue = sub.add_parser("requeue")
-    requeue.add_argument("--hash", action="append", default=[])
-    requeue.add_argument("--all", action="store_true")
-    requeue.add_argument("--dry-run", action="store_true", help="report only; this is the default")
-    requeue.add_argument("--apply", action="store_true", help="move selected entries to pending")
+    _add_requeue_args(requeue)
     args = parser.parse_args(argv)
     if not args.raw_quarantine_command:
         args.raw_quarantine_command = "list"

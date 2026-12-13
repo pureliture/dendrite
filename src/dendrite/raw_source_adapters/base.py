@@ -7,14 +7,16 @@ raw-archive ingress, unlike the redacted transcript lane.
 """
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from pathlib import Path
 
 from ..source_adapters.common import source_path
 
 
-class RawSourceAdapter:
+class RawSourceAdapter(ABC):
+    @abstractmethod
     def read_raw_bytes(self, locator: dict) -> bytes:
-        raise NotImplementedError
+        ...
 
 
 def locator_path(locator: dict) -> Path:

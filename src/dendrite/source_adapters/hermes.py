@@ -23,7 +23,9 @@ class HermesSqliteSourceAdapter(TranscriptSourceAdapter):
         return redact_public_ingress_text(text)
 
 
-def enumerate_hermes_sessions(db_path) -> list[str]:
+def enumerate_hermes_sessions(db_path, *, limit: int | None = None) -> list[str]:
+    if limit is not None and limit <= 0:
+        return []
     path = Path(db_path)
     if not path.is_file() or path.is_symlink():
         return []
@@ -37,15 +39,44 @@ def enumerate_hermes_sessions(db_path) -> list[str]:
             return []
         if "session_id" not in columns:
             return [""]
-        rows = conn.execute(
+        query = (
             f"SELECT DISTINCT session_id FROM {HERMES_MESSAGES_TABLE} "
             "WHERE session_id IS NOT NULL ORDER BY session_id"
-        ).fetchall()
+        )
+        if limit is not None:
+            rows = conn.execute(f"{query} LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = conn.execute(query).fetchall()
     except sqlite3.Error:
         return []
     finally:
         conn.close()
     return [str(row[0]) for row in rows]
+
+
+def count_hermes_sessions(db_path) -> int:
+    path = Path(db_path)
+    if not path.is_file() or path.is_symlink():
+        return 0
+    try:
+        conn = readonly_wal_connection(path)
+    except ValueError:
+        return 0
+    try:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({HERMES_MESSAGES_TABLE})")}
+        if not columns:
+            return 0
+        if "session_id" not in columns:
+            return 1
+        row = conn.execute(
+            f"SELECT COUNT(DISTINCT session_id) FROM {HERMES_MESSAGES_TABLE} "
+            "WHERE session_id IS NOT NULL"
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+    return int(row[0]) if row is not None and row[0] is not None else 0
 
 
 def read_hermes_session_rows(path: Path, session_id: str) -> list[dict]:
