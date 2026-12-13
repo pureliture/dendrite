@@ -212,6 +212,25 @@ def test_dispatch_partial_failure_still_calls_both_lanes():
     assert report["calls"][1]["status"] == "spooled"
 
 
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "dispatch_status", "child_status"),
+    [
+        (b'{"status":"skipped_event"}', 0, "ok", "skipped_event"),
+        (b'{"status":"skipped_event"}', 1, "error", "skipped_event"),
+        (b"", 0, "ok", "ok"),
+        (b"", 1, "error", "error"),
+        (b'{"status":"capture_error"}', 0, "error", "capture_error"),
+    ],
+)
+def test_dispatch_child_status_and_exit_code(stdout, returncode, dispatch_status, child_status):
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, returncode, stdout=stdout)
+
+    report = run_capture_dispatch(json.dumps(_payload()).encode(), _plan(), runner=runner)
+    assert report["status"] == dispatch_status
+    assert [call["status"] for call in report["calls"]] == [child_status, child_status]
+
+
 def test_dispatch_never_opens_source_file(tmp_path):
     # A FIFO blocks on open-for-read until a writer appears; if the
     # dispatcher tried to read the payload's source it would hang here.

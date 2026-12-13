@@ -46,7 +46,6 @@ _SAFE_CHILD_FIELDS = (
     "session_id_hash",
     "drain_triggered",
 )
-_OK_STATUSES = {"spooled", "deduplicated", "ok"}
 _ERROR_STATUSES = {"error", "capture_error"}
 
 
@@ -271,10 +270,7 @@ def _child_result(name: str, completed: subprocess.CompletedProcess) -> tuple[di
             result[field] = parsed[field]
     status = str(result.get("status") or "")
     ok = int(completed.returncode or 0) == 0 and status not in _ERROR_STATUSES
-    if status.startswith("skipped_"):
-        ok = int(completed.returncode or 0) == 0
-    elif status == "":
-        ok = int(completed.returncode or 0) == 0
+    if not status:
         result["status"] = "ok" if ok else "error"
     if not ok and "error_class" not in result:
         result["error_class"] = (
