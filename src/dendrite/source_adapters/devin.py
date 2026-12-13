@@ -258,22 +258,44 @@ def _git_repo_name(path: Path) -> str:
     return ""
 
 
-def enumerate_devin_sessions(path: Path) -> list[tuple[str, int]]:
+def enumerate_devin_sessions(path: Path, *, limit: int | None = None) -> list[tuple[str, int]]:
     """(session_id, main_chain_id) for sessions with a valid chain head."""
+    if limit is not None and limit <= 0:
+        return []
     conn = readonly_wal_connection(path)
+    found: list[tuple[str, int]] = []
     try:
-        rows = conn.execute(
+        cursor = conn.execute(
             "SELECT id, main_chain_id FROM sessions WHERE main_chain_id IS NOT NULL ORDER BY created_at"
-        ).fetchall()
+        )
+        for session_id, main_chain_id in cursor:
+            if isinstance(session_id, str) and session_id and _valid_node_id(main_chain_id):
+                found.append((session_id, main_chain_id))
+                if limit is not None and len(found) >= limit:
+                    break
     except sqlite3.Error as exc:
         raise ValueError("source_unreadable") from exc
     finally:
         conn.close()
-    found = []
-    for session_id, main_chain_id in rows:
-        if isinstance(session_id, str) and session_id and _valid_node_id(main_chain_id):
-            found.append((session_id, main_chain_id))
     return found
+
+
+def count_devin_sessions(path: Path) -> int:
+    """Stream-count sessions with a valid chain head (no full list load)."""
+    conn = readonly_wal_connection(path)
+    count = 0
+    try:
+        cursor = conn.execute(
+            "SELECT id, main_chain_id FROM sessions WHERE main_chain_id IS NOT NULL ORDER BY created_at"
+        )
+        for session_id, main_chain_id in cursor:
+            if isinstance(session_id, str) and session_id and _valid_node_id(main_chain_id):
+                count += 1
+    except sqlite3.Error as exc:
+        raise ValueError("source_unreadable") from exc
+    finally:
+        conn.close()
+    return count
 
 def read_devin_session_rows(path: Path, session_id: str) -> list[dict]:
     """Raw main-chain message_nodes rows for one session, chronological.
@@ -288,48 +310,55 @@ def read_devin_session_rows(path: Path, session_id: str) -> list[dict]:
     if not session_id:
         raise ValueError("source_unreadable")
     conn = readonly_wal_connection(path)
+    rows: list[dict] = []
     try:
         conn.row_factory = sqlite3.Row
         try:
-            session = conn.execute(
-                "SELECT main_chain_id FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            conn.execute("BEGIN")
+            try:
+                session = conn.execute(
+                    "SELECT main_chain_id FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if session is None or not _valid_node_id(session["main_chain_id"]):
+                    raise ValueError("source_parse_failed")
+                seen: set[int] = set()
+                node_id = session["main_chain_id"]
+                while node_id is not None:
+                    if len(seen) >= MAX_CHAIN_NODES or node_id in seen:
+                        raise ValueError("source_parse_failed")
+                    seen.add(node_id)
+                    try:
+                        row = conn.execute(
+                            "SELECT node_id, parent_node_id, chat_message, metadata "
+                            "FROM message_nodes WHERE session_id = ? AND node_id = ?",
+                            (session_id, node_id),
+                        ).fetchone()
+                    except sqlite3.Error as exc:
+                        raise ValueError("source_unreadable") from exc
+                    if row is None:
+                        raise ValueError("source_parse_failed")
+                    parent_node_id = row["parent_node_id"]
+                    if parent_node_id is not None and not _valid_node_id(parent_node_id):
+                        raise ValueError("source_parse_failed")
+                    if not _valid_node_id(row["node_id"]):
+                        raise ValueError("source_parse_failed")
+                    rows.append(
+                        {
+                            "node_id": row["node_id"],
+                            "parent_node_id": parent_node_id,
+                            "chat_message": row["chat_message"],
+                            "metadata": row["metadata"],
+                        }
+                    )
+                    node_id = parent_node_id
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
         except sqlite3.Error as exc:
             raise ValueError("source_unreadable") from exc
-        if session is None or not _valid_node_id(session["main_chain_id"]):
-            raise ValueError("source_parse_failed")
-        rows: list[dict] = []
-        seen: set[int] = set()
-        node_id = session["main_chain_id"]
-        while node_id is not None:
-            if len(seen) >= MAX_CHAIN_NODES or node_id in seen:
-                raise ValueError("source_parse_failed")
-            seen.add(node_id)
-            try:
-                row = conn.execute(
-                    "SELECT node_id, parent_node_id, chat_message, metadata "
-                    "FROM message_nodes WHERE session_id = ? AND node_id = ?",
-                    (session_id, node_id),
-                ).fetchone()
-            except sqlite3.Error as exc:
-                raise ValueError("source_unreadable") from exc
-            if row is None:
-                raise ValueError("source_parse_failed")
-            parent_node_id = row["parent_node_id"]
-            if parent_node_id is not None and not _valid_node_id(parent_node_id):
-                raise ValueError("source_parse_failed")
-            if not _valid_node_id(row["node_id"]):
-                raise ValueError("source_parse_failed")
-            rows.append(
-                {
-                    "node_id": row["node_id"],
-                    "parent_node_id": parent_node_id,
-                    "chat_message": row["chat_message"],
-                    "metadata": row["metadata"],
-                }
-            )
-            node_id = parent_node_id
     finally:
         conn.close()
     rows.reverse()

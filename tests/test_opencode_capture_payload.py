@@ -32,7 +32,7 @@ from dendrite.migrate_runner import (
     build_opencode_migration_request,
     migrate,
 )
-from dendrite.source_adapters.opencode import enumerate_opencode_sessions
+from dendrite.source_adapters.opencode import count_opencode_sessions, enumerate_opencode_sessions
 
 PROJECT = "dendrite"
 OPENCODE_SESSION_ID = "ses_ea14e6bd1ffeWfaj4Qog2lYMlY"
@@ -498,6 +498,39 @@ def test_enumerate_opencode_sessions_sorted(tmp_path):
     finally:
         conn.close()
     assert enumerate_opencode_sessions(db) == ["ses-a", "ses-b"]
+
+
+def test_enumerate_opencode_sessions_limit_bounds(tmp_path):
+    db = tmp_path / "opencode.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO session_v2 (id) VALUES ('ses-c'), ('ses-a'), ('ses-b')")
+        conn.commit()
+    finally:
+        conn.close()
+    assert enumerate_opencode_sessions(db, limit=0) == []
+    assert enumerate_opencode_sessions(db, limit=-2) == []
+    assert enumerate_opencode_sessions(db, limit=2) == ["ses-a", "ses-b"]
+    assert enumerate_opencode_sessions(db, limit=None) == ["ses-a", "ses-b", "ses-c"]
+    assert count_opencode_sessions(db) == 3
+
+
+def test_count_opencode_sessions_fallback_without_session_v2(tmp_path):
+    db = tmp_path / "opencode.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?)",
+            [("ses-b", 1, "user", "{}"), ("ses-a", 1, "user", "{}"), ("ses-b", 2, "user", "{}")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert enumerate_opencode_sessions(db, limit=1) == ["ses-a"]
+    assert count_opencode_sessions(db) == 2
+    assert count_opencode_sessions(tmp_path / "missing.db") == 0
 
 
 def test_enumerate_opencode_sessions_empty_for_non_sqlite(tmp_path):

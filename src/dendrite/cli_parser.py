@@ -7,7 +7,68 @@ from .drain_lock import DEFAULT_LOCK_TTL_SECONDS
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS
-from .raw_drain import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_SECONDS
+from .raw_drain import default_max_attempts, default_max_bytes, default_timeout_seconds
+
+
+def _add_capture_args(parser: ArgumentParser, *, enforce_provider_choices: bool = False) -> None:
+    parser.add_argument(
+        "--provider",
+        default="",
+        choices=list(supported_names()) if enforce_provider_choices else None,
+    )
+    parser.add_argument("--source-path", default="")
+    parser.add_argument("--session-id", default="")
+    parser.add_argument("--machine-id", default="")
+    parser.add_argument("--credential-file", default="")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    parser.add_argument("--spool", required=True)
+    parser.add_argument("--stdin-json", action="store_true")
+    parser.add_argument("--non-fatal", action="store_true")
+    parser.add_argument("--allowed-root", action="append", default=[])
+
+
+def _add_drain_args(parser: ArgumentParser) -> None:
+    parser.add_argument("--once", action="store_true", help="run one bounded drain tick")
+    parser.add_argument("--spool", required=True)
+    parser.add_argument("--ingress-url", required=True)
+    parser.add_argument("--credential-file", default="")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    parser.add_argument("--machine-id", default="")
+    parser.add_argument("--allowed-root", action="append", default=[])
+    parser.add_argument("--max-items", type=int, default=5)
+    parser.add_argument("--timeout-seconds", type=float, default=default_timeout_seconds())
+    parser.add_argument("--max-attempts", type=int, default=default_max_attempts())
+    parser.add_argument("--max-bytes", type=int, default=default_max_bytes())
+
+
+def _add_credential_args(parser: ArgumentParser) -> None:
+    parser.add_argument("--credential-file", default="")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+
+
+def _add_status_args(parser: ArgumentParser) -> None:
+    """Args shared by the credential/status surface (token-free metadata)."""
+    _add_credential_args(parser)
+
+
+def _add_requeue_args(parser: ArgumentParser) -> None:
+    parser.add_argument("--hash", action="append", default=[])
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="report only; this is the default")
+    parser.add_argument("--apply", action="store_true", help="move selected entries to pending")
+
+
+def _add_quarantine_args(parser: ArgumentParser) -> None:
+    parser.add_argument("--spool", required=True)
+
+
+# Public aliases for reuse by the standalone raw entrypoints.
+add_raw_capture_args = _add_capture_args
+add_raw_drain_args = _add_drain_args
+add_raw_credential_args = _add_credential_args
+add_raw_status_args = _add_status_args
+add_raw_requeue_args = _add_requeue_args
+add_raw_quarantine_args = _add_quarantine_args
 
 
 def build_parser() -> ArgumentParser:
@@ -138,33 +199,13 @@ def build_parser() -> ArgumentParser:
 
 
     raw_capture = subparsers.add_parser("raw-archive-capture", help="spool a locator-only raw archive capture (never reads the source)")
-    raw_capture.add_argument("--provider", default="", choices=list(supported_names()))
-    raw_capture.add_argument("--source-path", default="")
-    raw_capture.add_argument("--session-id", default="")
-    raw_capture.add_argument("--machine-id", default="")
-    raw_capture.add_argument("--credential-file", default="")
-    raw_capture.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
-    raw_capture.add_argument("--spool", required=True)
-    raw_capture.add_argument("--stdin-json", action="store_true")
-    raw_capture.add_argument("--non-fatal", action="store_true")
-    raw_capture.add_argument("--allowed-root", action="append", default=[])
+    _add_capture_args(raw_capture, enforce_provider_choices=True)
 
     raw_drain = subparsers.add_parser("raw-archive-drain", help="drain raw archive spool to POST /v1/raw-archive/enqueue")
-    raw_drain.add_argument("--once", action="store_true", help="run one bounded drain tick")
-    raw_drain.add_argument("--spool", required=True)
-    raw_drain.add_argument("--ingress-url", required=True)
-    raw_drain.add_argument("--credential-file", default="")
-    raw_drain.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
-    raw_drain.add_argument("--machine-id", default="")
-    raw_drain.add_argument("--allowed-root", action="append", default=[])
-    raw_drain.add_argument("--max-items", type=int, default=5)
-    raw_drain.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
-    raw_drain.add_argument("--max-attempts", type=int, default=8)
-    raw_drain.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    _add_drain_args(raw_drain)
 
     raw_credential = subparsers.add_parser("raw-archive-credential", help="manage the per-machine raw archive ingress credential")
-    raw_credential.add_argument("--credential-file", default="")
-    raw_credential.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    _add_credential_args(raw_credential)
     credential_subparsers = raw_credential.add_subparsers(dest="raw_credential_command")
     credential_set = credential_subparsers.add_parser("set", help="create or replace the machine credential")
     credential_set.add_argument("--machine-id", default="")
@@ -174,12 +215,9 @@ def build_parser() -> ArgumentParser:
     credential_subparsers.add_parser("status", help="print token-free credential metadata")
 
     raw_quarantine = subparsers.add_parser("raw-archive-quarantine", help="list or requeue raw archive quarantine entries")
-    raw_quarantine.add_argument("--spool", required=True)
+    _add_quarantine_args(raw_quarantine)
     quarantine_subparsers = raw_quarantine.add_subparsers(dest="raw_quarantine_command")
     quarantine_subparsers.add_parser("list", help="list quarantine entries (hashes/reasons only)")
     quarantine_requeue = quarantine_subparsers.add_parser("requeue", help="move selected quarantine entries back to pending")
-    quarantine_requeue.add_argument("--hash", action="append", default=[])
-    quarantine_requeue.add_argument("--all", action="store_true")
-    quarantine_requeue.add_argument("--dry-run", action="store_true", help="report only; this is the default")
-    quarantine_requeue.add_argument("--apply", action="store_true", help="move selected entries to pending")
+    _add_requeue_args(quarantine_requeue)
     return parser

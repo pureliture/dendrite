@@ -117,6 +117,33 @@ def credential(tmp_path: Path) -> RawCredentialStore:
     return store
 
 
+def test_raw_source_adapter_is_abstract_and_subclasses_instantiate():
+    from dendrite.raw_source_adapters import DevinSqliteRawSourceAdapter
+    from dendrite.raw_source_adapters.base import RawSourceAdapter
+
+    with pytest.raises(TypeError):
+        RawSourceAdapter()
+
+    class _Incomplete(RawSourceAdapter):
+        pass
+
+    with pytest.raises(TypeError):
+        _Incomplete()
+
+    class _Ok(RawSourceAdapter):
+        def read_raw_bytes(self, locator: dict) -> bytes:
+            return b"ok"
+
+    assert _Ok().read_raw_bytes({}) == b"ok"
+    for cls in (
+        FileRawSourceAdapter,
+        HermesSqliteRawSourceAdapter,
+        OpenCodeSqliteRawSourceAdapter,
+        DevinSqliteRawSourceAdapter,
+    ):
+        assert isinstance(cls(), RawSourceAdapter)
+
+
 def test_file_adapter_reads_verbatim(tmp_path):
     source = tmp_path / "session.jsonl"
     source.write_bytes(b"a\nb\n\x00\xff")
@@ -381,6 +408,52 @@ def test_devin_migrate_enumerates_fixture_db_and_spools_requests(tmp_path, monke
     pending = list((tmp_path / "spool" / "pending").glob("*.json"))
     assert len(pending) == 2
     assert json.loads(pending[0].read_text(encoding="utf-8"))["provider"] == "devin"
+
+
+def test_enumerate_and_count_devin_sessions_limit_bounds(tmp_path):
+    from dendrite.source_adapters.devin import count_devin_sessions, enumerate_devin_sessions
+
+    db = make_devin_db(tmp_path / "cli" / "sessions.db")
+    assert enumerate_devin_sessions(db, limit=0) == []
+    assert enumerate_devin_sessions(db, limit=-1) == []
+    assert enumerate_devin_sessions(db, limit=1) == [("sess-a", 1)]
+    assert enumerate_devin_sessions(db, limit=2) == [("sess-a", 1), ("sess-b", 0)]
+    assert enumerate_devin_sessions(db, limit=None) == [("sess-a", 1), ("sess-b", 0)]
+    assert count_devin_sessions(db) == 2
+
+
+def test_read_devin_session_rows_single_snapshot_transaction(tmp_path):
+    from dendrite.source_adapters.devin import read_devin_session_rows
+
+    db = make_devin_db(tmp_path / "cli" / "sessions.db")
+    rows = read_devin_session_rows(db, "sess-a")
+    assert [row["node_id"] for row in rows] == [0, 1]
+    assert SECRET in rows[0]["chat_message"]
+    # Repeatable after the BEGIN/ROLLBACK snapshot: reads do not leak a
+    # transaction or mutate the store.
+    assert read_devin_session_rows(db, "sess-a") == rows
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        read_devin_session_rows(db, "sess-null")
+    assert read_devin_session_rows(db, "sess-b")[0]["node_id"] == 0
+
+
+def test_devin_migrate_bounded_limit_required_and_limit(tmp_path):
+    from dendrite.migrate_runner import migrate
+
+    db = make_devin_db(tmp_path / "devin-home" / "cli" / "sessions.db")
+    spool = tmp_path / "spool"
+    report = migrate(spool_root=spool, roots={"devin": db}, providers=["devin"], project="devin-cli")
+    devin = report["by_provider"]["devin"]
+    assert devin["status"] == "bounded_limit_required"
+    assert devin["found"] == 2
+    assert devin["spooled"] == 0
+    assert not spool.exists() or not list((spool / "pending").glob("*.json"))
+
+    report = migrate(
+        spool_root=spool, roots={"devin": db}, providers=["devin"], project="devin-cli", limit=1
+    )
+    assert report["by_provider"]["devin"] == {"status": "ok", "found": 1, "spooled": 1, "errors": 0}
+    assert len(list((spool / "pending").glob("*.json"))) == 1
 
 
 def test_cli_parser_provider_choices_include_devin():

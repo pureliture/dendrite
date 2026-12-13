@@ -25,6 +25,7 @@ from .spool import JsonFileSpool
 RAW_CAPTURE_SCHEMA_VERSION = "dendrite_raw_archive_capture.v1"
 RAW_SOURCE_ID_ALIASES = ("source_path", "transcript_path", "transcriptPath", "source_locator", "runtime_handle")
 LOCK_FILENAME = ".raw-archive-drain.lock"
+ENQUEUE_LOCK_FILENAME = ".raw-archive-enqueue.lock"
 NOTIFICATIONS_FILENAME = "notifications.jsonl"
 STALE_WARNING_FILENAME = "stale-warning.json"
 STALE_WARNING_AGE_SECONDS = 24 * 3600
@@ -214,11 +215,14 @@ class RawArchiveSpool:
 
     # -- capture ---------------------------------------------------------
     def enqueue(self, request: dict) -> tuple[Path, bool]:
-        """Store a locator-only request; dedup within pending/processing.
+        """Store a locator-only request; dedup within pending only.
 
         Returns (path, deduplicated). The same provider+machine+session+
-        locator already pending (or claimed) is not spooled twice; a fresh
-        capture after ack/quarantine is a new snapshot entry.
+        locator already pending is not spooled twice. A matching entry in
+        processing does not dedupe: a fresh pending entry is created so
+        source changes made while the claimed entry is in flight are not
+        lost when it is acked. A fresh capture after ack/quarantine is
+        likewise a new snapshot entry.
         """
         validate_capture_request(request)
         key = (
@@ -227,24 +231,25 @@ class RawArchiveSpool:
             request.get("session_id_hash") or sha256_hex(str(request.get("session_id") or "").encode()),
             request.get("source_locator_hash"),
         )
-        for subdir in ("pending", "processing"):
-            for existing in self._spool.files(subdir):
-                try:
-                    payload = json.loads(existing.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                other = (
-                    payload.get("provider"),
-                    payload.get("machine_id"),
-                    payload.get("session_id_hash"),
-                    payload.get("source_locator_hash"),
-                )
-                if other == key:
-                    return existing, True
-        filename = (
-            f"{str(key[3])[:24]}-{str(key[2])[:16]}-{uuid.uuid4().hex[:12]}.json"
-        )
-        return self._spool.write_json_once(filename, request), False
+        with self.acquire_enqueue_lock():
+            for subdir in ("pending",):
+                for existing in self._spool.files(subdir):
+                    try:
+                        payload = json.loads(existing.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    other = (
+                        payload.get("provider"),
+                        payload.get("machine_id"),
+                        payload.get("session_id_hash"),
+                        payload.get("source_locator_hash"),
+                    )
+                    if other == key:
+                        return existing, True
+            filename = (
+                f"{str(key[3])[:24]}-{str(key[2])[:16]}-{uuid.uuid4().hex[:12]}.json"
+            )
+            return self._spool.write_json_once(filename, request), False
 
     # -- drain primitives --------------------------------------------------
     def files(self, subdir: str) -> list[Path]:
@@ -260,13 +265,15 @@ class RawArchiveSpool:
         return self._spool.replace_json(path, payload)
 
     def claim_next(self) -> Path:
-        return self._spool.claim_next(empty_message="no pending raw archive captures")
+        with self.acquire_enqueue_lock():
+            return self._spool.claim_next(empty_message="no pending raw archive captures")
 
     def ack(self, path: Path) -> Path:
         return self._spool.ack(path)
 
     def claim(self, pending_path: Path) -> Path:
-        return self._spool.move_to(pending_path, "processing")
+        with self.acquire_enqueue_lock():
+            return self._spool.move_to(pending_path, "processing")
 
     def quarantine_with_failure(self, path: Path, failure: dict) -> Path:
         try:
@@ -439,6 +446,30 @@ class RawArchiveSpool:
     @property
     def lock_path(self) -> Path:
         return self.root / LOCK_FILENAME
+
+    @property
+    def enqueue_lock_path(self) -> Path:
+        return self.root / ENQUEUE_LOCK_FILENAME
+
+    @contextmanager
+    def acquire_enqueue_lock(self) -> Iterator[None]:
+        """Blocking short flock serializing enqueue scan vs claim moves.
+
+        Separate from the drain lock: drain holds ``acquire_lock`` for the
+        whole HTTP send (up to the drain timeout), while capture must stay
+        within the hook timeout. Lock order is always
+        drain.lock -> enqueue.lock, so no deadlock.
+        """
+        fd = os.open(self.enqueue_lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def lock_is_stale(self, *, ttl_seconds: float = 300.0) -> bool:
         return lock_file_is_stale(self.lock_path, ttl_seconds=ttl_seconds)

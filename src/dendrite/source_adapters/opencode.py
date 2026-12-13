@@ -24,7 +24,9 @@ class OpenCodeSqliteSourceAdapter(TranscriptSourceAdapter):
         return redact_public_ingress_text(text)
 
 
-def enumerate_opencode_sessions(db_path) -> list[str]:
+def enumerate_opencode_sessions(db_path, *, limit: int | None = None) -> list[str]:
+    if limit is not None and limit <= 0:
+        return []
     path = Path(db_path)
     if not path.is_file() or path.is_symlink():
         return []
@@ -32,20 +34,51 @@ def enumerate_opencode_sessions(db_path) -> list[str]:
         conn = readonly_wal_connection(path)
     except ValueError:
         return []
+    limit_clause = " LIMIT ?" if limit is not None else ""
+    params = (limit,) if limit is not None else ()
     try:
         try:
-            rows = conn.execute(f"SELECT id FROM {OPENCODE_SESSIONS_TABLE} ORDER BY id").fetchall()
+            rows = conn.execute(
+                f"SELECT id FROM {OPENCODE_SESSIONS_TABLE} WHERE id IS NOT NULL ORDER BY id{limit_clause}",
+                params,
+            ).fetchall()
         except sqlite3.Error:
             try:
                 rows = conn.execute(
                     f"SELECT DISTINCT session_id FROM {OPENCODE_MESSAGES_TABLE} "
-                    "WHERE session_id IS NOT NULL ORDER BY session_id"
+                    f"WHERE session_id IS NOT NULL ORDER BY session_id{limit_clause}",
+                    params,
                 ).fetchall()
             except sqlite3.Error:
                 return []
     finally:
         conn.close()
     return [str(row[0]) for row in rows if row[0] is not None]
+
+
+def count_opencode_sessions(db_path) -> int:
+    path = Path(db_path)
+    if not path.is_file() or path.is_symlink():
+        return 0
+    try:
+        conn = readonly_wal_connection(path)
+    except ValueError:
+        return 0
+    try:
+        try:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM {OPENCODE_SESSIONS_TABLE} WHERE id IS NOT NULL"
+            ).fetchone()
+        except sqlite3.Error:
+            row = conn.execute(
+                f"SELECT COUNT(DISTINCT session_id) FROM {OPENCODE_MESSAGES_TABLE} "
+                "WHERE session_id IS NOT NULL"
+            ).fetchone()
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+    return int(row[0]) if row is not None and row[0] is not None else 0
 
 
 def read_opencode_session_rows(path: Path, session_id: str) -> list[dict]:

@@ -104,6 +104,75 @@ def env(tmp_path):
     }
 
 
+def test_raw_drain_env_defaults_override_and_safe_fallback(monkeypatch):
+    from dendrite.raw_drain import (
+        DEFAULT_MAX_ATTEMPTS,
+        RAW_ARCHIVE_MAX_ATTEMPTS_ENV,
+        RAW_ARCHIVE_MAX_BYTES_ENV,
+        RAW_ARCHIVE_TIMEOUT_SECONDS_ENV,
+        default_max_attempts,
+        default_max_bytes,
+        default_timeout_seconds,
+    )
+
+    for name in (RAW_ARCHIVE_MAX_BYTES_ENV, RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, RAW_ARCHIVE_MAX_ATTEMPTS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    assert default_max_bytes() == DEFAULT_MAX_BYTES
+    assert default_timeout_seconds() == DEFAULT_TIMEOUT_SECONDS
+    assert default_max_attempts() == DEFAULT_MAX_ATTEMPTS
+
+    monkeypatch.setenv(RAW_ARCHIVE_MAX_BYTES_ENV, "12345")
+    monkeypatch.setenv(RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, "12.5")
+    monkeypatch.setenv(RAW_ARCHIVE_MAX_ATTEMPTS_ENV, "3")
+    assert default_max_bytes() == 12345
+    assert default_timeout_seconds() == 12.5
+    assert default_max_attempts() == 3
+
+    for bad in ("0", "-5", "not-a-number", ""):
+        monkeypatch.setenv(RAW_ARCHIVE_MAX_BYTES_ENV, bad)
+        monkeypatch.setenv(RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, bad)
+        monkeypatch.setenv(RAW_ARCHIVE_MAX_ATTEMPTS_ENV, bad)
+        assert default_max_bytes() == DEFAULT_MAX_BYTES
+        assert default_timeout_seconds() == DEFAULT_TIMEOUT_SECONDS
+        assert default_max_attempts() == DEFAULT_MAX_ATTEMPTS
+
+    monkeypatch.setenv(RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, "inf")
+    assert default_timeout_seconds() == DEFAULT_TIMEOUT_SECONDS
+
+
+def test_raw_drain_parser_defaults_match_env_helpers(monkeypatch):
+    from dendrite import cli_parser
+    from dendrite.raw_drain import (
+        RAW_ARCHIVE_MAX_ATTEMPTS_ENV,
+        RAW_ARCHIVE_MAX_BYTES_ENV,
+        RAW_ARCHIVE_TIMEOUT_SECONDS_ENV,
+        default_max_attempts,
+        default_max_bytes,
+        default_timeout_seconds,
+    )
+
+    monkeypatch.setenv(RAW_ARCHIVE_MAX_BYTES_ENV, "777")
+    monkeypatch.setenv(RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, "42.5")
+    monkeypatch.setenv(RAW_ARCHIVE_MAX_ATTEMPTS_ENV, "4")
+    expected = (default_timeout_seconds(), default_max_attempts(), default_max_bytes())
+    assert expected == (42.5, 4, 777)
+
+    via_build = build_parser().parse_args(
+        ["raw-archive-drain", "--spool", "spool", "--ingress-url", "http://127.0.0.1:9"]
+    )
+    assert (via_build.timeout_seconds, via_build.max_attempts, via_build.max_bytes) == expected
+
+    parser = argparse.ArgumentParser()
+    raw_cli._add_drain_args(parser)
+    via_raw_cli = parser.parse_args(["--spool", "spool", "--ingress-url", "http://127.0.0.1:9"])
+    assert (via_raw_cli.timeout_seconds, via_raw_cli.max_attempts, via_raw_cli.max_bytes) == expected
+
+    parser2 = argparse.ArgumentParser()
+    cli_parser._add_drain_args(parser2)
+    via_parser = parser2.parse_args(["--spool", "spool", "--ingress-url", "http://127.0.0.1:9"])
+    assert (via_parser.timeout_seconds, via_parser.max_attempts, via_parser.max_bytes) == expected
+
+
 def test_raw_drain_default_timeout_is_360_seconds():
     assert DEFAULT_TIMEOUT_SECONDS == 360.0
     args = build_parser().parse_args(
@@ -153,6 +222,88 @@ def test_capture_spool_is_locator_only_0600_and_deduped(env):
     assert deduped is True
     assert again == path
     assert env["spool"].depth_counts()["pending"] == 1
+
+
+def test_enqueue_during_processing_creates_pending_and_drains_changed_content(env, fake_ingress):
+    base_url, state = fake_ingress
+    first, deduplicated = capture(env)
+    assert deduplicated is False
+    claimed = env["spool"].claim(first)
+    assert claimed.parent.name == "processing"
+
+    changed = b"CHANGED-AFTER-CLAIM\n"
+    env["source"].write_bytes(changed)
+    second, deduplicated = capture(env)
+    assert deduplicated is False
+    assert second != claimed
+    assert second.parent.name == "pending"
+    assert env["spool"].depth_counts()["processing"] == 1
+    assert env["spool"].depth_counts()["pending"] == 1
+
+    env["spool"].ack(claimed)
+    report = drain(env, base_url)
+    assert report["status"] == "acked"
+    assert state["requests"][-1]["body"] == changed
+
+
+def test_concurrent_enqueue_same_key_creates_single_pending(env):
+    request = build_capture_request(
+        provider="omp",
+        source_path=str(env["source"]),
+        session_id=SESSION_ID,
+        machine_id="machine-1",
+        allowed_roots=[env["source_root"]],
+    )
+    barrier = threading.Barrier(8)
+    results: list[tuple[Path, bool]] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def worker():
+        try:
+            spool = RawArchiveSpool(env["spool_root"])
+            barrier.wait(timeout=10)
+            outcome = spool.enqueue(dict(request))
+            with lock:
+                results.append(outcome)
+        except Exception as exc:  # noqa: BLE001 - collected and asserted below
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == []
+    assert len(results) == 8
+    assert sum(1 for _path, deduped in results if not deduped) == 1
+    assert sum(1 for _path, deduped in results if deduped) == 7
+    assert len({path for path, _deduped in results}) == 1
+    assert env["spool"].depth_counts()["pending"] == 1
+
+
+def test_enqueue_succeeds_while_drain_lock_held(env):
+    outcome: dict = {}
+
+    def worker():
+        try:
+            outcome["result"] = capture(env)
+        except Exception as exc:  # noqa: BLE001 - collected and asserted below
+            outcome["error"] = exc
+
+    with env["spool"].acquire_lock() as acquired:
+        assert acquired is True
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert "error" not in outcome
+    path, deduplicated = outcome["result"]
+    assert deduplicated is False
+    assert path.parent.name == "pending"
+    assert env["spool"].enqueue_lock_path.name == ".raw-archive-enqueue.lock"
+    assert stat.S_IMODE(env["spool"].enqueue_lock_path.stat().st_mode) == 0o600
 
 
 def test_capture_never_reads_source_body(env, monkeypatch):
@@ -607,6 +758,24 @@ def test_cli_capture_and_drain_and_log_hygiene(env, fake_ingress, capsys, caplog
 
 def tmp_cred(env) -> Path:
     return env["tmp"] / "cred" / "raw-credential.json"
+
+
+def test_capture_main_unknown_provider_non_fatal_returns_zero_json_error(tmp_path, capsys):
+    # Standalone entrypoint must not exit 2 via argparse choices; the
+    # non-fatal JSON error + exit 0 contract belongs to raw_capture_command.
+    rc = raw_cli.capture_main(
+        [
+            "--provider",
+            "unknown",
+            "--non-fatal",
+            "--spool",
+            str(tmp_path / "spool"),
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "error"
+    assert out["error_class"] == "source_unproven"
 
 
 def test_standalone_drain_main_and_quarantine_cli(env, fake_ingress, capsys):

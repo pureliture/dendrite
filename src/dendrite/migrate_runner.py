@@ -8,9 +8,9 @@ from pathlib import Path
 from .capture_spool import TranscriptCaptureSpool
 from .session_project_state import default_hermes_session_project_state_path
 from .providers.registry import supported_names
-from .source_adapters.hermes import enumerate_hermes_sessions
-from .source_adapters.opencode import enumerate_opencode_sessions
-from .source_adapters.devin import enumerate_devin_sessions
+from .source_adapters.hermes import count_hermes_sessions, enumerate_hermes_sessions
+from .source_adapters.opencode import count_opencode_sessions, enumerate_opencode_sessions
+from .source_adapters.devin import count_devin_sessions, enumerate_devin_sessions
 from .hermes_profiles import HermesProfileStore, discover_hermes_profile_stores, slug_hermes_profile
 from .migrate_requests import (
     build_antigravity_migration_request,
@@ -242,9 +242,9 @@ def _migrate_opencode(root: Path | None, spool: TranscriptCaptureSpool | None, *
     if db_path is None:
         return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
     if not dry_run and limit is None:
-        found = len(enumerate_opencode_sessions(db_path))
+        found = count_opencode_sessions(db_path)
         return {"status": "bounded_limit_required", "found": found, "spooled": 0, "errors": 0}
-    sessions = _limit_items(enumerate_opencode_sessions(db_path), limit)
+    sessions = enumerate_opencode_sessions(db_path, limit=limit)
     spooled = errors = 0
     for session_id in sessions:
         try:
@@ -274,9 +274,9 @@ def _migrate_devin(root: Path | None, spool: TranscriptCaptureSpool | None, *, p
     if db_path is None:
         return {"status": "root_unavailable", "found": 0, "spooled": 0, "errors": 0}
     if not dry_run and limit is None:
-        found = len(enumerate_devin_sessions(db_path))
+        found = count_devin_sessions(db_path)
         return {"status": "bounded_limit_required", "found": found, "spooled": 0, "errors": 0}
-    sessions = _limit_items(enumerate_devin_sessions(db_path), limit)
+    sessions = enumerate_devin_sessions(db_path, limit=limit)
     spooled = errors = 0
     for session_id, main_chain_id in sessions:
         try:
@@ -349,14 +349,14 @@ def _blocked_unbounded_hermes_summary(stores: list[HermesProfileStore]) -> dict:
     profile_summaries = {}
     total_found = 0
     for store in stores:
-        found = len(enumerate_hermes_sessions(store.path))
+        found = count_hermes_sessions(store.path)
         total_found += found
         profile_summaries[store.profile] = {"status": "bounded_limit_required", "found": found, "spooled": 0, "errors": 0}
     return {"status": "bounded_limit_required", "found": total_found, "spooled": 0, "errors": 0, "profiles": profile_summaries}
 
 
 def _migrate_hermes_store(store: HermesProfileStore, spool: TranscriptCaptureSpool | None, *, project: str, limit: int | None, dry_run: bool, report: MigrationReport, session_project_state_path: str | Path | None = None) -> dict:
-    sessions = _limit_items(enumerate_hermes_sessions(store.path), limit)
+    sessions = enumerate_hermes_sessions(store.path, limit=limit)
     spooled = errors = 0
     for session_id in sessions:
         try:

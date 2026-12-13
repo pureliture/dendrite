@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -37,6 +38,45 @@ RAW_ARCHIVE_ENQUEUE_PATH = "/v1/raw-archive/enqueue"
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 360.0
 DEFAULT_MAX_ATTEMPTS = 8
+RAW_ARCHIVE_MAX_BYTES_ENV = "DENDRITE_RAW_ARCHIVE_MAX_BYTES"
+RAW_ARCHIVE_TIMEOUT_SECONDS_ENV = "DENDRITE_RAW_ARCHIVE_TIMEOUT_SECONDS"
+RAW_ARCHIVE_MAX_ATTEMPTS_ENV = "DENDRITE_RAW_ARCHIVE_MAX_ATTEMPTS"
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 and math.isfinite(value) else default
+
+
+def default_max_bytes() -> int:
+    return _env_positive_int(RAW_ARCHIVE_MAX_BYTES_ENV, DEFAULT_MAX_BYTES)
+
+
+def default_timeout_seconds() -> float:
+    return _env_positive_float(RAW_ARCHIVE_TIMEOUT_SECONDS_ENV, DEFAULT_TIMEOUT_SECONDS)
+
+
+def default_max_attempts() -> int:
+    return _env_positive_int(RAW_ARCHIVE_MAX_ATTEMPTS_ENV, DEFAULT_MAX_ATTEMPTS)
+
+
 RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
 _CHUNK = 1024 * 1024
 
