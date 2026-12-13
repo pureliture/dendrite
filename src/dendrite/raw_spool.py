@@ -61,37 +61,13 @@ def utc_now_iso() -> str:
 
 
 def default_allowed_roots(provider: str) -> list[Path]:
-    home = Path.home()
-    if provider == "claude":
-        explicit = os.environ.get("CLAUDE_CONFIG_DIR")
-        base = Path(explicit).expanduser() if explicit else home / ".claude"
-        return [base / "projects", base]
-    if provider == "gemini":
-        return [Path(os.environ.get("GEMINI_HOME") or home / ".gemini").expanduser()]
-    if provider == "omp":
-        from .providers.locators import default_omp_sessions_dir
+    """Raw-lane allowed roots, from the provider registry (S3-02)."""
+    from .providers.registry import get_registry
 
-        return [default_omp_sessions_dir()]
-    if provider == "hermes":
-        return [Path(os.environ.get("HERMES_HOME") or home / ".hermes").expanduser()]
-    if provider == "codex":
-        return [Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser() / "sessions"]
-    if provider == "grok":
-        return [Path(os.environ.get("GROK_HOME") or home / ".grok").expanduser() / "sessions"]
-    if provider == "opencode":
-        explicit_db = os.environ.get("OPENCODE_DB_PATH")
-        if explicit_db:
-            return [Path(explicit_db).expanduser().parent]
-        root = os.environ.get("OPENCODE_HOME") or home / ".local/share/opencode"
-        return [Path(root).expanduser()]
-    if provider == "devin":
-        from .providers.locators import _devin_sessions_dir_and_anchor
-
-        sessions_dir, _anchor = _devin_sessions_dir_and_anchor()
-        return [sessions_dir]
-    if provider == "antigravity":
-        return [home / ".gemini" / "antigravity"]
-    return []
+    entry = get_registry().get(provider)
+    if entry is None or entry.allowed_roots is None:
+        return []
+    return entry.allowed_roots()
 
 
 def _absolute(path: Path) -> Path:

@@ -1,15 +1,18 @@
-"""Raw source adapter registry (mirrors drain_builder.adapter_for).
+"""Raw source adapters, selected via the provider registry (S3-02).
 
 SQLite-backed providers extract one session's rows; every other known
 provider keeps the whole-file behaviour via FileRawSourceAdapter.
 Unknown providers fail closed with ``source_unproven`` through
-``adapter_kind_for``, exactly like the redacted lane.
+``entry_for``, exactly like the redacted lane. The per-provider
+factory / sqlite / store-kind metadata lives in
+:mod:`dendrite.providers.registry`; this module only re-exports the
+concrete classes for compatibility.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-from ..providers.registry import adapter_kind_for, supported_names
+from ..providers.registry import entry_for, supported_names
 from .base import RawSourceAdapter
 from .file import FileRawSourceAdapter
 from .devin import DevinSqliteRawSourceAdapter
@@ -27,18 +30,11 @@ __all__ = [
     "resolve_default_raw_source_path",
 ]
 
-_SQLITE_KINDS = frozenset({"hermes-sqlite", "opencode-sqlite", "devin-sqlite"})
-
-
 def raw_adapter_for(provider: str) -> RawSourceAdapter:
-    kind = adapter_kind_for(provider)
-    if kind == "hermes-sqlite":
-        return HermesSqliteRawSourceAdapter()
-    if kind == "opencode-sqlite":
-        return OpenCodeSqliteRawSourceAdapter()
-    if kind == "devin-sqlite":
-        return DevinSqliteRawSourceAdapter()
-    return FileRawSourceAdapter()
+    factory = entry_for(provider).raw_adapter_factory
+    if factory is None:  # pragma: no cover - every registry entry sets one
+        raise ValueError("source_unproven")
+    return factory()  # type: ignore[return-value]
 
 
 def raw_supported_names() -> tuple[str, ...]:
@@ -48,7 +44,7 @@ def raw_supported_names() -> tuple[str, ...]:
 
 def is_sqlite_raw_provider(provider: str) -> bool:
     try:
-        return adapter_kind_for(provider) in _SQLITE_KINDS
+        return entry_for(provider).is_sqlite
     except ValueError:
         return False
 
@@ -63,19 +59,18 @@ def resolve_default_raw_source_path(provider: str, payload: dict | None = None) 
     Returns "" unless the resolved store is an existing non-symlink
     file -- never fabricates a path.
     """
-    if not is_sqlite_raw_provider(provider):
+    entry = entry_for(provider) if is_sqlite_raw_provider(provider) else None
+    if entry is None:
         return ""
     from ..hermes_profiles import hermes_profile_from_payload, state_db_for_profile
     from ..migrate_roots import default_source_roots
 
     roots = default_source_roots()
     candidate: Path | None
-    if provider == "opencode":
-        candidate = roots.get("opencode")
-    elif provider == "devin":
-        candidate = roots.get("devin")
-    elif provider == "hermes":
-        root = roots.get("hermes")
+    if entry.raw_store_kind == "direct_file":
+        candidate = roots.get(provider)
+    elif entry.raw_store_kind == "hermes_profile_db":
+        root = roots.get(provider)
         if root is None:
             return ""
         candidate = state_db_for_profile(root, hermes_profile_from_payload(payload or {}))
