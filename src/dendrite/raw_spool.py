@@ -48,6 +48,20 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def composite_sqlite_source_id(source_locator_hash: str, session_id_hash: str) -> str:
+    """Per-session source identity for SQLite-backed providers.
+
+    A SQLite store holds many sessions, so the store locator alone would
+    merge them into one source revision (and widen 409s to the whole DB).
+    The raw wire identity is the locator hash bound to the session hash:
+    deterministic for the same (store, session), distinct across
+    sessions, and never carries the raw session id or path. File
+    providers keep the plain locator hash (one file = one source).
+    """
+    payload = f"sqlite-session-v1\0{source_locator_hash}\0{session_id_hash}".encode("utf-8")
+    return sha256_hex(payload)
+
+
 def default_machine_id() -> str:
     explicit = os.environ.get("DENDRITE_MACHINE_ID") or os.environ.get("RAW_ARCHIVE_MACHINE_ID") or ""
     if explicit:

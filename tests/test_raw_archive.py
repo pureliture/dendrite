@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -364,6 +365,70 @@ def test_drain_201_acks_and_sends_contract_headers(env, fake_ingress):
     report2 = drain(env, base_url)
     assert report2["status"] == "idle"
     assert len(state["requests"]) == 1
+
+
+def test_drain_sqlite_source_id_is_composite_per_session(env, fake_ingress):
+    from dendrite.raw_spool import composite_sqlite_source_id
+
+    base_url, state = fake_ingress
+    db_path = env["source_root"] / "state.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO messages VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, "sess-a-1111", "user", "alpha", 1.0),
+                (2, "sess-b-2222", "user", "beta", 2.0),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    locator_hash = sha256_hex(str(db_path.resolve()).encode("utf-8"))
+    for session_id in ("sess-a-1111", "sess-b-2222"):
+        request = build_capture_request(
+            provider="hermes",
+            source_path=str(db_path),
+            session_id=session_id,
+            machine_id="machine-1",
+            allowed_roots=[env["source_root"]],
+        )
+        env["spool"].enqueue(request)
+
+    report = drain(env, base_url)
+    assert report["status"] == "acked"
+    assert report["acked"] == 2
+    assert len(state["requests"]) == 2
+
+    expected = {}
+    for session_id in ("sess-a-1111", "sess-b-2222"):
+        session_hash = sha256_hex(f"hermes\0{session_id}".encode("utf-8"))
+        expected[session_hash] = composite_sqlite_source_id(locator_hash, session_hash)
+    seen_source_ids = set()
+    for req in state["requests"]:
+        headers = req["headers"]
+        assert headers["x-source-id"] == expected[headers["x-session-id"]]
+        assert headers["x-source-id"] != locator_hash
+        seen_source_ids.add(headers["x-source-id"])
+    assert seen_source_ids == set(expected.values())
+
+    # Same (store, session) is deterministic after ack: re-capture reuses it.
+    request = build_capture_request(
+        provider="hermes",
+        source_path=str(db_path),
+        session_id="sess-a-1111",
+        machine_id="machine-1",
+        allowed_roots=[env["source_root"]],
+    )
+    env["spool"].enqueue(request)
+    assert drain(env, base_url)["status"] == "acked"
+    assert state["requests"][-1]["headers"]["x-source-id"] == expected[
+        sha256_hex(b"hermes\0sess-a-1111")
+    ]
 
 
 @pytest.mark.parametrize("status", [401, 409, 503])
