@@ -204,6 +204,18 @@ def build_parser() -> ArgumentParser:
     raw_drain = subparsers.add_parser("raw-archive-drain", help="drain raw archive spool to POST /v1/raw-archive/enqueue")
     _add_drain_args(raw_drain)
 
+    raw_catchup = subparsers.add_parser("raw-archive-catchup", help="spool hermes sessions missing from the raw spool (hook safety net)")
+    raw_catchup.add_argument("--spool", required=True)
+    raw_catchup.add_argument("--hermes-home", default="", help="hermes home dir or a state.db file; defaults to HERMES_HOME or ~/.hermes")
+    raw_catchup.add_argument("--hermes-profile", action="append", default=[], help="limit to this profile; repeatable")
+    raw_catchup.add_argument("--machine-id", default="")
+    raw_catchup.add_argument("--credential-file", default="")
+    raw_catchup.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    raw_catchup.add_argument("--allowed-root", action="append", default=[])
+    raw_catchup.add_argument("--limit", type=int, default=500, help="max newly spooled sessions per run")
+    raw_catchup.add_argument("--dry-run", action="store_true", help="report only; spool nothing")
+    raw_catchup.add_argument("--non-fatal", action="store_true", help="return zero after reporting catch-up errors")
+
     raw_credential = subparsers.add_parser("raw-archive-credential", help="manage the per-machine raw archive ingress credential")
     _add_credential_args(raw_credential)
     credential_subparsers = raw_credential.add_subparsers(dest="raw_credential_command")

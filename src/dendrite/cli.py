@@ -19,7 +19,7 @@ from .source_catalog import resolve_source_ref, scan_source_catalog
 from .capture_spool import TranscriptCaptureSpool
 from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates, requeue_quarantine
 from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
-from .raw_cli import raw_capture_command, raw_credential_command, raw_drain_command, raw_quarantine_command
+from .raw_cli import raw_capture_command, raw_catchup_command, raw_credential_command, raw_drain_command, raw_quarantine_command
 from .transcript_ingest import IngressQueueClient
 
 
@@ -165,6 +165,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "raw-archive-capture":
         return raw_capture_command(args)
+
+    if args.command == "raw-archive-catchup":
+        return raw_catchup_command(args)
 
     if args.command == "raw-archive-drain":
         return raw_drain_command(args)
