@@ -92,10 +92,7 @@ def classify_project_scope(raw_path: str, *, home_dir: str = "") -> tuple[str, s
         return (SCOPE_UNSCOPED, UNSCOPED_PROJECT)
 
     # 4. repo — default.
-    name = _repo_name(parts)
-    if not name:
-        return (SCOPE_UNSCOPED, UNSCOPED_PROJECT)
-    return (SCOPE_REPO, name)
+    return (SCOPE_REPO, _repo_name(parts))
 
 
 def project_scope_kind_for_label(project: str) -> str:
