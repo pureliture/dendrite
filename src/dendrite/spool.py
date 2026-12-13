@@ -1,11 +1,69 @@
+"""Durable JSON file spool (NEW-05).
+
+Writes fsync the temp file *and* the containing directory after the
+atomic link/rename, so a committed entry survives power loss -- a
+file fsync alone does not persist the directory entry. Moves between
+subdirectories fsync both sides. On construction a conservative
+sweeper removes stale ``.*.tmp`` crash leftovers (see
+:meth:`JsonFileSpool.sweep_stale_temps`).
+"""
 from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 
 from .events import validate_event
+
+#: Default minimum age before a leftover temp file may be swept. One
+#: hour is far beyond any legitimate temp-file lifetime (write+rename
+#: is sub-second) yet bounds crash-leftover accumulation to a day-scale.
+DEFAULT_STALE_TEMP_MIN_AGE_SECONDS = 3600.0
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync; unsupported filesystems are tolerated."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Conservative liveness probe: any doubt means "alive"."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _temp_owner_pid(name: str) -> int | None:
+    """PID embedded in ``.{final}.{pid}.{uuid}.tmp``, else None (legacy)."""
+    if not (name.startswith(".") and name.endswith(".tmp")):
+        return None
+    stem = name[1:-4]
+    parts = stem.rsplit(".", 2)
+    if len(parts) == 3 and parts[1].isdigit():
+        try:
+            return int(parts[1])
+        except ValueError:  # pragma: no cover - isdigit guard
+            return None
+    return None
 
 
 class JsonFileSpool:
@@ -17,10 +75,17 @@ class JsonFileSpool:
         *,
         subdirs: tuple[str, ...] | None = None,
         root_label: str = "spool",
+        sweep_stale_temps: bool = True,
+        stale_temp_min_age_seconds: float = DEFAULT_STALE_TEMP_MIN_AGE_SECONDS,
     ):
         self.root = Path(root)
         self.subdirs = tuple(subdirs or self.DEFAULT_SUBDIRS)
         self.root_label = root_label
+        if stale_temp_min_age_seconds < 0:
+            raise ValueError("stale temp min age must be non-negative")
+        self._stale_temp_min_age_seconds = float(stale_temp_min_age_seconds)
+        #: Temp files removed by the most recent sweep (0 before any sweep).
+        self.last_sweep_removed = 0
         if self.root.is_symlink():
             raise ValueError(f"{self.root_label} root must not be a symlink")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -31,6 +96,15 @@ class JsonFileSpool:
                 raise ValueError(f"{self.root_label} subdirectory must not be a symlink: {name}")
             path.mkdir(mode=0o700, exist_ok=True)
             os.chmod(path, 0o700)
+        # Persist the directory entries just created, then clear crash
+        # leftovers from previous processes. Sweep failures (races with
+        # a concurrent writer) must never block spool construction.
+        _fsync_dir(self.root)
+        if sweep_stale_temps:
+            try:
+                self.sweep_stale_temps(min_age_seconds=self._stale_temp_min_age_seconds)
+            except OSError:
+                pass
 
     def write_json_once(
         self,
@@ -55,6 +129,7 @@ class JsonFileSpool:
                     return existing
                 raise
             os.chmod(final_path, 0o600)
+            _fsync_dir(final_path.parent)
             return final_path
         finally:
             temp_path.unlink(missing_ok=True)
@@ -72,6 +147,7 @@ class JsonFileSpool:
         try:
             os.replace(temp_path, final_path)
             os.chmod(final_path, 0o600)
+            _fsync_dir(final_path.parent)
         except Exception:
             try:
                 temp_path.unlink(missing_ok=True)
@@ -147,7 +223,75 @@ class JsonFileSpool:
         target = target_dir / source.name
         os.replace(source, target)
         os.chmod(target, 0o600)
+        _fsync_dir(target_dir)
+        if source.parent != target_dir:
+            _fsync_dir(source.parent)
         return target
+
+    def sweep_stale_temps(
+        self,
+        *,
+        min_age_seconds: float = DEFAULT_STALE_TEMP_MIN_AGE_SECONDS,
+        now: float | None = None,
+    ) -> int:
+        """Remove crash-leftover temp files; return how many were removed.
+
+        Conservative policy -- a file is unlinked only when *all* hold:
+
+        - it sits directly in a managed subdirectory, is a regular
+          non-symlink file, and matches the temp pattern
+          (``.*.tmp``) written by :meth:`_write_json_temp`;
+        - its mtime is older than ``min_age_seconds`` (default 1h);
+        - if the name embeds a writer PID, that PID is dead (a live
+          owner -- including this process -- is never swept, however
+          old the file looks);
+        - re-stat immediately before unlink shows the same
+          mtime/size as the scan, i.e. nobody is still writing it.
+
+        Anything ambiguous is kept. Non-temp files are never touched.
+        """
+        if min_age_seconds < 0:
+            raise ValueError("stale temp min age must be non-negative")
+        cutoff = (time.time() if now is None else now) - float(min_age_seconds)
+        removed = 0
+        for subdir in self.subdirs:
+            directory = self.root / subdir
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            swept_here = False
+            for candidate in entries:
+                name = candidate.name
+                if not (name.startswith(".") and name.endswith(".tmp")):
+                    continue
+                try:
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    scanned = candidate.stat()
+                except OSError:
+                    continue
+                if scanned.st_mtime > cutoff:
+                    continue
+                owner_pid = _temp_owner_pid(name)
+                if owner_pid is not None and _pid_alive(owner_pid):
+                    continue
+                try:
+                    current = candidate.stat()
+                except OSError:
+                    continue
+                if (current.st_mtime_ns, current.st_size) != (scanned.st_mtime_ns, scanned.st_size):
+                    continue
+                try:
+                    candidate.unlink()
+                except OSError:
+                    continue
+                removed += 1
+                swept_here = True
+            if swept_here:
+                _fsync_dir(directory)
+        self.last_sweep_removed = removed
+        return removed
 
     def depth_counts(self) -> dict[str, int]:
         return {name: len(self.files(name)) for name in self.subdirs}
@@ -224,3 +368,6 @@ class Spool:
 
     def depth_counts(self) -> dict[str, int]:
         return self._spool.depth_counts()
+
+    def sweep_stale_temps(self, *, min_age_seconds: float = DEFAULT_STALE_TEMP_MIN_AGE_SECONDS) -> int:
+        return self._spool.sweep_stale_temps(min_age_seconds=min_age_seconds)
