@@ -25,6 +25,7 @@ from .raw_source_adapters import FileRawSourceAdapter, raw_adapter_for
 from .raw_spool import (
     RawArchiveSpool,
     RawSourceRejected,
+    composite_sqlite_source_id,
     safe_error_token,
     sha256_hex,
     utc_now_iso,
@@ -399,6 +400,17 @@ def _process_one(
         if not session_header:
             raw_session = str(payload.get("session_id") or "")
             session_header = sha256_hex(f"{provider}\0{raw_session}".encode("utf-8")) if raw_session else ""
+        # SQLite stores are shared by many sessions: bind X-Session-Id
+        # (already the session hash) into X-Source-Id so the worker's
+        # intent/snapshot identity is per-session, not per-DB-file.
+        # Legacy spool entries without a session hash keep locator_hash.
+        source_id_header = locator_hash
+        if (
+            locator_hash
+            and session_header
+            and not isinstance(adapter, FileRawSourceAdapter)
+        ):
+            source_id_header = composite_sqlite_source_id(locator_hash, session_header)
         with open(temp_path, "rb") as stream:
             try:
                 status, error_token = ingress.enqueue_stream(
@@ -408,7 +420,7 @@ def _process_one(
                     provider=provider,
                     machine_id=str(payload.get("machine_id") or ""),
                     session_id_header=session_header,
-                    source_id=locator_hash,
+                    source_id=source_id_header,
                     observed_at=str(payload.get("observed_at") or utc_now_iso()),
                 )
             except RawArchiveUnreachable:
