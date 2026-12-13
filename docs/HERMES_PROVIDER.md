@@ -135,6 +135,63 @@ Hermes는 source contract가 아직 runtime-verified로 승격되지 않았으�
 출력에는 profile별 readiness aggregate와 command shape가 포함되지만 raw config, raw private path,
 raw session id는 포함하지 않는다.
 
+### 원본(raw) catch-up 안전망 (`raw-archive-catchup`)
+
+`on_session_end` hook이 놓친 hermes 세션은 원본 DB에서 지워지면 복구할 수 없다.
+Hermes 자체 prune(`hermes_state_maintenance.prune_sessions`, 자동 maintenance 포함)은
+기본적으로 90일 지난 종료 세션을 삭제한다. 그래서 주기적으로 profile DB를 열거해
+raw spool에 아직 없는 세션만 locator-only로 spool하는 catch-up을 둔다
+(설계 §5.3 "훅이 놓친 항목은 다음 세션 시작 catch-up 또는 다음 세션 종료 훅에서 복구").
+
+```bash
+# 먼저 spool할 항목 수만 확인 (아무것도 쓰지 않음)
+uv run python -m dendrite raw-archive-catchup \
+  --spool "$HOME/.local/state/dendrite/raw-archive-spool" \
+  --hermes-home "$HOME/.hermes" --dry-run
+
+# 실제 catch-up (기본 --limit 500: 한 번에 새로 spool하는 세션 수 상한)
+uv run python -m dendrite raw-archive-catchup \
+  --spool "$HOME/.local/state/dendrite/raw-archive-spool" \
+  --hermes-home "$HOME/.hermes"
+
+# 특정 profile만
+uv run python -m dendrite raw-archive-catchup \
+  --spool "$HOME/.local/state/dendrite/raw-archive-spool" \
+  --hermes-profile metis
+```
+
+- 열거는 read-only(`enumerate_hermes_sessions`), 본문은 읽지 않고 locator만 spool한다.
+  drain은 기존 `raw-archive-drain` 경로 그대로다.
+- **dedupe 범위**: pending/processing뿐 아니라 acked/quarantine에 있는 세션도
+  known으로 본다. `RawArchiveSpool.enqueue` 자체는 pending/processing만 dedupe하므로,
+  acked를 known으로 보지 않으면 주기 실행이 이미 전송된 세션을 끝없이 재spool한다.
+  주의: ack 이후 자란 세션은 catch-up이 재수집하지 않는다(세션 종료 hook이 1차 경로).
+  영구 실패(quarantine) 세션은 `raw-archive-quarantine requeue` 후 pending이 되어
+  known으로 잡힌다.
+- `--limit`(기본 500)를 넘으면 `truncated: true`를 보고하고 중단한다. 첫 실행은
+  과거 bulk와 겹칠 수 있으므로 dry-run으로 먼저 규모를 확인한다.
+- report는 profile별 카운트와 safe token만 낸다(원경로·raw session id·본문 미출력).
+  세션 하나가 거부돼도 전체 실행은 중단하지 않고 `rejected`로 센다.
+
+트리거 방법 (원문 수집 LaunchAgent 금지 결정에 따라):
+
+1. **다음 세션 시작 hook (권장)**: hermes `on_session_start` hook에 기존
+   `transcript-catchup`와 함께 아래를 건다(operator 수동 승인 후 live config 반영;
+   이 repo의 hook-plan은 아직 transcript lane만 계획하므로 raw argv를 직접 추가한다).
+
+   ```yaml
+   hooks:
+     on_session_start:
+       - matcher: ""
+         command: "dendrite raw-archive-catchup --spool <private-raw-spool> --non-fatal"
+         timeout: 30
+   ```
+
+2. **Paseo schedule/heartbeat**: 주기 agent prompt로 위 명령을 실행하게 한다.
+   무인 실행 시 `--non-fatal` 또는 report의 `status` 확인을 전제로 한다.
+3. **다음 세션 종료 hook 확장**: `dendrite-capture-dispatch`가 단일 payload만
+   전달하므로, dispatcher에 catch-up 단계를 붙이는 확장은 별도 작업으로 남긴다.
+
 ## 안전 경계 (반드시 지킨다)
 
 - Hermes DB는 **read-only/immutable**로만 연다. write/delete 금지, WAL checkpoint 유발 금지.

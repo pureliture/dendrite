@@ -19,6 +19,7 @@ from .cli_parser import (
     _add_requeue_args as _cli_add_requeue_args,
     _add_status_args as _cli_add_status_args,
 )
+from .hermes_profiles import discover_hermes_profile_stores, slug_hermes_profile
 from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
@@ -27,6 +28,7 @@ from .raw_spool import (
     build_capture_request,
     safe_error_token,
 )
+from .source_adapters.hermes import enumerate_hermes_sessions
 
 
 def _error_class(exc: Exception) -> str:
@@ -88,6 +90,132 @@ def raw_capture_command(args) -> int:
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
         print_json({"status": "error", "error_class": _error_class(exc)})
+        return 0 if non_fatal else 1
+
+
+RAW_CATCHUP_SCHEMA_VERSION = "dendrite_raw_archive_catchup_result.v1"
+DEFAULT_RAW_CATCHUP_LIMIT = 500
+# Every spool subdir counts as "known": enqueue() alone dedups only
+# pending/processing, so without acked/quarantine a periodic catch-up
+# would re-spool every already-drained session forever.
+_KNOWN_SPOOL_SUBDIRS = ("pending", "processing", "acked", "quarantine")
+
+
+def _known_capture_keys(spool: RawArchiveSpool) -> set[tuple[str, str, str]]:
+    keys: set[tuple[str, str, str]] = set()
+    for subdir in _KNOWN_SPOOL_SUBDIRS:
+        for path in spool.files(subdir):
+            try:
+                payload = spool.read_payload(path)
+            except (OSError, ValueError):
+                continue
+            keys.add(
+                (
+                    str(payload.get("provider") or ""),
+                    str(payload.get("session_id_hash") or ""),
+                    str(payload.get("source_locator_hash") or ""),
+                )
+            )
+    return keys
+
+
+def raw_catchup_command(args) -> int:
+    """Safety net for hook-missed hermes sessions (design §5.3).
+
+    Enumerates hermes profile stores read-only and spools locator-only
+    captures for sessions not already known to the raw spool. Per-session
+    rejections are counted, never abort the run. Output is counts and
+    safe tokens only: no paths, session ids, or bodies.
+    """
+    non_fatal = bool(getattr(args, "non_fatal", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    limit = int(getattr(args, "limit", DEFAULT_RAW_CATCHUP_LIMIT) or 0)
+    if limit < 0:
+        limit = 0
+    try:
+        spool = RawArchiveSpool(args.spool)
+        stores = discover_hermes_profile_stores(getattr(args, "hermes_home", "") or None)
+        requested = {
+            slug_hermes_profile(p) for p in (getattr(args, "hermes_profile", None) or [])
+        }
+        if requested:
+            stores = [s for s in stores if s.profile in requested]
+        machine_id = str(getattr(args, "machine_id", "") or "").strip()
+        if not machine_id:
+            machine_id = _credential_store(args).peek_machine_id()
+        allowed_roots = list(getattr(args, "allowed_root", None) or []) or None
+        known = _known_capture_keys(spool)
+        profiles: dict[str, dict] = {}
+        spooled = 0
+        truncated = False
+        for store in stores:
+            counts = {"found": 0, "spooled": 0, "deduplicated": 0, "rejected": 0}
+            profiles[store.profile] = counts
+            for session_id in enumerate_hermes_sessions(store.path):
+                counts["found"] += 1
+                try:
+                    request = build_capture_request(
+                        provider="hermes",
+                        source_path=str(store.path),
+                        session_id=session_id,
+                        machine_id=machine_id or None,
+                        allowed_roots=allowed_roots,
+                    )
+                except Exception as exc:  # noqa: BLE001 - per-session isolation
+                    counts["rejected"] += 1
+                    counts.setdefault("error_classes", []).append(_error_class(exc))
+                    continue
+                key = (
+                    request["provider"],
+                    request["session_id_hash"],
+                    request["source_locator_hash"],
+                )
+                if key in known:
+                    counts["deduplicated"] += 1
+                    continue
+                if spooled >= limit:
+                    truncated = True
+                    break
+                if dry_run:
+                    counts["spooled"] += 1
+                    spooled += 1
+                    known.add(key)
+                    continue
+                _, deduplicated = spool.enqueue(request)
+                known.add(key)
+                if deduplicated:
+                    counts["deduplicated"] += 1
+                else:
+                    counts["spooled"] += 1
+                    spooled += 1
+            if truncated:
+                break
+        for counts in profiles.values():
+            if "error_classes" in counts:
+                tally: dict[str, int] = {}
+                for token in counts.pop("error_classes"):
+                    tally[token] = tally.get(token, 0) + 1
+                counts["error_classes"] = tally
+        print_json(
+            {
+                "schema_version": RAW_CATCHUP_SCHEMA_VERSION,
+                "status": "ok",
+                "provider": "hermes",
+                "dry_run": dry_run,
+                "limit": limit,
+                "truncated": truncated,
+                "profiles": profiles,
+            }
+        )
+        return 0
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
+        print_json(
+            {
+                "schema_version": RAW_CATCHUP_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": _error_class(exc),
+            }
+        )
         return 0 if non_fatal else 1
 
 
@@ -226,6 +354,25 @@ def drain_main(argv: list[str] | None = None) -> int:
     return raw_drain_command(parser.parse_args(argv))
 
 
+def _add_catchup_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--spool", required=True)
+    parser.add_argument("--hermes-home", default="", help="hermes home dir or a state.db file; defaults to HERMES_HOME or ~/.hermes")
+    parser.add_argument("--hermes-profile", action="append", default=[], help="limit to this profile; repeatable")
+    parser.add_argument("--machine-id", default="")
+    parser.add_argument("--credential-file", default="")
+    parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
+    parser.add_argument("--allowed-root", action="append", default=[])
+    parser.add_argument("--limit", type=int, default=DEFAULT_RAW_CATCHUP_LIMIT, help="max newly spooled sessions per run")
+    parser.add_argument("--dry-run", action="store_true", help="report only; spool nothing")
+    parser.add_argument("--non-fatal", action="store_true", help="return zero after reporting catch-up errors")
+
+
+def catchup_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="raw-archive-catchup")
+    _add_catchup_args(parser)
+    return raw_catchup_command(parser.parse_args(argv))
+
+
 def _add_credential_args(parser: argparse.ArgumentParser) -> None:
     _cli_add_credential_args(parser)
 
@@ -266,10 +413,12 @@ def quarantine_main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "capture_main",
+    "catchup_main",
     "credential_main",
     "drain_main",
     "quarantine_main",
     "raw_capture_command",
+    "raw_catchup_command",
     "raw_credential_command",
     "raw_drain_command",
     "raw_quarantine_command",
