@@ -62,15 +62,6 @@ def _add_quarantine_args(parser: ArgumentParser) -> None:
     parser.add_argument("--spool", required=True)
 
 
-# Public aliases for reuse by the standalone raw entrypoints.
-add_raw_capture_args = _add_capture_args
-add_raw_drain_args = _add_drain_args
-add_raw_credential_args = _add_credential_args
-add_raw_status_args = _add_status_args
-add_raw_requeue_args = _add_requeue_args
-add_raw_quarantine_args = _add_quarantine_args
-
-
 def build_parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="dendrite",
