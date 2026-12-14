@@ -323,10 +323,6 @@ def entry_for(provider: str) -> ProviderEntry:
         raise ValueError("source_unproven") from None
 
 
-# Back-compat alias.
-provider_entry = entry_for
-
-
 def adapter_kind_for(provider: str) -> AdapterKind:
     """Return the adapter kind registered for ``provider``.
 
