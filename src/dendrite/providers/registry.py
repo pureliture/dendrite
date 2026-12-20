@@ -198,7 +198,11 @@ def _devin_allowed_roots() -> list[Path]:
 
 
 def _antigravity_allowed_roots() -> list[Path]:
-    return [Path.home() / ".gemini" / "antigravity"]
+    roots = [Path.home() / ".gemini" / "antigravity"]
+    configured = _antigravity_root()
+    if configured not in roots:
+        roots.append(configured)
+    return roots
 
 
 @dataclass(frozen=True)

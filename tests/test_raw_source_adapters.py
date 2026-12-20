@@ -335,11 +335,189 @@ def test_cli_live_opencode_payload_session_id_only(tmp_path, monkeypatch):
     assert request["session_id"] == "sess-a"
     assert request["source_path"] == str(db)
 
-def test_devin_raw_adapter_registered_and_reads_main_chain_only(tmp_path):
+
+def _capture_args(source_path="", allowed_root=None):
+    return SimpleNamespace(
+        stdin_json=True,
+        provider="",
+        session_id="",
+        source_path=source_path,
+        machine_id="machine-1",
+        allowed_root=[str(path) for path in (allowed_root or [])],
+    )
+
+
+def test_cli_antigravity_payload_uses_conversation_identity(tmp_path, monkeypatch):
+    source = tmp_path / "brain" / "conversation" / "transcript.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}\n", encoding="utf-8")
+    conversation_id = "ffeb1faf-78d2-4c12-803e-684d6148b1ec"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "antigravity",
+        "conversationId": conversation_id,
+        "transcriptPath": str(source),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[tmp_path / "brain"]))
+    assert request["provider"] == "antigravity"
+    assert request["session_id"] == conversation_id
+    assert request["source_path"] == str(source)
+
+
+def test_cli_gemini_payload_derives_identity_from_transcript_filename(tmp_path, monkeypatch):
+    source = tmp_path / "chats" / "session-2026-06-07T04-05-96373a3d.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "gemini",
+        "transcript_path": str(source),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[tmp_path / "chats"]))
+    assert request["session_id"] == "96373a3d"
+    assert request["source_path"] == str(source)
+
+
+def test_cli_stdin_source_path_alias_is_preserved(tmp_path, monkeypatch):
+    source = tmp_path / "sessions" / "transcript.jsonl"
+    source.parent.mkdir()
+    source.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "omp",
+        "session_id": "session-source-path-1",
+        "source_path": str(source),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[source.parent]))
+    assert request["source_path"] == str(source)
+
+
+def test_cli_opencode_payload_accepts_provider_locator_key(tmp_path, monkeypatch):
+    db = make_opencode_db(tmp_path / "store" / "opencode.db")
+    monkeypatch.delenv("OPENCODE_DB_PATH", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "opencode",
+        "session_id": "sess-a",
+        "opencode_db_path": str(db),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[db.parent]))
+    assert request["session_id"] == "sess-a"
+    assert request["source_path"] == str(db)
+
+
+def test_cli_opencode_default_store_path_preserves_raw_locator_contract(tmp_path, monkeypatch):
+    home = tmp_path / "opencode home"
+    db = make_opencode_db(home / "opencode.db")
+    monkeypatch.delenv("OPENCODE_DB_PATH", raising=False)
+    monkeypatch.setenv("OPENCODE_HOME", str(home))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "opencode",
+        "session_id": "sess-a",
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[home]))
+    assert request["source_path"] == str(db)
+
+
+def test_cli_hermes_payload_accepts_provider_locator_key(tmp_path, monkeypatch):
+    db = make_hermes_db(tmp_path / "profiles" / "metis" / "state.db")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "hermes",
+        "session_id": "sess-a",
+        "hermes_db_path": str(db),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[db.parent]))
+    assert request["session_id"] == "sess-a"
+    assert request["source_path"] == str(db)
+
+
+def test_cli_hermes_session_only_uses_named_profile_raw_fallback(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    make_hermes_db(home / "state.db")
+    named = make_hermes_db(home / "profiles" / "metis" / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "hermes",
+        "session_id": "sess-a",
+        "hermes_profile": "metis",
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[home]))
+    assert request["session_id"] == "sess-a"
+    assert request["source_path"] == str(named)
+
+
+def test_cli_omp_session_only_payload_resolves_session_file(tmp_path, monkeypatch):
+    session_id = "01JTESTABCDEFGH123456789"
+    sessions = tmp_path / "agent" / "sessions"
+    source = sessions / "project" / f"2026-11-08T00-26-37-718Z_{session_id}.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "omp",
+        "session_id": session_id,
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[sessions]))
+    assert request["session_id"] == session_id
+    assert request["source_path"] == str(source)
+
+
+def test_cli_explicit_missing_file_locator_is_spooled_for_later_retry(tmp_path, monkeypatch):
+    missing = tmp_path / "sessions" / "missing.jsonl"
+    missing.parent.mkdir()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "omp",
+        "session_id": "session-retry-12345",
+        "transcript_path": str(missing),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[tmp_path / "sessions"]))
+    assert request["source_path"] == str(missing)
+
+
+def test_cli_devin_ignores_stdin_locator_and_uses_synthetic_trusted_store(tmp_path, monkeypatch):
+    home = tmp_path / "devin-home"
+    trusted = make_devin_db(home / "cli" / "sessions.db")
+    alternate = make_devin_db(tmp_path / "alternate" / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "devin",
+        "session_id": "sess-a",
+        "transcript_path": str(alternate),
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[home]))
+    assert request["source_path"] == str(trusted)
+
+
+def test_cli_devin_missing_trusted_store_is_spooled_for_later_retry(tmp_path, monkeypatch):
+    home = tmp_path / "devin-home"
+    trusted = home / "cli" / "sessions.db"
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "provider": "devin",
+        "session_id": "sess-a",
+    })))
+    request = _capture_payload_from_args(_capture_args(allowed_root=[home]))
+    assert request["source_path"] == str(trusted)
+
+
+def test_cli_devin_exact_trusted_source_arg_is_accepted_and_alternate_rejected(tmp_path, monkeypatch):
+    home = tmp_path / "devin-home"
+    trusted = make_devin_db(home / "cli" / "sessions.db")
+    alternate = make_devin_db(tmp_path / "alternate" / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"provider": "devin", "session_id": "sess-a"})))
+
+    request = _capture_payload_from_args(_capture_args(source_path=str(trusted), allowed_root=[home]))
+    assert request["source_path"] == str(trusted)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"provider": "devin", "session_id": "sess-a"})))
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        _capture_payload_from_args(_capture_args(source_path=str(alternate), allowed_root=[home]))
+
+
+def test_devin_raw_adapter_registered_and_reads_main_chain_only(tmp_path, monkeypatch):
     from dendrite.raw_source_adapters import DevinSqliteRawSourceAdapter
     from dendrite.source_adapters.devin import read_devin_session_text
 
     db = make_devin_db(tmp_path / "devin" / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(tmp_path / "devin"))
     adapter = raw_adapter_for("devin")
     assert isinstance(adapter, DevinSqliteRawSourceAdapter)
     assert "devin" in raw_supported_names()
@@ -361,6 +539,17 @@ def test_devin_raw_adapter_registered_and_reads_main_chain_only(tmp_path):
     with pytest.raises(ValueError):
         adapter.read_raw_bytes(
             {"provider": "devin", "source_path": str(db), "session_id": "sess-null"}
+        )
+
+
+def test_devin_raw_adapter_rejects_non_trusted_store(tmp_path, monkeypatch):
+    home = tmp_path / "devin-home"
+    make_devin_db(home / "cli" / "sessions.db")
+    alternate = make_devin_db(tmp_path / "alternate" / "cli" / "sessions.db")
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(home))
+    with pytest.raises(ValueError, match="source_policy_blocked"):
+        raw_adapter_for("devin").read_raw_bytes(
+            {"provider": "devin", "source_path": str(alternate), "session_id": "sess-a"}
         )
 
 

@@ -1,6 +1,7 @@
 """Devin SQLite raw adapter: main-chain nodes as deterministic JSONL."""
 from __future__ import annotations
 
+from ..providers.locators import validate_trusted_devin_store_path
 from ..source_adapters.devin import read_devin_session_rows
 from .base import RawSourceAdapter, locator_path, locator_session_id
 from .common import normalize_json_maybe, serialize_jsonl_records
@@ -22,7 +23,7 @@ class DevinSqliteRawSourceAdapter(RawSourceAdapter):
     """
 
     def read_raw_bytes(self, locator: dict) -> bytes:
-        path = locator_path(locator)
+        path = validate_trusted_devin_store_path(locator_path(locator))
         session_id = locator_session_id(locator)
         rows = read_devin_session_rows(path, session_id)
         records: list[dict] = [
