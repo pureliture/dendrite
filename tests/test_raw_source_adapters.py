@@ -512,6 +512,51 @@ def test_cli_devin_exact_trusted_source_arg_is_accepted_and_alternate_rejected(t
         _capture_payload_from_args(_capture_args(source_path=str(alternate), allowed_root=[home]))
 
 
+def test_devin_capture_and_drain_succeed_through_trusted_anchor_parent_alias(tmp_path, monkeypatch):
+    real_parent = tmp_path / "real"
+    trusted_home = real_parent / "devin-home"
+    make_devin_db(trusted_home / "cli" / "sessions.db")
+    alias_parent = tmp_path / "alias"
+    alias_parent.symlink_to(real_parent, target_is_directory=True)
+    aliased_home = alias_parent / "devin-home"
+    aliased_db = aliased_home / "cli" / "sessions.db"
+    assert str(aliased_db) != str(aliased_db.resolve())
+
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(aliased_home))
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(json.dumps({"provider": "devin", "session_id": "sess-a"})),
+    )
+    request = _capture_payload_from_args(_capture_args())
+    assert request["source_path"] == str(aliased_db)
+    assert request["source_locator_hash"] == hashlib.sha256(
+        str(aliased_db.resolve()).encode("utf-8")
+    ).hexdigest()
+
+    spool = RawArchiveSpool(tmp_path / "spool")
+    spool.enqueue(request)
+    client = StubClient()
+    report = drain_raw_archive_spool_once(
+        spool=spool,
+        client=client,
+        credential_store=credential(tmp_path),
+    )
+
+    assert report["status"] == "acked"
+    assert report["acked"] == 1
+    assert len(client.calls) == 1
+    rows = parse_jsonl(client.calls[0]["body"])
+    assert rows[0] == {
+        "provider": "devin",
+        "schema": "dendrite_raw_devin_session.v1",
+        "session_id": "sess-a",
+    }
+    assert [row["node_id"] for row in rows[1:]] == [0, 1]
+    assert rows[1]["chat_message"]["content"] == SECRET
+    assert spool.depth_counts()["acked"] == 1
+
+
 def test_devin_raw_adapter_registered_and_reads_main_chain_only(tmp_path, monkeypatch):
     from dendrite.raw_source_adapters import DevinSqliteRawSourceAdapter
     from dendrite.source_adapters.devin import read_devin_session_text
