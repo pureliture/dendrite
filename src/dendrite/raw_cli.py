@@ -20,10 +20,17 @@ from .cli_parser import (
     _add_status_args as _cli_add_status_args,
 )
 from .hermes_profiles import discover_hermes_profile_stores, slug_hermes_profile
+from .providers.locators import (
+    explicit_provider_session_locator,
+    provider_session_id,
+    resolve_devin_session_locator,
+    trusted_devin_session_db_path,
+    validate_trusted_devin_store_path,
+)
+from .providers.normalize import resolve_provider_source_locator
 from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
-    RAW_SOURCE_ID_ALIASES,
     RawArchiveSpool,
     build_capture_request,
     safe_error_token,
@@ -35,6 +42,33 @@ def _error_class(exc: Exception) -> str:
     return safe_error_token(str(exc), "capture_failed")
 
 
+def _stdin_session_id(provider: str, fields: dict) -> str:
+    generic = str(fields.get("session_id") or fields.get("sessionId") or fields.get("sessionID") or "")
+    return generic or provider_session_id(provider, fields)
+
+
+def _devin_raw_source_path(explicit_source_path: str) -> str:
+    trusted = trusted_devin_session_db_path()
+    if explicit_source_path:
+        validate_trusted_devin_store_path(Path(explicit_source_path).expanduser())
+    return resolve_devin_session_locator() or str(trusted)
+
+
+def _payload_source_path(provider: str, fields: dict) -> str:
+    if provider == "devin":
+        return ""
+    direct = fields.get("source_path")
+    if isinstance(direct, str) and direct:
+        return direct
+    explicit = explicit_provider_session_locator(provider, fields)
+    if explicit:
+        return explicit
+    if provider == "hermes":
+        # Keep the raw SQLite fallback's profile-aware store selection.
+        return ""
+    return resolve_provider_source_locator(provider, fields)
+
+
 def _capture_payload_from_args(args) -> dict:
     fields: dict = {}
     if getattr(args, "stdin_json", False):
@@ -42,16 +76,12 @@ def _capture_payload_from_args(args) -> dict:
         if not isinstance(fields, dict):
             raise ValueError("invalid_capture_request")
     provider = getattr(args, "provider", "") or str(fields.get("provider") or "")
-    session_id = getattr(args, "session_id", "") or str(
-        fields.get("session_id") or fields.get("sessionId") or fields.get("sessionID") or ""
-    )
+    session_id = getattr(args, "session_id", "") or _stdin_session_id(provider, fields)
     source_path = getattr(args, "source_path", "") or ""
-    if not source_path:
-        for key in RAW_SOURCE_ID_ALIASES:
-            value = fields.get(key)
-            if isinstance(value, str) and value:
-                source_path = value
-                break
+    if provider == "devin":
+        source_path = _devin_raw_source_path(source_path)
+    elif not source_path:
+        source_path = _payload_source_path(provider, fields)
     machine_id = str(getattr(args, "machine_id", "") or "").strip()
     if not machine_id:
         machine_id = str(fields.get("machine_id") or "").strip()

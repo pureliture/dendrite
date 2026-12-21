@@ -27,6 +27,7 @@ from .project_scope import (
     project_scope_kind_for_label,
 )
 from .locators import (
+    explicit_provider_session_locator,
     provider_session_id,
     resolve_devin_session_locator,
     resolve_grok_session_locator,
@@ -512,39 +513,32 @@ def normalize_provider_capture_request(
     }
 
 
-def extract_source_locator(provider: str, payload: dict) -> str:
+def resolve_provider_source_locator(provider: str, payload: dict) -> str:
     if provider in SOURCE_UNPROVEN_PROVIDERS:
         return ""
     if provider == "devin":
-        locator = resolve_devin_session_locator()
-        if locator:
-            validate_locator_value(locator)
-            return locator
-        return ""
+        return resolve_devin_session_locator()
     if provider in {"hermes", "grok", "opencode", "omp"}:
         if provider == "hermes":
-            locator = resolve_hermes_session_locator(payload)
-        elif provider == "opencode":
-            locator = resolve_opencode_session_locator(payload)
-        elif provider == "omp":
-            locator = resolve_omp_session_locator(payload)
-        else:
-            locator = resolve_grok_session_locator(payload)
-        if locator:
-            validate_locator_value(locator)
-            return locator
-        return ""
-    for key in ("transcript_path", "transcriptPath", "source_locator", "runtime_handle"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            validate_locator_value(value)
-            return value
+            return resolve_hermes_session_locator(payload)
+        if provider == "opencode":
+            return resolve_opencode_session_locator(payload)
+        if provider == "omp":
+            return resolve_omp_session_locator(payload)
+        return resolve_grok_session_locator(payload)
+    explicit = explicit_provider_session_locator(provider, payload)
+    if explicit:
+        return explicit
     if provider == "codex":
-        locator = resolve_codex_session_locator(payload)
-        if locator:
-            validate_locator_value(locator)
-            return locator
+        return resolve_codex_session_locator(payload)
     return ""
+
+
+def extract_source_locator(provider: str, payload: dict) -> str:
+    locator = resolve_provider_source_locator(provider, payload)
+    if locator:
+        validate_locator_value(locator)
+    return locator
 
 
 def source_locator_version_hash(locator: str) -> str:

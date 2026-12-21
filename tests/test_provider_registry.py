@@ -141,6 +141,14 @@ def test_default_allowed_roots_from_registry(tmp_path, monkeypatch):
     assert default_allowed_roots("hermes") == [hermes_home]
 
 
+def test_antigravity_allowed_roots_include_configured_brain_and_default(tmp_path, monkeypatch):
+    custom_brain = tmp_path / "custom-antigravity-brain"
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(custom_brain))
+    roots = default_allowed_roots("antigravity")
+    assert custom_brain in roots
+    assert any(str(root).endswith(".gemini/antigravity") for root in roots)
+
+
 def test_resolve_default_raw_source_path_uses_raw_store_kind(tmp_path, monkeypatch):
     # Non-sqlite providers never fabricate a store path.
     assert resolve_default_raw_source_path("claude") == ""

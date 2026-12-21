@@ -382,7 +382,8 @@ def _process_one(
                     "session_id": str(
                         payload.get("session_id") or payload.get("sessionId") or payload.get("sessionID") or ""
                     ),
-                    "source_path": resolved,
+                    "source_path": Path(source_path) if provider == "devin" else resolved,
+                    **({"resolved_source_path": resolved} if provider == "devin" else {}),
                 }
             )
         except ValueError:

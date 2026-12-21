@@ -9,6 +9,26 @@ import os
 from pathlib import Path
 
 
+GENERIC_SESSION_LOCATOR_KEYS = ("transcript_path", "transcriptPath", "source_locator", "runtime_handle")
+_PROVIDER_SESSION_LOCATOR_KEYS = {
+    "hermes": ("hermes_db_path", "state_db_path", "session_db_path", *GENERIC_SESSION_LOCATOR_KEYS),
+    "opencode": ("opencode_db_path", "state_db_path", "session_db_path", *GENERIC_SESSION_LOCATOR_KEYS),
+    "omp": ("omp_state_db_path", "state_db_path", "session_db_path", *GENERIC_SESSION_LOCATOR_KEYS),
+}
+
+
+def explicit_provider_session_locator(provider: str, payload: dict) -> str:
+    """Return the first explicit locator key value without reading or validating existence."""
+    if provider == "devin":
+        return ""
+    keys = _PROVIDER_SESSION_LOCATOR_KEYS.get(provider, GENERIC_SESSION_LOCATOR_KEYS)
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _existing_non_symlink_store(candidate: Path) -> str:
     """Return the store path only if it is a real file (not a symlink); else ""."""
     if candidate.is_file() and not candidate.is_symlink():
@@ -81,13 +101,9 @@ def resolve_hermes_session_locator(payload: dict) -> str:
         state_db_for_profile,
     )
 
-    for key in (
-        "hermes_db_path", "state_db_path", "session_db_path",
-        "transcript_path", "transcriptPath", "source_locator", "runtime_handle",
-    ):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return _existing_non_symlink_store(Path(value))
+    explicit = explicit_provider_session_locator("hermes", payload)
+    if explicit:
+        return _existing_non_symlink_store(Path(explicit))
     hermes_home = os.environ.get("HERMES_HOME")
     requested = _requested_hermes_profile(payload)
     if hermes_home:
@@ -120,13 +136,9 @@ def _default_opencode_db_path() -> Path:
 
 
 def resolve_opencode_session_locator(payload: dict) -> str:
-    for key in (
-        "opencode_db_path", "state_db_path", "session_db_path",
-        "transcript_path", "transcriptPath", "source_locator", "runtime_handle",
-    ):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return _existing_non_symlink_store(Path(value).expanduser())
+    explicit = explicit_provider_session_locator("opencode", payload)
+    if explicit:
+        return _existing_non_symlink_store(Path(explicit).expanduser())
     return _existing_non_symlink_store(_default_opencode_db_path())
 
 
@@ -167,13 +179,9 @@ def _iter_omp_session_candidates(sessions_dir: Path, session_id: str):
 
 
 def resolve_omp_session_locator(payload: dict) -> str:
-    for key in (
-        "omp_state_db_path", "state_db_path", "session_db_path",
-        "transcript_path", "transcriptPath", "source_locator", "runtime_handle",
-    ):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return _existing_non_symlink_store(Path(value).expanduser())
+    explicit = explicit_provider_session_locator("omp", payload)
+    if explicit:
+        return _existing_non_symlink_store(Path(explicit).expanduser())
     session_id = omp_session_id(payload)
     sessions_dir = default_omp_sessions_dir()
     if not session_id or not sessions_dir.is_dir() or sessions_dir.is_symlink():
