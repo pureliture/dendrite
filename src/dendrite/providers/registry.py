@@ -105,11 +105,13 @@ def _codex_root() -> Path:
 
 
 def _claude_root() -> Path:
-    return Path.home() / ".claude" / "projects"
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
+    return base / "projects"
 
 
 def _gemini_root() -> Path:
-    return Path.home() / ".gemini"
+    return Path(os.environ.get("GEMINI_HOME") or Path.home() / ".gemini").expanduser()
 
 
 def _antigravity_root() -> Path:

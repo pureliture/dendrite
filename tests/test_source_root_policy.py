@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from dendrite.migrate_roots import default_source_roots
 from dendrite.migrate_runner import parse_source_root_overrides
 from dendrite.providers.normalize import normalize_provider_capture_request
 from dendrite.source_adapters.hermes import HermesSqliteSourceAdapter
@@ -227,3 +228,19 @@ def test_source_root_override_accepts_subdirectory_of_default_root(isolated_prov
     root = isolated_provider_roots / ".claude/projects/extra"
 
     assert parse_source_root_overrides([f"claude={root}"])["claude"] == root
+
+
+def test_claude_migration_default_tracks_config_dir(isolated_provider_roots, monkeypatch):
+    custom_root = isolated_provider_roots / "custom-claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_root))
+
+    assert default_source_roots()["claude"] == custom_root / "projects"
+    assert parse_source_root_overrides([])["claude"] == custom_root / "projects"
+
+
+def test_gemini_migration_default_tracks_gemini_home(isolated_provider_roots, monkeypatch):
+    custom_root = isolated_provider_roots / "custom-gemini"
+    monkeypatch.setenv("GEMINI_HOME", str(custom_root))
+
+    assert default_source_roots()["gemini"] == custom_root
+    assert parse_source_root_overrides([])["gemini"] == custom_root
