@@ -4,14 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from dendrite.agy_headless_capture import run_headless_capture
-
-
-@pytest.fixture(autouse=True)
-def _trusted_antigravity_root(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(tmp_path / "brain"))
 
 
 def _write_antigravity_transcript(brain: Path, session_id: str) -> Path:
@@ -21,8 +14,13 @@ def _write_antigravity_transcript(brain: Path, session_id: str) -> Path:
     return transcript
 
 
-def test_headless_capture_spools_antigravity_locator_without_raw_transcript(tmp_path, capsys) -> None:
-    brain = tmp_path / "brain"
+def test_headless_capture_spools_antigravity_locator_without_raw_transcript(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ANTIGRAVITY_BRAIN_ROOT", raising=False)
+    monkeypatch.delenv("AK_BRAIN", raising=False)
+    brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
     spool = tmp_path / "spool"
     launch_dir = tmp_path / "Projects" / "example-project"
     launch_dir.mkdir(parents=True)
@@ -54,8 +52,11 @@ def test_headless_capture_spools_antigravity_locator_without_raw_transcript(tmp_
     assert stored["public_summary"]["project"] == "example-project"
 
 
-def test_headless_capture_uses_newest_existing_session_when_no_new_session(tmp_path, capsys) -> None:
+def test_headless_capture_uses_newest_existing_session_when_no_new_session(
+    tmp_path, monkeypatch, capsys
+) -> None:
     brain = tmp_path / "brain"
+    monkeypatch.setenv("AK_BRAIN", str(brain))
     spool = tmp_path / "spool"
     launch_dir = tmp_path / "workspace"
     launch_dir.mkdir()
@@ -120,6 +121,7 @@ def test_headless_capture_returns_agy_rc_when_transcript_is_missing(tmp_path, ca
 
 def test_headless_capture_triggers_detached_drain_only_when_ingress_env_set(tmp_path, monkeypatch, capsys) -> None:
     brain = tmp_path / "brain"
+    monkeypatch.setenv("AK_BRAIN", str(brain))
     spool = tmp_path / "spool"
     launch_dir = tmp_path / "Projects" / "example-project"
     launch_dir.mkdir(parents=True)

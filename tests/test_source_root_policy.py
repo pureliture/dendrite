@@ -23,6 +23,7 @@ _ROOT_ENV_VARS = (
     "PI_CODING_AGENT_DIR",
     "DEVIN_SESSIONS_DIR",
     "XDG_DATA_HOME",
+    "AK_BRAIN",
 )
 
 
@@ -120,6 +121,23 @@ def test_provider_explicit_outside_locator_is_blocked(
 
     with pytest.raises(ValueError, match="source_policy_blocked"):
         normalize_provider_capture_request(provider, payload, project="dendrite")
+
+
+def test_antigravity_cli_default_brain_is_trusted(isolated_provider_roots):
+    transcript = (
+        isolated_provider_roots
+        / ".gemini/antigravity-cli/brain/session-fixture-0001/.system_generated/logs/transcript.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("fixture", encoding="utf-8")
+
+    request = normalize_provider_capture_request(
+        "antigravity",
+        {"conversationId": "session-fixture-0001", "transcriptPath": str(transcript)},
+        project="dendrite",
+    )
+
+    assert request["source_locator"]["runtime_handle"] == str(transcript)
 
 
 def test_jsonl_adapter_revalidates_locator_and_reads_inside_root(isolated_provider_roots):
