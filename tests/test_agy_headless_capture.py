@@ -4,7 +4,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from dendrite.agy_headless_capture import run_headless_capture
+
+
+@pytest.fixture(autouse=True)
+def _trusted_antigravity_root(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(tmp_path / "brain"))
 
 
 def _write_antigravity_transcript(brain: Path, session_id: str) -> Path:

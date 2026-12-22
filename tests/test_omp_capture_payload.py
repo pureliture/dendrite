@@ -41,6 +41,11 @@ SESSION_CONTENT = "hello from omp session alpha"
 OTHER_CONTENT = "this tool result should not ship"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_omp_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+
 def _omp_session_payload(path: str) -> dict:
     return {
         "hook_event_name": "agent_end",
@@ -146,7 +151,7 @@ def test_cli_accepts_omp_provider(capsys):
 
 
 def test_omp_capture_is_locator_only(tmp_path):
-    db = tmp_path / "session.jsonl"
+    db = tmp_path / "sessions/session.jsonl"
     _write_omp_session(db)
     request = normalize_provider_capture_request(
         "omp", _omp_session_payload(str(db)), project=PROJECT
@@ -169,7 +174,7 @@ def test_omp_capture_absent_file_yields_no_locator(tmp_path):
 
 
 def test_omp_drain_extracts_only_user_assistant_text(tmp_path):
-    db = tmp_path / "session.jsonl"
+    db = tmp_path / "sessions/session.jsonl"
     _write_omp_session(db)
     request = normalize_provider_capture_request(
         "omp", _omp_session_payload(str(db)), project=PROJECT
@@ -312,7 +317,7 @@ def test_cli_capture_with_unresolvable_source_is_dropped_not_spooled(tmp_path, m
 
 def test_cli_capture_with_valid_source_still_spools(tmp_path, monkeypatch, capsys):
     spool = tmp_path / "capture-spool"
-    target = tmp_path / "session.jsonl"
+    target = tmp_path / "sessions/session.jsonl"
     _write_omp_session(target)
     payload = _omp_session_payload(str(target))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
@@ -369,7 +374,7 @@ def _normalize_omp(path: str, project: str = "omp") -> dict:
 
 
 def test_omp_header_cwd_beats_provider_self_fallback(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session_with_cwd(target, "/Users/example/Projects/dendrite")
     req = _normalize_omp(str(target))
     assert req["project"] == "dendrite"
@@ -377,7 +382,7 @@ def test_omp_header_cwd_beats_provider_self_fallback(tmp_path):
 
 
 def test_omp_header_cwd_worktree_derives_provenance(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session_with_cwd(target, "/Users/example/Projects/dendrite/.worktrees/feat-x")
     req = _normalize_omp(str(target))
     assert req["project"] == "dendrite"
@@ -386,7 +391,7 @@ def test_omp_header_cwd_worktree_derives_provenance(tmp_path):
 
 def test_omp_header_container_cwd_classifies_multi_repo(tmp_path):
     """Multi-repo container cwds classify cross-project instead of self-labeling."""
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     for generic in ("/Users/example/Projects", "/Users/example/Projects/workspace"):
         _write_omp_session_with_cwd(target, generic)
         req = normalize_provider_capture_request(
@@ -398,7 +403,7 @@ def test_omp_header_container_cwd_classifies_multi_repo(tmp_path):
 
 
 def test_omp_header_unscoped_cwd_fails_closed_to_unscoped(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session_with_cwd(target, "/tmp")
     req = normalize_provider_capture_request(
         "omp", {**_omp_session_payload(str(target)), "workspacePaths": []}, project="omp"
@@ -452,7 +457,7 @@ def test_omp_header_missing_or_malformed_fail_closed(tmp_path):
 
 
 def test_omp_payload_workspace_still_wins_over_metadata(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session_with_cwd(target, "/Users/example/Projects/from-metadata")
     payload = _omp_session_payload(str(target))
     payload["workspacePaths"] = ["/Users/example/Projects/from-payload"]

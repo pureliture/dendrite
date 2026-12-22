@@ -324,9 +324,12 @@ def test_drain_teardown_race_follow_up_pass_drains_late_arrival(tmp_path: Path, 
     from dendrite.providers.normalize import normalize_provider_capture_request
     from dendrite.transcript_drain import drain_transcript_spool_once
 
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
     spool = TranscriptCaptureSpool(tmp_path / "spool")
-    src1 = tmp_path / "s1.jsonl"
-    src2 = tmp_path / "s2.jsonl"
+    src1 = sessions / "s1.jsonl"
+    src2 = sessions / "s2.jsonl"
     src1.write_text('{"role":"user","content":"one"}\n', encoding="utf-8")
     src2.write_text('{"role":"user","content":"two"}\n', encoding="utf-8")
     req1 = normalize_provider_capture_request(

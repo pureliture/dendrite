@@ -53,7 +53,7 @@ def _write_zst(path: Path, text: str = PLAIN_TEXT) -> Path:
 
 
 def _request(path: Path) -> dict:
-    return {"source_locator": {"runtime_handle": str(path)}}
+    return {"provider": "codex", "source_locator": {"runtime_handle": str(path)}}
 
 
 # --- enumeration --------------------------------------------------------------
@@ -88,8 +88,9 @@ def test_enumerate_skips_symlinked_zst(tmp_path):
     assert enumerate_sessions(root) == [real]
 
 
-def test_migrate_dry_run_counts_deduped_zst_sessions(tmp_path):
-    root = tmp_path / "codex"
+def test_migrate_dry_run_counts_deduped_zst_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    root = tmp_path / "sessions"
     _write_plain(root / "rollout-a.jsonl")
     _write_zst(root / "rollout-a.jsonl.zst")
     _write_zst(root / "rollout-b.jsonl.zst")
@@ -108,8 +109,9 @@ def test_migrate_dry_run_counts_deduped_zst_sessions(tmp_path):
 # --- redacted adapter ---------------------------------------------------------
 
 
-def test_jsonl_adapter_reads_zst_through_existing_redaction(tmp_path):
-    zst = _write_zst(tmp_path / "rollout-a.jsonl.zst")
+def test_jsonl_adapter_reads_zst_through_existing_redaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    zst = _write_zst(tmp_path / "sessions/rollout-a.jsonl.zst")
 
     redacted = JsonlSourceAdapter().read_redacted_transcript(_request(zst))
 
@@ -117,10 +119,11 @@ def test_jsonl_adapter_reads_zst_through_existing_redaction(tmp_path):
     assert "hello zst" in redacted
 
 
-def test_jsonl_adapter_redacts_secrets_inside_zst(tmp_path):
+def test_jsonl_adapter_redacts_secrets_inside_zst(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     secret = "sk-" + "a" * 32
     text = json.dumps({"type": "user", "message": {"content": f"key {secret}"}}) + "\n"
-    zst = _write_zst(tmp_path / "rollout-a.jsonl.zst", text)
+    zst = _write_zst(tmp_path / "sessions/rollout-a.jsonl.zst", text)
 
     redacted = JsonlSourceAdapter().read_redacted_transcript(_request(zst))
 
@@ -128,8 +131,10 @@ def test_jsonl_adapter_redacts_secrets_inside_zst(tmp_path):
     assert "key" in redacted
 
 
-def test_jsonl_adapter_corrupt_zst_is_source_unreadable(tmp_path):
-    bad = tmp_path / "rollout-bad.jsonl.zst"
+def test_jsonl_adapter_corrupt_zst_is_source_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    bad = tmp_path / "sessions/rollout-bad.jsonl.zst"
+    bad.parent.mkdir()
     bad.write_bytes(b"not a zstd frame")
 
     with pytest.raises(ValueError, match="source_unreadable"):

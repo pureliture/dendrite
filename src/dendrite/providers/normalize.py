@@ -37,6 +37,7 @@ from .locators import (
     resolve_codex_session_locator,
 )
 from .registry import supported_names
+from ..source_policy import validate_trusted_source_locator
 
 CAPTURE_SCHEMA_VERSION = "agent_knowledge_capture_request.v1"
 MAX_LOCATOR_CHARS = 4096
@@ -538,6 +539,8 @@ def extract_source_locator(provider: str, payload: dict) -> str:
     locator = resolve_provider_source_locator(provider, payload)
     if locator:
         validate_locator_value(locator)
+        if provider != "devin":
+            validate_trusted_source_locator(provider, locator)
     return locator
 
 

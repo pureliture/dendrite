@@ -16,6 +16,14 @@ from dendrite.providers.project_scope import (
 
 HOME = "/Users/example"
 
+@pytest.fixture(autouse=True)
+def _trusted_scope_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENCODE_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
 EDGE_CASES = [
     ("/Volumes/AI-SSD/relocated/projects-full/neurons", ("repo", "neurons")),
     ("/Volumes/AI-SSD/relocated/projects-full/neurons/.worktrees/fix-1", ("repo", "neurons")),
@@ -81,7 +89,7 @@ def _write_omp_session(path: Path, cwd: str) -> None:
 
 def test_omp_metadata_hermes_profile_cwd_classifies_agent_ops(tmp_path):
     """The 747-class problem: omp sessions running inside agent profiles."""
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session(target, f"{HOME}/.hermes/profiles/atlas")
     req = normalize_provider_capture_request("omp", _omp_payload(str(target)), project="omp")
     assert req["project"] == "ops-atlas"
@@ -91,7 +99,7 @@ def test_omp_metadata_hermes_profile_cwd_classifies_agent_ops(tmp_path):
 
 def test_omp_metadata_container_cwd_classifies_multi_repo(tmp_path):
     """The 352-class problem: omp sessions launched at the container root."""
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session(target, "/Volumes/AI-SSD/relocated/projects-full")
     req = normalize_provider_capture_request("omp", _omp_payload(str(target)), project="omp")
     assert req["project"] == "cross-project"
@@ -99,7 +107,7 @@ def test_omp_metadata_container_cwd_classifies_multi_repo(tmp_path):
 
 
 def test_omp_metadata_repo_cwd_stays_repo(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session(target, "/Volumes/AI-SSD/relocated/projects-full/dendrite")
     req = normalize_provider_capture_request("omp", _omp_payload(str(target)), project="omp")
     assert req["project"] == "dendrite"
@@ -108,7 +116,7 @@ def test_omp_metadata_repo_cwd_stays_repo(tmp_path):
 
 def test_omp_self_label_fallback_becomes_unscoped(tmp_path):
     """Provider self-label cli_fallback collapses to unscoped, never 'omp'."""
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session(target, "")  # empty cwd -> metadata fail-closed
     req = normalize_provider_capture_request("omp", _omp_payload(str(target)), project="omp")
     assert req["project"] == "unscoped"
@@ -135,7 +143,7 @@ def test_opencode_metadata_hermes_profile_directory_classifies_agent_ops(tmp_pat
 
 
 def test_payload_workspace_container_classifies_multi_repo(tmp_path):
-    target = tmp_path / "s.jsonl"
+    target = tmp_path / "sessions/s.jsonl"
     _write_omp_session(target, "/whatever")
     payload = {**_omp_payload(str(target)), "workspacePaths": ["/Users/example/Projects"]}
     req = normalize_provider_capture_request("omp", payload, project="omp")
@@ -160,7 +168,7 @@ def test_claude_payload_worktree_path_stays_repo_derived(tmp_path):
 
 
 def test_codex_path_like_fallback_classifies_repo(tmp_path):
-    rollout = tmp_path / "rollout.jsonl"
+    rollout = tmp_path / "sessions/rollout.jsonl"
     rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": "cx-scope"}}) + "\n")
     payload = {"hook_event_name": "Stop", "transcript_path": str(rollout), "session_id": "cx-scope"}
     req = normalize_provider_capture_request(

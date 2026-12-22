@@ -6,13 +6,23 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.cli import main
 from dendrite.providers.normalize import normalize_provider_capture_request
 from dendrite.spool_health import STALE_WARNING_FILENAME
 
 
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _codex_request(source: Path, session: str = "catchup-session-1") -> dict:
+    source = source.parent / "sessions" / source.name
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text('{"role":"user","content":"hello catchup"}\n', encoding="utf-8")
     return normalize_provider_capture_request(
         "codex",

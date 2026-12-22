@@ -107,8 +107,7 @@ uv run python -m dendrite transcript-drain --once \
   --ingress-url "http://<approved-ingress-host>:18080"
 ```
 
-- store 경로 override: `--source-root hermes=/path/to/.hermes` 또는
-  `--source-root hermes=/path/to/state.db` (없으면 `HERMES_HOME` → 기본 `~/.hermes`).
+- `--source-root`는 신뢰 root 안에서만 허용하며, custom 경로는 먼저 `HERMES_HOME`으로 설정한다.
 - `session_id_hash`는 `provider:profile:session_id` 기준으로 계산되어 서로 다른 profile의 같은
   raw session id가 충돌하지 않는다.
 - drain metadata의 `agent_id`는 `hermes-<profile>-transcript-capture` 형태다.

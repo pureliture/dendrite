@@ -30,6 +30,5 @@ uv run python -m dendrite transcript-migrate --spool "$HOME/.local/state/dendrit
   --provider antigravity --dry-run
 ```
 
-- `--source-root antigravity=/path/to/brain` 으로 root override 가능
-  (antigravity-cli brain 트리도 이 경로로만 지정).
+- `--source-root antigravity=/path/to/brain`은 신뢰 root 안에서만 허용하며, custom 경로는 먼저 `ANTIGRAVITY_BRAIN_ROOT`로 설정한다.
 - report는 카운트만(원경로·세션id·내용 미출력).

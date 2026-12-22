@@ -167,8 +167,7 @@ uv run python -m dendrite transcript-drain --once \
   --ingress-url "http://<approved-ingress-host>:18080"
 ```
 
-- store 경로 override: `--source-root opencode=/path/to/opencode.db`
-  (디렉터리를 주면 그 안의 `opencode.db`를 사용).
+- `--source-root`는 신뢰 root 안에서만 허용하며, custom 경로는 먼저 `OPENCODE_DB_PATH`로 설정한다.
 - OpenCode non-dry-run migration은 `--limit` 없는 unbounded spool을 거부한다.
 - 열거는 read-only/immutable(쓰기·checkpoint 없음), report는 카운트만(원경로·세션id·내용 미출력).
 
