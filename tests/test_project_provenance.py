@@ -12,6 +12,12 @@ from dendrite.providers.normalize import (
 PROJECT = "dendrite"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _codex_payload(transcript_path, **extra):
     return {
         "hook_event_name": "Stop",
@@ -37,7 +43,7 @@ def test_canonicalize_project_generic_worktree_paths_use_repo_slug(raw_path, exp
 
 
 def test_capture_project_provenance_marks_payload_workspace(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = normalize_provider_capture_request(
@@ -52,7 +58,7 @@ def test_capture_project_provenance_marks_payload_workspace(tmp_path):
 
 
 def test_capture_project_provenance_marks_payload_cwd(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = normalize_provider_capture_request(
@@ -67,7 +73,7 @@ def test_capture_project_provenance_marks_payload_cwd(tmp_path):
 
 
 def test_capture_project_provenance_marks_generic_worktree_derivation(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = normalize_provider_capture_request(
@@ -85,7 +91,7 @@ def test_capture_project_provenance_marks_generic_worktree_derivation(tmp_path):
 
 
 def test_capture_project_provenance_marks_cli_fallback(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = normalize_provider_capture_request("codex", _codex_payload(transcript), project=PROJECT)
@@ -96,7 +102,7 @@ def test_capture_project_provenance_marks_cli_fallback(tmp_path):
 
 
 def test_migration_request_project_provenance_marks_migration_fallback(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = build_migration_request("codex", transcript, project=PROJECT)
@@ -107,7 +113,7 @@ def test_migration_request_project_provenance_marks_migration_fallback(tmp_path)
 
 
 def test_validate_capture_request_accepts_legacy_requests_without_provenance(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     request = normalize_provider_capture_request(
         "codex",
@@ -124,7 +130,7 @@ def test_validate_capture_request_accepts_legacy_requests_without_provenance(tmp
 
 
 def test_validate_capture_request_rejects_unknown_provenance(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     request = normalize_provider_capture_request(
         "codex",
@@ -138,7 +144,7 @@ def test_validate_capture_request_rejects_unknown_provenance(tmp_path):
 
 
 def test_validate_capture_request_accepts_session_sticky_provenance(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     request = normalize_provider_capture_request(
         "codex",

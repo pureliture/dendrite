@@ -14,6 +14,13 @@ from dendrite.providers.normalize import normalize_provider_capture_request
 SESSION_ID = "hermes-session-sticky-001"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_session_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _make_store(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path):
@@ -165,7 +172,7 @@ def test_hermes_migration_self_fallback_becomes_unresolved_with_migration_proven
 
 
 def test_migration_empty_or_provider_fallback_becomes_unresolved_for_jsonl_provider(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     empty = build_migration_request("codex", transcript, project="")
@@ -179,7 +186,7 @@ def test_migration_empty_or_provider_fallback_becomes_unresolved_for_jsonl_provi
 
 
 def test_migration_explicit_valid_project_override_is_preserved(tmp_path):
-    transcript = tmp_path / "session.jsonl"
+    transcript = tmp_path / "sessions/session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
 
     request = build_migration_request("codex", transcript, project="dendrite")

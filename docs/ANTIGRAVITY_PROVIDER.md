@@ -6,8 +6,7 @@ antigravity 대화 데이터는 `~/.gemini/antigravity/brain` 아래 대화
 디렉터리(디렉터리명이 session_id)에 있다. `~/.antigravity`는 존재하지 않는다.
 
 - 기본값: `ANTIGRAVITY_BRAIN_ROOT` 환경변수 → 없으면 `~/.gemini/antigravity/brain`
-- antigravity-cli 트리(`~/.gemini/antigravity-cli/brain`)는 기본 범위에서
-  제외한다. 포함하려면 `--source-root antigravity=<path>`로 명시할 때만 읽는다.
+- antigravity-cli 트리(`~/.gemini/antigravity-cli/brain`)는 벌크 migration 기본 범위에서 제외하지만, headless capture에서는 이 경로와 `AK_BRAIN` 경로를 신뢰한다.
 
 ## 대화 단위 열거 (dedupe)
 
@@ -30,6 +29,5 @@ uv run python -m dendrite transcript-migrate --spool "$HOME/.local/state/dendrit
   --provider antigravity --dry-run
 ```
 
-- `--source-root antigravity=/path/to/brain` 으로 root override 가능
-  (antigravity-cli brain 트리도 이 경로로만 지정).
+- `--source-root antigravity=/path/to/brain`은 신뢰 root 안에서만 허용하며, custom 경로는 먼저 `ANTIGRAVITY_BRAIN_ROOT`로 설정한다.
 - report는 카운트만(원경로·세션id·내용 미출력).

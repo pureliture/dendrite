@@ -19,6 +19,12 @@ from dendrite.transcript_ingest import IngressQueueClient
 from dendrite.transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION
 
 
+@pytest.fixture(autouse=True)
+def _trusted_transcript_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+
 def _request(source, provider="claude"):
     return normalize_provider_capture_request(
         provider,

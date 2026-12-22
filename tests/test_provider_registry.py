@@ -39,7 +39,7 @@ from dendrite.source_adapters.opencode import OpenCodeSqliteSourceAdapter
 _ENV_VARS = (
     "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME", "ANTIGRAVITY_BRAIN_ROOT",
     "HERMES_HOME", "GROK_HOME", "OPENCODE_HOME", "OPENCODE_DB_PATH",
-    "PI_CODING_AGENT_DIR", "DEVIN_SESSIONS_DIR", "XDG_DATA_HOME",
+    "PI_CODING_AGENT_DIR", "DEVIN_SESSIONS_DIR", "XDG_DATA_HOME", "AK_BRAIN",
 )
 
 
@@ -143,10 +143,14 @@ def test_default_allowed_roots_from_registry(tmp_path, monkeypatch):
 
 def test_antigravity_allowed_roots_include_configured_brain_and_default(tmp_path, monkeypatch):
     custom_brain = tmp_path / "custom-antigravity-brain"
+    ak_brain = tmp_path / "headless-antigravity-brain"
     monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(custom_brain))
+    monkeypatch.setenv("AK_BRAIN", str(ak_brain))
     roots = default_allowed_roots("antigravity")
     assert custom_brain in roots
+    assert ak_brain in roots
     assert any(str(root).endswith(".gemini/antigravity") for root in roots)
+    assert any(str(root).endswith(".gemini/antigravity-cli/brain") for root in roots)
 
 
 def test_resolve_default_raw_source_path_uses_raw_store_kind(tmp_path, monkeypatch):

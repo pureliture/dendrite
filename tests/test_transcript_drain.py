@@ -3,9 +3,17 @@ from __future__ import annotations
 import json
 import urllib.error
 
+import pytest
+
 from dendrite.cli import main
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.providers.normalize import normalize_provider_capture_request
+
+
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
 
 
 def _capture_request(source, *, project: str = "neurons") -> dict:
@@ -22,7 +30,7 @@ def _capture_request(source, *, project: str = "neurons") -> dict:
 
 
 def test_transcript_drain_enqueues_redacted_document_and_acks_spool(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text(
         json.dumps(
             {
@@ -94,7 +102,7 @@ def test_transcript_drain_enqueues_redacted_document_and_acks_spool(tmp_path, mo
 
 
 def test_transcript_drain_requeues_recoverable_ingress_failure(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -148,7 +156,7 @@ def test_transcript_drain_requeues_recoverable_ingress_failure(tmp_path, monkeyp
 
 
 def test_transcript_drain_requeues_retryable_http5xx(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -178,7 +186,7 @@ def test_transcript_drain_requeues_retryable_http5xx(tmp_path, monkeypatch, caps
 
 
 def test_transcript_drain_requeues_connection_reset(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -209,7 +217,7 @@ def test_transcript_drain_requeues_connection_reset(tmp_path, monkeypatch, capsy
 
 
 def test_transcript_drain_requeues_unsafe_http4xx(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -239,7 +247,7 @@ def test_transcript_drain_requeues_unsafe_http4xx(tmp_path, monkeypatch, capsys)
 
 
 def test_transcript_drain_requeues_invalid_ingress_response(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -275,7 +283,7 @@ def test_transcript_drain_requeues_invalid_ingress_response(tmp_path, monkeypatc
 
 
 def test_transcript_drain_requeues_unparseable_ingress_response(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -311,7 +319,7 @@ def test_transcript_drain_requeues_unparseable_ingress_response(tmp_path, monkey
 
 
 def test_transcript_drain_requeues_transient_accepted_false(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -347,7 +355,7 @@ def test_transcript_drain_requeues_transient_accepted_false(tmp_path, monkeypatc
 
 
 def test_transcript_drain_quarantines_safe_http4xx_rejection(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "codex-session.jsonl"
+    source = tmp_path / "sessions/codex-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
@@ -381,7 +389,7 @@ def test_transcript_drain_quarantines_safe_http4xx_rejection(tmp_path, monkeypat
 
 
 def test_transcript_drain_quarantines_missing_source_without_raw_path(tmp_path, capsys):
-    source = tmp_path / "missing.jsonl"
+    source = tmp_path / "sessions/missing.jsonl"
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
 

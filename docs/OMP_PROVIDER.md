@@ -100,7 +100,7 @@ uv run python -m dendrite transcript-migrate --spool "$HOME/.local/state/dendrit
   --provider omp --dry-run
 ```
 
-- `--source-root omp=/path/to/sessions` 로 override 가능.
+- `--source-root omp=/path/to/sessions`는 신뢰 root 안에서만 허용하며, custom 경로는 먼저 `PI_CODING_AGENT_DIR`로 설정한다.
 - report는 카운트만(원경로·세션id·내용 미출력).
 
 ### 5) hook plan (non-mutating, deferred)

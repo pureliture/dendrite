@@ -384,6 +384,7 @@ def test_claude_capture_skips_imported_devin_stop_without_spool_or_kick(tmp_path
 
 def test_claude_capture_with_transcript_path_remains_legitimate_when_devin_env_present(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("DEVIN_PROJECT_DIR", str(tmp_path / "project"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     transcript = tmp_path / "claude-transcript.jsonl"
     transcript.write_text('{"role":"user","content":"legitimate claude"}\n', encoding="utf-8")
     payload = _payload(transcript_path=str(transcript))
