@@ -100,7 +100,7 @@ call_count() {
 ctrl="$work/s1"
 stub=$(make_stub "$ctrl")
 cat >"$ctrl/payload" <<'EOF'
-{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy","input_state":"capture_observed","checked_at":"2026-01-01T00:00:00Z","coverage":{"scan":"complete","commit_time":"acknowledged_at","witness":"present"},"counts":{"pending":0,"processing":0,"live_debt":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"invalid":0,"capture_events_24h":1,"capture_rejected_1h":0},"providers":{"omp":{"state":"capture_observed","live_debt":0,"pending":0,"processing":0,"oldest_debt_age_seconds":null,"last_commit_age_seconds":5,"retry_hot":0,"capture_events_24h":1,"capture_rejected_1h":0,"drain_trigger_failed_1h":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"secret":"BAIT_PROVIDER_SECRET"},"BAIT_PATH_KEY":{"state":"capture_observed"}},"problems":[{"code":"capture_input_failed","provider":"omp","secret":"BAIT_PROBLEM_SECRET"}],"unknowns":["witness_malformed","BAIT-UNKNOWN"],"scan_truncated":false,"quarantine_baseline_at":"2026-01-01T00:00:00Z","secret_top":"BAIT_TOP_SECRET"}
+{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy","input_state":"capture_observed","checked_at":"2026-01-01T00:00:00Z","coverage":{"scan":"complete","commit_time":"acknowledged_at","witness":"present"},"counts":{"pending":0,"processing":0,"live_debt":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"invalid":0,"capture_events_24h":1,"capture_rejected_1h":2,"capture_noise_confirmed_1h":2,"capture_unclassified_1h":0,"capture_loss_suspected_1h":0,"capture_recovered_1h":0},"providers":{"omp":{"state":"capture_observed","live_debt":0,"pending":0,"processing":0,"oldest_debt_age_seconds":null,"last_commit_age_seconds":5,"retry_hot":0,"capture_events_24h":1,"capture_rejected_1h":2,"capture_noise_confirmed_1h":2,"capture_unclassified_1h":0,"capture_loss_suspected_1h":0,"capture_recovered_1h":0,"drain_trigger_failed_1h":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"secret":"BAIT_PROVIDER_SECRET"},"BAIT_PATH_KEY":{"state":"capture_observed"}},"problems":[{"code":"capture_input_failed","provider":"omp","severity":"alert","capture_classification":"loss_suspected","secret":"BAIT_PROBLEM_SECRET"}],"signals":[{"code":"noise_rate_anomaly","provider":"omp","severity":"warning","secret":"BAIT_SIGNAL_SECRET"}],"unknowns":["witness_malformed","BAIT-UNKNOWN"],"scan_truncated":false,"quarantine_baseline_at":"2026-01-01T00:00:00Z","secret_top":"BAIT_TOP_SECRET"}
 EOF
 printf '0\n' >"$ctrl/rc"
 printf 'BAIT_STDERR_SECRET\n' >"$ctrl/stderr"
@@ -115,9 +115,13 @@ line=$(line_of 1 "$work/wout")
 check_eq "S1 status preserved" "healthy" "$(field "$line" status)"
 check_eq "S1 provider state preserved" "capture_observed" "$(printf '%s' "$line" | "$jq_bin" -r '.providers.omp.state' 2>/dev/null)"
 check_eq "S1 top-level keys exactly allowlisted" \
-    '["checked_at","counts","coverage","input_state","problems","providers","quarantine_baseline_at","scan_truncated","schema_version","status","unknowns"]' \
+    '["checked_at","counts","coverage","input_state","problems","providers","quarantine_baseline_at","scan_truncated","schema_version","signals","status","unknowns"]' \
     "$(printf '%s' "$line" | "$jq_bin" -c 'keys' 2>/dev/null)"
-for bait in BAIT_PROVIDER_SECRET BAIT_PATH_KEY BAIT_PROBLEM_SECRET BAIT_UNKNOWN BAIT_TOP_SECRET BAIT_STDERR_SECRET "$spool" "$state_file"; do
+check_eq "S1 noise count preserved" "2" "$(printf '%s' "$line" | "$jq_bin" -r '.counts.capture_noise_confirmed_1h' 2>/dev/null)"
+check_eq "S1 problem severity preserved" "alert" "$(printf '%s' "$line" | "$jq_bin" -r '.problems[0].severity' 2>/dev/null)"
+check_eq "S1 problem classification preserved" "loss_suspected" "$(printf '%s' "$line" | "$jq_bin" -r '.problems[0].capture_classification' 2>/dev/null)"
+check_eq "S1 noise anomaly signal preserved" "noise_rate_anomaly" "$(printf '%s' "$line" | "$jq_bin" -r '.signals[0].code' 2>/dev/null)"
+for bait in BAIT_PROVIDER_SECRET BAIT_PATH_KEY BAIT_PROBLEM_SECRET BAIT_SIGNAL_SECRET BAIT_UNKNOWN BAIT_TOP_SECRET BAIT_STDERR_SECRET "$spool" "$state_file"; do
     check_absent "S1 bait absent: $bait" "$bait" "$work/wout"
     check_absent "S1 bait absent from stderr: $bait" "$bait" "$work/werr"
 done

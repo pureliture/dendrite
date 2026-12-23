@@ -538,3 +538,15 @@ def test_dispatch_missing_siblings_fall_back_to_bare(tmp_path, monkeypatch):
     assert bare_transcript_argv[0] == "dendrite"
     assert bare_raw_argv[0] == "raw-archive-capture"
     assert bare_plan["raw_drain"]["argv"][0] == "raw-archive-drain"
+
+
+def test_dispatch_plan_forwards_only_valid_provider_runtime_token():
+    plan = _plan(provider_runtime="devin_acp")
+    raw_argv = next(call["argv"] for call in plan["calls"] if call["name"] == "raw-archive-capture")
+    assert "--provider-runtime" in raw_argv
+    assert raw_argv[raw_argv.index("--provider-runtime") + 1] == "devin_acp"
+
+    plan = _plan(provider_runtime="not-a-runtime")
+    raw_argv = next(call["argv"] for call in plan["calls"] if call["name"] == "raw-archive-capture")
+    assert "--provider-runtime" not in raw_argv
+    assert "not-a-runtime" not in raw_argv

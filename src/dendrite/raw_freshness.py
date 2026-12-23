@@ -15,6 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .providers.registry import is_known_provider
+from .raw_capture_classification import (
+    CLASSIFICATION_LOSS_SUSPECTED,
+    CLASSIFICATION_NOISE_CONFIRMED,
+    CLASSIFICATION_RECOVERED,
+    CLASSIFICATION_UNCLASSIFIED,
+    classify_capture_rejection,
+)
 from .raw_capture_witness import (
     CAPTURE_DEDUPLICATED,
     CAPTURE_REJECTED,
@@ -24,6 +31,7 @@ from .raw_capture_witness import (
     DISPATCH_LAUNCH_FAILED,
     DISPATCH_TIMEOUT,
     RAW_DRAIN_TRIGGER_FAILED,
+    WITNESS_SCHEMA_VERSIONS,
     rotated_witness_path,
     witness_path,
 )
@@ -37,6 +45,7 @@ DEFAULT_STALL_AFTER_SECONDS = 30 * 60.0
 DEFAULT_CAPTURE_ERROR_WINDOW_SECONDS = 60 * 60.0
 DEFAULT_INPUT_WINDOW_SECONDS = 24 * 3600.0
 DEFAULT_RETRY_HOT_ATTEMPTS = 4
+DEFAULT_NOISE_RATE_ANOMALY_COUNT = 10
 DEFAULT_SCAN_LIMIT = 50000
 ACK_SCAN_SLACK_SECONDS = 300.0
 CLOCK_SKEW_SECONDS = 300.0
@@ -60,6 +69,7 @@ class FreshnessThresholds:
     capture_error_window_seconds: float = DEFAULT_CAPTURE_ERROR_WINDOW_SECONDS
     input_window_seconds: float = DEFAULT_INPUT_WINDOW_SECONDS
     retry_hot_attempts: int = DEFAULT_RETRY_HOT_ATTEMPTS
+    noise_rate_anomaly_count: int = DEFAULT_NOISE_RATE_ANOMALY_COUNT
 
 
 @dataclass
@@ -307,7 +317,7 @@ def read_witness_events(root: Path | str, *, now: datetime) -> WitnessScan:
                     continue
                 result.malformed_count += 1
                 continue
-            if not isinstance(event, dict) or event.get("schema_version") != "dendrite_raw_archive_capture_witness.v1":
+            if not isinstance(event, dict) or event.get("schema_version") not in WITNESS_SCHEMA_VERSIONS:
                 result.malformed_count += 1
                 continue
             at = parse_time(event.get("at"))
@@ -412,6 +422,10 @@ def _provider_state() -> dict:
         "retry_hot": 0,
         "capture_events_24h": 0,
         "capture_rejected_1h": 0,
+        "capture_noise_confirmed_1h": 0,
+        "capture_unclassified_1h": 0,
+        "capture_loss_suspected_1h": 0,
+        "capture_recovered_1h": 0,
         "drain_trigger_failed_1h": 0,
         "quarantined": 0,
         "legacy_quarantined": 0,
@@ -436,6 +450,7 @@ def evaluate_freshness(
     providers: dict[str, dict] = {}
     unknowns: set[str] = set()
     problems: list[dict] = []
+    signals: list[dict] = []
 
     def bucket(provider: str) -> dict:
         if provider not in providers:
@@ -462,17 +477,45 @@ def evaluate_freshness(
         current = item.get("_latest_commit_epoch")
         item["_latest_commit_epoch"] = entry.commit_epoch if current is None else max(current, entry.commit_epoch)
 
+    successful_inputs: dict[tuple[str, str], list[float]] = {}
+    for event in witness.events:
+        if str(event.get("event") or "") not in INPUT_EVENTS:
+            continue
+        event_epoch = float(event.get("_at_epoch") or 0.0)
+        if _future(event_epoch, now):
+            continue
+        session_hash = str(event.get("session_id_hash") or "")
+        if not session_hash:
+            continue
+        key = (_provider_bucket(event.get("provider")), session_hash)
+        successful_inputs.setdefault(key, []).append(event_epoch)
+
     for event in witness.events:
         event_epoch = float(event.get("_at_epoch") or 0.0)
         if _future(event_epoch, now):
             continue
         age = max(0.0, now.timestamp() - event_epoch)
-        item = bucket(_provider_bucket(event.get("provider")))
+        provider = _provider_bucket(event.get("provider"))
+        item = bucket(provider)
         event_name = str(event.get("event") or "")
         if event_name in INPUT_EVENTS and age <= thresholds.input_window_seconds:
             item["capture_events_24h"] += 1
         if event_name in CAPTURE_FAILURE_EVENTS and age <= thresholds.capture_error_window_seconds:
             item["capture_rejected_1h"] += 1
+            classification, _reason = classify_capture_rejection({**event, "provider": provider})
+            session_hash = str(event.get("session_id_hash") or "")
+            if event_name == CAPTURE_REJECTED and session_hash:
+                successes = successful_inputs.get((provider, session_hash), [])
+                if any(event_epoch - 1.0 <= success_epoch <= event_epoch + thresholds.input_window_seconds for success_epoch in successes):
+                    classification = CLASSIFICATION_RECOVERED
+            if classification == CLASSIFICATION_NOISE_CONFIRMED:
+                item["capture_noise_confirmed_1h"] += 1
+            elif classification == CLASSIFICATION_LOSS_SUSPECTED:
+                item["capture_loss_suspected_1h"] += 1
+            elif classification == CLASSIFICATION_RECOVERED:
+                item["capture_recovered_1h"] += 1
+            else:
+                item["capture_unclassified_1h"] += 1
         if event_name == RAW_DRAIN_TRIGGER_FAILED and age <= thresholds.capture_error_window_seconds:
             item["drain_trigger_failed_1h"] += 1
 
@@ -555,11 +598,32 @@ def evaluate_freshness(
             if item["state"] == "no_debt":
                 item["state"] = "degraded"
             problems.append({"code": "retry_hot", "provider": provider})
-        if item["capture_rejected_1h"]:
+        if item["capture_loss_suspected_1h"]:
             degraded = True
             if item["state"] == "no_debt":
                 item["state"] = "degraded"
-            problems.append({"code": "capture_input_failed", "provider": provider})
+            problems.append({
+                "code": "capture_input_loss_suspected",
+                "provider": provider,
+                "severity": "alert",
+                "capture_classification": CLASSIFICATION_LOSS_SUSPECTED,
+            })
+        if item["capture_unclassified_1h"]:
+            degraded = True
+            if item["state"] == "no_debt":
+                item["state"] = "degraded"
+            problems.append({
+                "code": "capture_input_failed",
+                "provider": provider,
+                "severity": "degraded",
+                "capture_classification": CLASSIFICATION_UNCLASSIFIED,
+            })
+        if item["capture_noise_confirmed_1h"] >= thresholds.noise_rate_anomaly_count:
+            signals.append({
+                "code": "noise_rate_anomaly",
+                "provider": provider,
+                "severity": "warning",
+            })
         if item["new_quarantined"]:
             degraded = True
             if item["state"] == "no_debt":
@@ -597,6 +661,10 @@ def evaluate_freshness(
                 "retry_hot",
                 "capture_events_24h",
                 "capture_rejected_1h",
+                "capture_noise_confirmed_1h",
+                "capture_unclassified_1h",
+                "capture_loss_suspected_1h",
+                "capture_recovered_1h",
                 "drain_trigger_failed_1h",
                 "quarantined",
             )
@@ -613,6 +681,10 @@ def evaluate_freshness(
     total_live = total_pending + total_processing
     total_capture_events = sum(item["capture_events_24h"] for item in providers.values())
     total_capture_failed = sum(item["capture_rejected_1h"] for item in providers.values())
+    total_capture_noise = sum(item["capture_noise_confirmed_1h"] for item in providers.values())
+    total_capture_unclassified = sum(item["capture_unclassified_1h"] for item in providers.values())
+    total_capture_loss = sum(item["capture_loss_suspected_1h"] for item in providers.values())
+    total_capture_recovered = sum(item["capture_recovered_1h"] for item in providers.values())
     total_quarantined = sum(item["quarantined"] for item in providers.values())
     total_legacy_quarantined = sum(item["legacy_quarantined"] for item in providers.values())
     total_new_quarantined = sum(item["new_quarantined"] for item in providers.values())
@@ -657,9 +729,14 @@ def evaluate_freshness(
             "invalid": scan.invalid_live_count + scan.invalid_quarantine_count + scan.invalid_ack_count,
             "capture_events_24h": total_capture_events,
             "capture_rejected_1h": total_capture_failed,
+            "capture_noise_confirmed_1h": total_capture_noise,
+            "capture_unclassified_1h": total_capture_unclassified,
+            "capture_loss_suspected_1h": total_capture_loss,
+            "capture_recovered_1h": total_capture_recovered,
         },
         "providers": visible_providers,
         "problems": problems,
+        "signals": signals,
         "unknowns": sorted(unknowns),
         "scan_truncated": scan.scan_truncated,
         "quarantine_baseline_at": state.get("baseline_created_at") or None,
@@ -735,6 +812,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capture-error-window-seconds", type=float, default=DEFAULT_CAPTURE_ERROR_WINDOW_SECONDS)
     parser.add_argument("--input-window-seconds", type=float, default=DEFAULT_INPUT_WINDOW_SECONDS)
     parser.add_argument("--retry-hot-attempts", type=int, default=DEFAULT_RETRY_HOT_ATTEMPTS)
+    parser.add_argument("--noise-rate-anomaly-count", type=int, default=DEFAULT_NOISE_RATE_ANOMALY_COUNT)
     parser.add_argument("--scan-limit", type=int, default=DEFAULT_SCAN_LIMIT)
     return parser
 
@@ -751,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         args.capture_error_window_seconds,
         args.input_window_seconds,
     )
-    if min(values) <= 0 or args.retry_hot_attempts < 1 or args.scan_limit < 100:
+    if min(values) <= 0 or args.retry_hot_attempts < 1 or args.noise_rate_anomaly_count < 1 or args.scan_limit < 100:
         _print_report(
             {
                 "schema_version": FRESHNESS_SCHEMA_VERSION,
@@ -762,6 +840,7 @@ def main(argv: list[str] | None = None) -> int:
                 "counts": {},
                 "providers": {},
                 "problems": [],
+                "signals": [],
                 "unknowns": ["invalid_threshold"],
                 "scan_truncated": False,
                 "quarantine_baseline_at": None,
@@ -774,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
         capture_error_window_seconds=args.capture_error_window_seconds,
         input_window_seconds=args.input_window_seconds,
         retry_hot_attempts=args.retry_hot_attempts,
+        noise_rate_anomaly_count=args.noise_rate_anomaly_count,
     )
     try:
         report, rc = run_freshness_check(
@@ -792,6 +872,7 @@ def main(argv: list[str] | None = None) -> int:
             "counts": {},
             "providers": {},
             "problems": [],
+            "signals": [],
             "unknowns": ["freshness_check_failed"],
             "scan_truncated": False,
             "quarantine_baseline_at": None,

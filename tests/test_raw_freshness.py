@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
 import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,7 +152,7 @@ def test_capture_witness_is_bounded_private_hash_only(raw_env):
     assert path == witness_path(root)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     record = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-    assert record["schema_version"] == "dendrite_raw_archive_capture_witness.v1"
+    assert record["schema_version"] == "dendrite_raw_archive_capture_witness.v2"
     assert record["event"] == CAPTURE_SPOOLED
     assert record["provider"] == "omp"
     assert record["session_id_hash"] == session_hash
@@ -385,6 +387,186 @@ def test_quarantine_rollout_baselines_existing_and_alerts_only_new(raw_env):
     assert {"code": "terminal_uncommitted", "provider": "omp"} in report["problems"]
 
 
+def _noise_context(**overrides):
+    context = {
+        "hook_event_name": "session_shutdown",
+        "agent_kind": "main",
+        "invocation_mode": "print",
+        "session_persistence": "in_memory",
+        "locator_state": "empty",
+        "session_file_exists_at_emit": False,
+        "zero_turn": True,
+        "terminal": True,
+        "provider_runtime": "omp",
+    }
+    context.update(overrides)
+    return context
+
+
+def test_raw_capture_rejection_witness_carries_fixed_discriminators(raw_env, monkeypatch, capsys):
+    payload = {
+        "provider": "omp",
+        "session_id": SESSION_ID,
+        "hook_event_name": "session_shutdown",
+        "transcript_path": "",
+        "agent_kind": "sub",
+        "invocation_mode": "print",
+        "session_persistence": "in_memory",
+        "session_file_exists_at_emit": False,
+        "zero_turn": True,
+        "terminal": True,
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    rc = capture_main([
+        "--provider", "omp",
+        "--provider-runtime", "omp",
+        "--machine-id", MACHINE_ID,
+        "--spool", str(raw_env["spool_root"]),
+        "--stdin-json",
+    ])
+    assert rc == 1
+    _assert_public_output_clean(capsys.readouterr().out, raw_env)
+    events = _witness_events(raw_env["spool_root"])
+    assert len(events) == 1
+    event = events[0]
+    assert event["schema_version"] == "dendrite_raw_archive_capture_witness.v2"
+    assert event["event"] == CAPTURE_REJECTED
+    assert event["error_class"] == "source_path_required"
+    assert event["hook_event_name"] == "session_shutdown"
+    assert event["agent_kind"] == "sub"
+    assert event["invocation_mode"] == "print"
+    assert event["session_persistence"] == "in_memory"
+    assert event["session_file_exists_at_emit"] is False
+    assert event["zero_turn"] is True
+    assert event["terminal"] is True
+    assert event["provider_runtime"] == "omp"
+    assert event["capture_classification"] == "noise_confirmed"
+    assert event["capture_classification_reason"] == "omp_in_memory_session"
+    assert len(event["session_id_hash"]) == 64
+    assert SESSION_ID not in json.dumps(event)
+
+
+def test_noise_confirmed_rejection_is_informational_not_degraded(raw_env):
+    now = datetime.now(UTC)
+    append_capture_witness(
+        raw_env["spool_root"],
+        event=CAPTURE_REJECTED,
+        provider="omp",
+        error_class="source_path_required",
+        capture_context=_noise_context(),
+    )
+    report, rc = run_freshness_check(
+        spool=raw_env["spool_root"],
+        state_file=raw_env["state_file"],
+        now=now,
+    )
+    assert rc == 0
+    assert report["status"] == "healthy"
+    assert report["counts"]["capture_rejected_1h"] == 1
+    assert report["counts"]["capture_noise_confirmed_1h"] == 1
+    assert report["counts"]["capture_unclassified_1h"] == 0
+    assert report["problems"] == []
+
+
+def test_loss_suspected_rejection_is_alert_and_unclassified_is_fail_closed(raw_env):
+    now = datetime.now(UTC)
+    append_capture_witness(
+        raw_env["spool_root"],
+        event=CAPTURE_REJECTED,
+        provider="omp",
+        error_class="source_path_required",
+        capture_context=_noise_context(
+            session_persistence="durable",
+            locator_state="present",
+            session_file_exists_at_emit=True,
+            zero_turn=False,
+        ),
+    )
+    report, rc = run_freshness_check(
+        spool=raw_env["spool_root"],
+        state_file=raw_env["state_file"],
+        now=now,
+    )
+    assert rc == 1
+    assert report["status"] == "degraded"
+    assert report["counts"]["capture_loss_suspected_1h"] == 1
+    problem = next(item for item in report["problems"] if item["code"] == "capture_input_loss_suspected")
+    assert problem["severity"] == "alert"
+    assert problem["capture_classification"] == "loss_suspected"
+
+    legacy = {
+        "schema_version": "dendrite_raw_archive_capture_witness.v1",
+        "at": _iso(now),
+        "event": CAPTURE_REJECTED,
+        "provider": "claude",
+        "error_class": "source_path_required",
+    }
+    with witness_path(raw_env["spool_root"]).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(legacy, sort_keys=True) + "\n")
+    report, rc = run_freshness_check(
+        spool=raw_env["spool_root"],
+        state_file=raw_env["state_file"],
+        now=now,
+    )
+    assert rc == 1
+    assert report["status"] == "degraded"
+    assert report["counts"]["capture_unclassified_1h"] == 1
+    problem = next(item for item in report["problems"] if item["code"] == "capture_input_failed")
+    assert problem["provider"] == "claude"
+    assert problem["capture_classification"] == "unclassified"
+
+
+def test_late_capture_success_recovers_matching_rejection_by_session_hash(raw_env):
+    now = datetime.now(UTC)
+    session_hash = "c" * 64
+    append_capture_witness(
+        raw_env["spool_root"],
+        event=CAPTURE_REJECTED,
+        provider="omp",
+        error_class="source_path_required",
+        session_id_hash=session_hash,
+    )
+    append_capture_witness(
+        raw_env["spool_root"],
+        event=CAPTURE_SPOOLED,
+        provider="omp",
+        session_id_hash=session_hash,
+    )
+    report, rc = run_freshness_check(
+        spool=raw_env["spool_root"],
+        state_file=raw_env["state_file"],
+        now=now + timedelta(seconds=1),
+    )
+    assert rc == 0
+    assert report["status"] == "healthy"
+    assert report["counts"]["capture_rejected_1h"] == 1
+    assert report["counts"]["capture_recovered_1h"] == 1
+    assert report["counts"]["capture_unclassified_1h"] == 0
+    assert report["problems"] == []
+
+
+def test_noise_rate_anomaly_is_signal_not_freshness_failure(raw_env):
+    now = datetime.now(UTC)
+    for _ in range(10):
+        append_capture_witness(
+            raw_env["spool_root"],
+            event=CAPTURE_REJECTED,
+            provider="omp",
+            error_class="source_path_required",
+            capture_context=_noise_context(),
+        )
+    report, rc = run_freshness_check(
+        spool=raw_env["spool_root"],
+        state_file=raw_env["state_file"],
+        now=now,
+    )
+    assert rc == 0
+    assert report["status"] == "healthy"
+    assert report["counts"]["capture_noise_confirmed_1h"] == 10
+    assert report["problems"] == []
+    assert {"code": "noise_rate_anomaly", "provider": "omp", "severity": "warning"} in report["signals"]
+
+
 def test_capture_failure_witness_degrades_immediately_and_rolls_out_of_window(raw_env):
     now = datetime.now(UTC)
     append_capture_witness(
@@ -401,7 +583,7 @@ def test_capture_failure_witness_degrades_immediately_and_rolls_out_of_window(ra
     assert rc == 1
     assert report["status"] == "degraded"
     assert report["counts"]["capture_rejected_1h"] == 1
-    assert {"code": "capture_input_failed", "provider": "omp"} in report["problems"]
+    assert any(problem["code"] == "capture_input_failed" and problem["provider"] == "omp" for problem in report["problems"])
 
     later = now + timedelta(hours=2)
     report, rc = run_freshness_check(

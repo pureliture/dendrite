@@ -18,6 +18,7 @@ def _add_capture_args(parser: ArgumentParser, *, enforce_provider_choices: bool 
     )
     parser.add_argument("--source-path", default="")
     parser.add_argument("--session-id", default="")
+    parser.add_argument("--provider-runtime", default="", help="positive runtime-origin token supplied by a trusted dispatcher")
     parser.add_argument("--machine-id", default="")
     parser.add_argument("--credential-file", default="")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])

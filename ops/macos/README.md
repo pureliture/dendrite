@@ -95,10 +95,16 @@ raw capture와 dispatcher는 사설 spool root 아래 `capture-witness.jsonl`에
 hash-only witness를 남긴다. 이 파일은 공개 출력이 아니라 freshness 판정을
 위한 내부 durable evidence다.
 
-허용 필드는 고정 토큰뿐이다: `schema_version`, `at`, `event`, `provider`,
-`error_class`, 필요한 경우 이미 계산된 `session_id_hash`,
-`source_locator_hash`. 원문 경로, 원문 session id, token/credential, transcript
-body, exception message는 기록하지 않는다.
+허용 필드는 고정 토큰과 boolean/null discriminator뿐이다: `schema_version`,
+`at`, `event`, `provider`, `error_class`, 필요한 경우 이미 계산된
+`session_id_hash`, `source_locator_hash`. schema v2의 rejection에는 추가로
+`hook_event_name`, `agent_kind`, `invocation_mode`, `session_persistence`,
+`locator_state`, `session_file_exists_at_emit`, `zero_turn`, `terminal`,
+`provider_runtime`, `capture_classification`, `capture_classification_reason`을
+고정 shape로 기록할 수 있다. 원문 경로, 원문 session id, token/credential,
+transcript body, exception message는 기록하지 않는다. v1 record는 migration하지
+않고 그대로 공존하며 discriminator가 없으므로 fail-closed `unclassified`로
+해석한다.
 
 이벤트는 `capture_spooled`, `capture_deduplicated`, `capture_rejected`,
 `capture_spool_failed`, `dispatch_timeout`, `dispatch_launch_failed`,
@@ -119,9 +125,27 @@ commit progress를 함께 본다.
 - warning 15분, stall 후보 30분
 - 180초 tick에서 같은 provider가 연속 2회 stall 조건이면 `stalled` 확정
 - `attempts >= 4`인 entry는 다른 entry가 commit돼도 `retry_hot`으로 `degraded`
-- 최근 60분 capture/dispatcher 입력 실패 witness는 즉시 `degraded`
+- 최근 60분 capture/dispatcher 입력 실패 witness는 분류해 처리한다.
+  `noise_confirmed`는 informational count만 남기고 freshness verdict를 바꾸지
+  않으며, `unclassified`는 fail-closed `degraded`, `loss_suspected`는 alert급
+  problem이다. 같은 `session_id_hash`의 늦은 capture 성공이 확인되면 이전
+  rejection은 `recovered_capture`로 재분류한다.
+- `noise_confirmed` 자체가 provider당 최근 60분 10건 이상이면 freshness 실패와
+  분리된 `noise_rate_anomaly` warning signal을 낸다.
 - rollout baseline 이후 새로 나타난 quarantine은 `terminal_uncommitted`로
   `degraded`
+
+noise 판별은 positive evidence만 사용한다. transcript 파일이 없다는 사실만으로
+noise로 분류하지 않는다. OMP에서는 runtime이 보고한 in-memory/disabled
+persistence, zero-turn + 미materialization, subagent의 명시적 empty session-file
+locator가 noise 근거다. Claude에서는 실제 runtime origin이 `devin_acp`로 확인된
+imported hook, nonpersistent 세션, 또는 print/headless zero-turn이 noise 근거다.
+정보가 부족하면 `unclassified`로 남긴다.
+
+witness는 “hook이 호출됐는가”만 관측한다. provider runtime이 hook 자체를 호출하지
+않은 invocation은 witness가 생기지 않으므로 이 monitor의 blind spot이다. 이
+커버리지 공백은 capture rejection 분류와 별도 문제이며 freshness가 해결했다고
+간주하지 않는다.
 
 monitor는 `RawArchiveSpool`을 instantiate하지 않는다. `os.scandir` 기반
 read-only scanner가 JSON을 메모리에서만 읽으며, spool 파일의 생성/수정/이동/
@@ -153,7 +177,7 @@ raw-archive-freshness.sh \
 tick당 compact JSON 정확히 한 줄:
 
 ```json
-{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy","input_state":"no_capture_observed_24h","checked_at":"<utc>","coverage":{"scan":"complete","commit_time":"no_recent_commit","witness":"absent"},"counts":{"pending":0,"processing":0,"live_debt":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"invalid":0,"capture_events_24h":0,"capture_rejected_1h":0},"providers":{},"problems":[],"unknowns":[],"scan_truncated":false,"quarantine_baseline_at":"<utc-or-null>"}
+{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy","input_state":"no_capture_observed_24h","checked_at":"<utc>","coverage":{"scan":"complete","commit_time":"no_recent_commit","witness":"absent"},"counts":{"pending":0,"processing":0,"live_debt":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"invalid":0,"capture_events_24h":0,"capture_rejected_1h":0,"capture_noise_confirmed_1h":0,"capture_unclassified_1h":0,"capture_loss_suspected_1h":0,"capture_recovered_1h":0},"providers":{},"problems":[],"signals":[],"unknowns":[],"scan_truncated":false,"quarantine_baseline_at":"<utc-or-null>"}
 ```
 
 status와 wrapper rc는 `healthy`=0, `degraded`/`stalled`=1,

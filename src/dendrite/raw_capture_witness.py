@@ -12,9 +12,13 @@ import os
 import re
 from pathlib import Path
 
+from .raw_capture_classification import sanitize_capture_context
 from .raw_spool import safe_error_token, utc_now_iso
 
-WITNESS_SCHEMA_VERSION = "dendrite_raw_archive_capture_witness.v1"
+WITNESS_SCHEMA_VERSION_V1 = "dendrite_raw_archive_capture_witness.v1"
+WITNESS_SCHEMA_VERSION_V2 = "dendrite_raw_archive_capture_witness.v2"
+WITNESS_SCHEMA_VERSION = WITNESS_SCHEMA_VERSION_V2
+WITNESS_SCHEMA_VERSIONS = frozenset({WITNESS_SCHEMA_VERSION_V1, WITNESS_SCHEMA_VERSION_V2})
 WITNESS_FILENAME = "capture-witness.jsonl"
 WITNESS_ROTATED_FILENAME = "capture-witness.jsonl.1"
 WITNESS_LOCK_FILENAME = ".capture-witness.lock"
@@ -69,6 +73,7 @@ def build_witness_record(
     error_class: str = "",
     session_id_hash: str = "",
     source_locator_hash: str = "",
+    capture_context: dict | None = None,
     at: str = "",
 ) -> dict:
     event_token = safe_error_token(event, "witness_event_invalid")
@@ -90,6 +95,13 @@ def build_witness_record(
         record["session_id_hash"] = session_hash
     if locator_hash:
         record["source_locator_hash"] = locator_hash
+    if capture_context is not None:
+        context = sanitize_capture_context(capture_context)
+        if session_hash:
+            context["session_id_hash"] = session_hash
+        if locator_hash:
+            context["source_locator_hash"] = locator_hash
+        record.update(context)
     return record
 
 
@@ -141,6 +153,7 @@ def append_capture_witness(
     error_class: str = "",
     session_id_hash: str = "",
     source_locator_hash: str = "",
+    capture_context: dict | None = None,
     max_bytes: int = DEFAULT_WITNESS_MAX_BYTES,
 ) -> Path:
     """Append one witness record and return the active journal path.
@@ -159,6 +172,7 @@ def append_capture_witness(
         error_class=error_class,
         session_id_hash=session_id_hash,
         source_locator_hash=source_locator_hash,
+        capture_context=capture_context,
     )
     data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     root_path = Path(root)
