@@ -206,6 +206,80 @@ state file은 두 가지를 보존한다: quarantine baseline과 provider별 sta
 monitor-private operational state로 보존하고, 손상 시 `state_unreadable`
 또는 `quarantine_baseline_unavailable` unknown으로 드러난다.
 
+## freshness relay (Phase 2)
+
+`raw-archive-freshness-relay`는 freshness monitor의 compact verdict JSON을
+approved ingress의 `POST /v1/raw-archive/freshness-report`로 보내는 별도
+launchd job이다. monitor job과 label/로그/실패 도메인을 분리하되, 독립적인
+reporter가 아니다 — monitor가 만든 최신 fresh report만 전송한다.
+
+핵심 의존관계(Phase 2 설계 §8.1): relay는 freshness gate(기본
+`--max-report-age-seconds 360`)를 제품 안에서 강제한다. monitor가 죽으면
+마지막 report는 gate window 안에서만 relay되고 이후 전송이 멈추므로
+server-side deadman(`received_at` staleness)이 monitor 사망을 잡을 수 있다.
+오래된 report를 계속 재전송하면 `received_at`이 fresh해져 monitor 사망을
+숨기므로, gate를 넓혀 "전송률을 개선"하는 것은 금지다. retry queue와
+backoff는 없다 — latest-only semantics이므로 다음 tick이 최신 상태를 다시
+보내면 된다.
+
+privacy: machine id는 body/header 어느 곳에도 넣지 않는다. server가
+credential(`X-Raw-Archive-Credential`)에서 machine id를 유도한다. relay는
+report 원문 bytes를 검증 후 그대로 전송한다(byte-transparent). 검증은
+구조적이다 — schema의 모든 문자열 값이 fixed token/enum/timestamp이므로
+통과하는 report에는 경로·session id·machine id·token이 들어갈 필드 자체가
+없다. malformed/stale/future/oversized report는 전송하지 않는다.
+
+### relay argv 계약
+
+```
+raw-archive-freshness-relay.sh \
+  <absolute raw-archive-freshness-relay executable> \
+  <absolute freshness monitor report log> \
+  <approved local ingress URL> \
+  <absolute credential file> \
+  <absolute relay state file> \
+  <absolute jq executable>
+```
+
+시작 전 검증(실패 시 relay를 한 번도 호출하지 않고 rc 2): 6개 인수, 빈 값
+없음, executable/jq는 절대 경로의 실행 가능한 일반 파일, report log는
+symlink가 아니며 parent가 존재, credential은 symlink가 아닌 기존 일반
+파일, state file은 절대 경로이며 parent가 존재, ingress는 drain과 같은
+승인 loopback endpoint만.
+
+### relay 출력 계약
+
+tick당 compact outcome JSON 정확히 한 줄:
+
+```json
+{"schema_version":"dendrite_raw_archive_freshness_relay.v1","at":"<utc>","outcome":"accepted","http_status":200,"report_checked_at":"<utc>","report_age_seconds":12,"consecutive_failures":0,"detail":""}
+```
+
+outcome과 wrapper rc는 `accepted`=0, `rejected_http`/`ingress_unreachable`=1,
+`credential_missing`=2, `report_missing`/`report_malformed`/`report_stale`=3이다.
+relay의 rc와 출력이 malformed/crash면 wrapper는 `internal_error` fallback 한
+줄로 강제하고 rc 3이다. POST 실패는 outcome line과 relay state file의
+`consecutive_failures`로만 식별한다 — 로컬 로그가 연속 실패의 유일한
+기록이며 재시도 큐는 없다.
+
+### relay launchd와 rollback
+
+`com.dendrite.raw-archive-freshness-relay.plist.example`을 참고한다.
+
+- label `com.dendrite.raw-archive-freshness-relay`
+- `StartInterval=180`(monitor cadence와 동일), `RunAtLoad=true`, KeepAlive 없음
+- 전용 stdout/stderr 로그, tick당 compact outcome JSON 한 줄
+
+relay만 끄는 rollback:
+
+```bash
+launchctl bootout gui/<uid>/com.dendrite.raw-archive-freshness-relay
+```
+
+그 뒤 설치한 plist 사본만 제거한다. relay state file과 로그는 보존한다.
+monitor job, spool, quarantine, credential, drain job은 relay rollback에서
+절대 건드리지 않는다.
+
 ## freshness launchd와 rollback
 
 `com.dendrite.raw-archive-freshness.plist.example`을 참고한다.
@@ -250,13 +324,15 @@ drain plist는 freshness rollback에서 절대 건드리지 않는다. runtime �
   바이트). freshness는 tick당 정확히 1줄 × 180초 간격 ≈ 최대 480줄/일이다.
   무한 적재 위험은 낮지만 rotation은 둔다.
 - 권장 경로: `~/Library/Logs/dendrite/raw-archive-drain.log`,
-  `~/Library/Logs/dendrite/raw-archive-freshness.log`
+  `~/Library/Logs/dendrite/raw-archive-freshness.log`,
+  `~/Library/Logs/dendrite/raw-archive-freshness-relay.log`
 - newsyslog 예시(`/etc/newsyslog.d/dendrite-raw-archive.conf`):
 
   ```
   # logfilename                    owner:group  mode  count  size(KB)  when  flags
   /Users/OPERATOR/Library/Logs/dendrite/raw-archive-drain.log  :  600  7  512  *  NZ
   /Users/OPERATOR/Library/Logs/dendrite/raw-archive-freshness.log  :  600  7  512  *  NZ
+  /Users/OPERATOR/Library/Logs/dendrite/raw-archive-freshness-relay.log  :  600  7  512  *  NZ
   ```
 
   newsyslog 적용과 rotation에 따른 job 재오픈은 이 문서와 분리된 운영 적용
@@ -351,3 +427,6 @@ omp/hermes 외 scope가 없는지 확인한다. 끄기:
 - `raw-archive-freshness.sh` — freshness wrapper 본체
 - `raw-archive-freshness.test.sh` — freshness stub 기반 자가 검증(실제 시스템 비접촉)
 - `com.dendrite.raw-archive-freshness.plist.example` — freshness launchd 예제
+- `raw-archive-freshness-relay.sh` — relay wrapper 본체
+- `raw-archive-freshness-relay.test.sh` — relay stub 기반 자가 검증(실제 시스템 비접촉)
+- `com.dendrite.raw-archive-freshness-relay.plist.example` — relay launchd 예제
