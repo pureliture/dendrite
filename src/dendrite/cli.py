@@ -18,6 +18,11 @@ from .providers.hook_plan import build_provider_hook_plan
 from .source_catalog import resolve_source_ref, scan_source_catalog
 from .capture_spool import TranscriptCaptureSpool
 from .spool_maintenance import build_hook_doctor_report, coalesce_spool_duplicates, requeue_quarantine
+from .spool_retention import (
+    SpoolRetentionPolicy,
+    disabled_spool_retention_summary,
+    run_spool_retention_maintenance,
+)
 from .transcript_drain import drain_transcript_spool_once, drain_transcript_spools_once
 from .raw_cli import raw_capture_command, raw_catchup_command, raw_credential_command, raw_drain_command, raw_quarantine_command
 from .transcript_ingest import IngressQueueClient
@@ -138,6 +143,18 @@ def main(argv: list[str] | None = None) -> int:
             print_json({"status": "error", "error_class": "spool_required"})
             return 2
         extra_spools = [*spool_args, *(args.extra_spool_dir or [])]
+        retention_policy = None
+        if args.spool_retention:
+            try:
+                retention_policy = SpoolRetentionPolicy(
+                    acked_max_age_seconds=args.spool_retention_acked_max_age_seconds,
+                    acked_max_items=args.spool_retention_acked_max_items,
+                    orphan_snapshot_min_age_seconds=args.spool_retention_orphan_snapshot_min_age_seconds,
+                    max_reap_items=args.spool_retention_max_items,
+                )
+            except ValueError:
+                print_json({"status": "error", "error_class": "invalid_spool_retention_policy"})
+                return 2
         ingress = IngressQueueClient(base_url=args.ingress_url, timeout_seconds=args.timeout_seconds)
         if extra_spools:
             spools = [TranscriptCaptureSpool(primary_spool), *map(TranscriptCaptureSpool, extra_spools)]
@@ -160,6 +177,24 @@ def main(argv: list[str] | None = None) -> int:
                 lock_ttl_seconds=args.lock_ttl_seconds,
                 stale_warning_seconds=args.stale_warning_seconds,
             )
+        retention_roots = []
+        seen_retention_roots = set()
+        for root in [primary_spool, *extra_spools]:
+            if root not in seen_retention_roots:
+                seen_retention_roots.add(root)
+                retention_roots.append(root)
+        if retention_policy is None:
+            retention_report = disabled_spool_retention_summary()
+        else:
+            retention_report = run_spool_retention_maintenance(
+                retention_roots,
+                policy=retention_policy,
+                lock_ttl_seconds=args.lock_ttl_seconds,
+            )
+        report["spool_retention"] = retention_report
+        report["mutation_performed"] = bool(report.get("mutation_performed")) or bool(
+            retention_report.get("mutation_performed")
+        )
         print_json(report)
         return 0 if report["status"] in {"idle", "queued", "requeued"} else 1
 

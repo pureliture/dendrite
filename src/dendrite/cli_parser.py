@@ -7,6 +7,12 @@ from .drain_lock import DEFAULT_LOCK_TTL_SECONDS
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS
+from .spool_retention import (
+    DEFAULT_ACKED_MAX_AGE_SECONDS,
+    DEFAULT_ACKED_MAX_ITEMS,
+    DEFAULT_ORPHAN_SNAPSHOT_MIN_AGE_SECONDS,
+    DEFAULT_REAP_MAX_ITEMS,
+)
 from .raw_drain import default_max_attempts, default_max_bytes, default_timeout_seconds
 
 
@@ -126,6 +132,36 @@ def build_parser() -> ArgumentParser:
     drain.add_argument("--requeue-recoverable-quarantine", action="store_true")
     drain.add_argument("--lock-ttl-seconds", type=float, default=DEFAULT_LOCK_TTL_SECONDS)
     drain.add_argument("--stale-warning-seconds", type=float, default=DEFAULT_STALE_WARNING_SECONDS)
+    drain.add_argument(
+        "--spool-retention",
+        action=BooleanOptionalAction,
+        default=True,
+        help="run bounded local terminal-residue retention after the drain tick",
+    )
+    drain.add_argument(
+        "--spool-retention-acked-max-age-seconds",
+        type=float,
+        default=DEFAULT_ACKED_MAX_AGE_SECONDS,
+        help="maximum terminal-state age for acked capture residue",
+    )
+    drain.add_argument(
+        "--spool-retention-acked-max-items",
+        type=int,
+        default=DEFAULT_ACKED_MAX_ITEMS,
+        help="maximum acked capture residue files retained per spool",
+    )
+    drain.add_argument(
+        "--spool-retention-orphan-snapshot-min-age-seconds",
+        type=float,
+        default=DEFAULT_ORPHAN_SNAPSHOT_MIN_AGE_SECONDS,
+        help="minimum age before an unreachable delivery snapshot may be reaped",
+    )
+    drain.add_argument(
+        "--spool-retention-max-items",
+        type=int,
+        default=DEFAULT_REAP_MAX_ITEMS,
+        help="maximum residue mutation attempts per spool in one drain tick",
+    )
 
     catchup = subparsers.add_parser("transcript-catchup", help="check pending/processing spools on session start and trigger drain if needed")
     catchup.add_argument("--spool", "--capture-spool", dest="capture_spool", default="", help="primary capture spool root")
