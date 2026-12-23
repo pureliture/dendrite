@@ -29,6 +29,13 @@ from .providers.locators import (
 )
 from .providers.normalize import resolve_provider_source_locator
 from .providers.registry import is_known_provider
+from .raw_capture_witness import (
+    CAPTURE_DEDUPLICATED,
+    CAPTURE_REJECTED,
+    CAPTURE_SPOOL_FAILED,
+    CAPTURE_SPOOLED,
+    try_append_capture_witness,
+)
 from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
@@ -107,21 +114,48 @@ def raw_capture_command(args) -> int:
     non_fatal = bool(getattr(args, "non_fatal", False))
     try:
         request = _capture_payload_from_args(args)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
+        error_class = _error_class(exc)
+        try_append_capture_witness(
+            getattr(args, "spool", ""),
+            event=CAPTURE_REJECTED,
+            provider=str(getattr(args, "provider", "") or ""),
+            error_class=error_class,
+        )
+        print_json({"status": "error", "error_class": error_class})
+        return 0 if non_fatal else 1
+    try:
         spool = RawArchiveSpool(args.spool)
         path, deduplicated = spool.enqueue(request)
-        print_json(
-            {
-                "status": "deduplicated" if deduplicated else "spooled",
-                "provider": request["provider"],
-                "source_locator_hash": request["source_locator_hash"],
-                "session_id_hash": request["session_id_hash"],
-                "entry_name": path.name,
-            }
-        )
-        return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
-        print_json({"status": "error", "error_class": _error_class(exc)})
+        error_class = _error_class(exc)
+        try_append_capture_witness(
+            getattr(args, "spool", ""),
+            event=CAPTURE_SPOOL_FAILED,
+            provider=str(request.get("provider") or ""),
+            error_class=error_class,
+            session_id_hash=str(request.get("session_id_hash") or ""),
+            source_locator_hash=str(request.get("source_locator_hash") or ""),
+        )
+        print_json({"status": "error", "error_class": error_class})
         return 0 if non_fatal else 1
+    try_append_capture_witness(
+        args.spool,
+        event=CAPTURE_DEDUPLICATED if deduplicated else CAPTURE_SPOOLED,
+        provider=str(request.get("provider") or ""),
+        session_id_hash=str(request.get("session_id_hash") or ""),
+        source_locator_hash=str(request.get("source_locator_hash") or ""),
+    )
+    print_json(
+        {
+            "status": "deduplicated" if deduplicated else "spooled",
+            "provider": request["provider"],
+            "source_locator_hash": request["source_locator_hash"],
+            "session_id_hash": request["session_id_hash"],
+            "entry_name": path.name,
+        }
+    )
+    return 0
 
 
 RAW_CATCHUP_SCHEMA_VERSION = "dendrite_raw_archive_catchup_result.v1"
