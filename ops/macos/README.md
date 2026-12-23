@@ -1,7 +1,10 @@
-# macOS raw-archive 주기적 fallback drain
+# macOS raw-archive fallback drain과 freshness 감시
 
 이 디렉터리는 Mac host-native 운영 예제다. 제품 인터페이스가 아니며,
-Python 제품/서버 코드와 무관하게 배포 리뷰 단위로 관리한다.
+Python 제품/서버 코드와 무관하게 배포 리뷰 단위로 관리한다. drain은
+spool 상태를 바꾸는 write/network path이고, freshness는 spool entry를
+바꾸지 않는 read-only observation path다. 두 launchd job은 의도적으로
+분리한다.
 
 ## 목적과 범위
 
@@ -83,8 +86,128 @@ wrapper rc: 모든 scope가 정의된 비실패 status면 0, 하나라도 `faile
 
 이 요약만으로 **무유입과 유입 후 미커밋을 완전히 구분할 수 없다.**
 `idle`은 새 capture가 없는 정상 상태일 수도, capture가 spool에 도달하지
-못하는 장애일 수도 있다. capture→enqueue→ACK를 연결하는 감시는 별도
-산출(운영 관측 설계)로 다룬다.
+못하는 장애일 수도 있다. 이 구분은 아래 freshness monitor와 capture
+witness journal이 담당한다.
+
+## capture witness journal
+
+raw capture와 dispatcher는 사설 spool root 아래 `capture-witness.jsonl`에
+hash-only witness를 남긴다. 이 파일은 공개 출력이 아니라 freshness 판정을
+위한 내부 durable evidence다.
+
+허용 필드는 고정 토큰뿐이다: `schema_version`, `at`, `event`, `provider`,
+`error_class`, 필요한 경우 이미 계산된 `session_id_hash`,
+`source_locator_hash`. 원문 경로, 원문 session id, token/credential, transcript
+body, exception message는 기록하지 않는다.
+
+이벤트는 `capture_spooled`, `capture_deduplicated`, `capture_rejected`,
+`capture_spool_failed`, `dispatch_timeout`, `dispatch_launch_failed`,
+`dispatch_input_invalid`, `raw_drain_trigger_failed`다. witness append 실패는
+capture를 막지 않는다. 파일은 1MiB를 넘기기 직전 `capture-witness.jsonl.1`
+한 세대로 원자 회전하므로 디스크 상한은 회전 직후 기준 약 2MiB+현재 record다.
+mode는 0600, spool root는 0700을 유지한다.
+
+## freshness monitor
+
+`raw-archive-freshness`는 capture가 spool에 도달한 뒤 ACK까지의 채무를
+관측한다. quiet provider의 커밋 부재 자체는 alert 조건이 아니다. 판정은
+positive evidence인 live debt(`pending`+`processing`)와 provider별 relevant
+commit progress를 함께 본다.
+
+기본 임계값:
+
+- warning 15분, stall 후보 30분
+- 180초 tick에서 같은 provider가 연속 2회 stall 조건이면 `stalled` 확정
+- `attempts >= 4`인 entry는 다른 entry가 commit돼도 `retry_hot`으로 `degraded`
+- 최근 60분 capture/dispatcher 입력 실패 witness는 즉시 `degraded`
+- rollout baseline 이후 새로 나타난 quarantine은 `terminal_uncommitted`로
+  `degraded`
+
+monitor는 `RawArchiveSpool`을 instantiate하지 않는다. `os.scandir` 기반
+read-only scanner가 JSON을 메모리에서만 읽으며, spool 파일의 생성/수정/이동/
+삭제/chmod를 하지 않는다. 유일한 의도된 쓰기는 호출자가 지정하는 monitor-private
+state file이다. drain과 동시 실행돼 entry가 scan 도중 move되면 그 entry는
+malformed가 아니라 사라진 것으로 처리하고 다음 tick의 complete scan을 기다린다.
+
+`acked` payload에 `acknowledged_at`이 있으면 그것을 commit 시각으로 쓴다.
+없는 기존 entry는 파일 mtime fallback을 쓰고 `coverage.commit_time`이
+`mtime_fallback`으로 표시된다. 최근 ACK가 없으면 `no_recent_commit`이다.
+
+### freshness argv 계약
+
+```
+raw-archive-freshness.sh \
+  <absolute raw-archive-freshness executable> \
+  <absolute spool dir> \
+  <absolute freshness state file> \
+  <absolute jq executable>
+```
+
+시작 전 검증(실패 시 monitor를 한 번도 호출하지 않고 rc 2): 4개 인수, 빈 값
+없음, executable/jq는 절대 경로의 실행 가능한 일반 파일, spool은 symlink가
+아닌 기존 디렉터리, state file은 절대 경로이며 parent directory가 이미
+존재하고 symlink가 아니다. state file 자체는 첫 실행 전에는 없어도 된다.
+
+### freshness 출력 계약
+
+tick당 compact JSON 정확히 한 줄:
+
+```json
+{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy","input_state":"no_capture_observed_24h","checked_at":"<utc>","coverage":{"scan":"complete","commit_time":"no_recent_commit","witness":"absent"},"counts":{"pending":0,"processing":0,"live_debt":0,"quarantined":0,"legacy_quarantined":0,"new_quarantined":0,"invalid":0,"capture_events_24h":0,"capture_rejected_1h":0},"providers":{},"problems":[],"unknowns":[],"scan_truncated":false,"quarantine_baseline_at":"<utc-or-null>"}
+```
+
+status와 wrapper rc는 `healthy`=0, `degraded`/`stalled`=1,
+`misconfigured`=2, `unknown`=3이다. monitor의 rc와 JSON status가 모순되면
+wrapper는 그 출력을 신뢰하지 않고 compact `unknown`으로 강제한다. malformed
+JSON, crash, extra field, 원문 경로/session id/token처럼 보이는 문자열은
+전달하지 않는다. provider/status/count/age/fixed token/timestamp만 allowlist로
+통과한다.
+
+`input_state`는 alert verdict와 분리된 입력 관측 라벨이다.
+`no_capture_observed_24h`는 quiet provider의 정상 상태일 수 있으며 그 자체로
+alert가 아니다. `live_debt_present`는 입력은 왔지만 아직 ACK되지 않은 durable
+채무가 있다는 뜻이다.
+
+### rollout baseline과 state file
+
+첫 complete scan에서 발견한 기존 quarantine은 모두 rollout baseline에 기록하고
+alert하지 않는다. 이후 새 key의 quarantine만 `new_quarantined`로 보고한다.
+requeue 후 다시 quarantine되면 `quarantined_at`/mtime이 바뀌므로 새 실패
+episode로 간주한다. baseline 생성 시각은 report의
+`quarantine_baseline_at`이다.
+
+state file은 두 가지를 보존한다: quarantine baseline과 provider별 stall 연속
+2회 확인 후보. 이 파일을 지우면 현재 quarantine inventory가 다시 baseline으로
+간주되어 신규/기존 구분이 초기화된다. 따라서 state file은 로그가 아니라
+monitor-private operational state로 보존하고, 손상 시 `state_unreadable`
+또는 `quarantine_baseline_unavailable` unknown으로 드러난다.
+
+## freshness launchd와 rollback
+
+`com.dendrite.raw-archive-freshness.plist.example`을 참고한다.
+
+- label `com.dendrite.raw-archive-freshness`
+- `StartInterval=180`, `RunAtLoad=true`, KeepAlive 없음
+- 전용 stdout/stderr 로그, tick당 compact JSON 한 줄
+- drain job과 별도 label/로그/실패 도메인
+
+설치 전 `<runtimes>/<sha>/venv/bin/raw-archive-freshness --help`가 rc 0인지
+확인하고, plist `/REPLACE/` 치환 사본만 설치한다. bootstrap 후 첫 tick에서
+한 줄 JSON, status/coverage/count 필드, 비밀·원문 경로·session id 부재를
+확인한다.
+
+freshness만 끄는 rollback:
+
+```bash
+launchctl bootout gui/<uid>/com.dendrite.raw-archive-freshness
+```
+
+그 뒤 설치한 plist 사본만 제거한다. state file과 로그는 사후 분석용으로
+보존하는 것이 기본이다. spool entry, quarantine inventory, credential,
+drain plist는 freshness rollback에서 절대 건드리지 않는다. runtime 자체의
+회귀가 확인된 경우에만 기존 immutable runtime rollback 절차로 current를
+직전 타깃으로 되돌리고, rollback 후 drain/freshness entrypoint를 다시
+실행해 확인한다.
 
 ## launchd
 
@@ -99,14 +222,17 @@ wrapper rc: 모든 scope가 정의된 비실패 status면 0, 하나라도 `faile
 
 ## 로그 정책
 
-- 볼륨 상한: tick당 최대 2줄 × 180초 간격 ≈ 최대 960줄/일(한 줄 수백
-  바이트). 무한 적재 위험은 낮지만 rotation은 둔다.
-- 권장 경로: `~/Library/Logs/dendrite/raw-archive-drain.log`
+- drain 볼륨 상한: tick당 최대 2줄 × 180초 간격 ≈ 최대 960줄/일(한 줄 수백
+  바이트). freshness는 tick당 정확히 1줄 × 180초 간격 ≈ 최대 480줄/일이다.
+  무한 적재 위험은 낮지만 rotation은 둔다.
+- 권장 경로: `~/Library/Logs/dendrite/raw-archive-drain.log`,
+  `~/Library/Logs/dendrite/raw-archive-freshness.log`
 - newsyslog 예시(`/etc/newsyslog.d/dendrite-raw-archive.conf`):
 
   ```
   # logfilename                    owner:group  mode  count  size(KB)  when  flags
   /Users/OPERATOR/Library/Logs/dendrite/raw-archive-drain.log  :  600  7  512  *  NZ
+  /Users/OPERATOR/Library/Logs/dendrite/raw-archive-freshness.log  :  600  7  512  *  NZ
   ```
 
   newsyslog 적용과 rotation에 따른 job 재오픈은 이 문서와 분리된 운영 적용
@@ -128,6 +254,7 @@ host별 절대값 placeholder이고, token·machine id·원문 경로는 어디�
    - `<runtimes>/<sha>/venv/bin/python -c "import dendrite"` rc 0
    - `<runtimes>/<sha>/venv/bin/raw-archive-drain --help` rc 0이고
      `--provider` 포함
+   - `<runtimes>/<sha>/venv/bin/raw-archive-freshness --help` rc 0
    - 나머지 entrypoint `--help` rc 0
 3. 전환은 current와 **같은 parent 안에서** 새 symlink를 만든 뒤 rename:
 
@@ -194,6 +321,9 @@ omp/hermes 외 scope가 없는지 확인한다. 끄기:
 
 ## 파일
 
-- `raw-archive-drain-tick.sh` — wrapper 본체
-- `raw-archive-drain-tick.test.sh` — stub 기반 자가 검증(실제 시스템 비접촉)
-- `com.dendrite.raw-archive-drain.plist.example` — launchd 예제
+- `raw-archive-drain-tick.sh` — drain wrapper 본체
+- `raw-archive-drain-tick.test.sh` — drain stub 기반 자가 검증(실제 시스템 비접촉)
+- `com.dendrite.raw-archive-drain.plist.example` — drain launchd 예제
+- `raw-archive-freshness.sh` — freshness wrapper 본체
+- `raw-archive-freshness.test.sh` — freshness stub 기반 자가 검증(실제 시스템 비접촉)
+- `com.dendrite.raw-archive-freshness.plist.example` — freshness launchd 예제

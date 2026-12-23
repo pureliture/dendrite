@@ -514,6 +514,7 @@ def _process_one(
                 "content_sha256": content_sha256,
                 "last_content_size": size,
                 "committed_http_status": status,
+                "acknowledged_at": utc_now_iso(),
             }
         )
         payload.pop("last_error_class", None)

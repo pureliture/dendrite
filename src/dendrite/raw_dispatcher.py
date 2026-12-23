@@ -27,6 +27,13 @@ from pathlib import Path
 
 from .cli_handlers import print_json
 from .providers.registry import supported_names
+from .raw_capture_witness import (
+    DISPATCH_INPUT_INVALID,
+    DISPATCH_LAUNCH_FAILED,
+    DISPATCH_TIMEOUT,
+    RAW_DRAIN_TRIGGER_FAILED,
+    try_append_capture_witness,
+)
 from .raw_spool import safe_error_token
 
 DISPATCH_PLAN_SCHEMA_VERSION = "dendrite_capture_dispatch_plan.v1"
@@ -54,6 +61,27 @@ class DispatchInputError(ValueError):
 
 Runner = Callable[..., subprocess.CompletedProcess]
 DrainSpawner = Callable[[Sequence[str]], bool]
+
+
+def _append_dispatch_witness(root, *, event: str, provider: str = "", error_class: str = "") -> None:
+    if not root:
+        return
+    try_append_capture_witness(
+        root,
+        event=event,
+        provider=provider,
+        error_class=error_class,
+    )
+
+
+def _payload_provider_token(payload_bytes: bytes) -> str:
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8", errors="replace"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return safe_error_token(payload.get("provider") or "", "")
 
 
 def _resolve_child_command(
@@ -289,6 +317,7 @@ def run_capture_dispatch(
     *,
     runner: Runner | None = None,
     timeout_seconds: float = 30.0,
+    witness_root: str | None = None,
 ) -> dict:
     """Invoke both planned captures with the same payload bytes.
 
@@ -303,12 +332,26 @@ def run_capture_dispatch(
         try:
             completed = invoke(argv, input_bytes=payload_bytes, timeout_seconds=timeout_seconds)
         except subprocess.TimeoutExpired:
+            if name == RAW_CAPTURE_NAME:
+                _append_dispatch_witness(
+                    witness_root,
+                    event=DISPATCH_TIMEOUT,
+                    provider=str(plan.get("provider") or ""),
+                    error_class="dispatch_timeout",
+                )
             calls.append(
                 {"name": name, "returncode": 1, "status": "error", "error_class": "dispatch_timeout"}
             )
             outcomes.append(False)
             continue
         except OSError:
+            if name == RAW_CAPTURE_NAME:
+                _append_dispatch_witness(
+                    witness_root,
+                    event=DISPATCH_LAUNCH_FAILED,
+                    provider=str(plan.get("provider") or ""),
+                    error_class="dispatch_launch_failed",
+                )
             calls.append(
                 {"name": name, "returncode": 1, "status": "error", "error_class": "dispatch_launch_failed"}
             )
@@ -390,11 +433,18 @@ def main(
             no_raw_drain=args.no_raw_drain,
         )
     except DispatchInputError as exc:
+        error_class = safe_error_token(str(exc), "dispatch_input_invalid")
+        _append_dispatch_witness(
+            args.raw_spool,
+            event=DISPATCH_INPUT_INVALID,
+            provider=str(args.provider or "") or _payload_provider_token(data),
+            error_class=error_class,
+        )
         print_json(
             {
                 "schema_version": DISPATCH_RESULT_SCHEMA_VERSION,
                 "status": "error",
-                "error_class": safe_error_token(str(exc), "dispatch_input_invalid"),
+                "error_class": error_class,
             }
         )
         return 2
@@ -406,6 +456,7 @@ def main(
         plan,
         runner=runner,
         timeout_seconds=args.timeout_seconds,
+        witness_root=args.raw_spool,
     )
     # Event-style raw drain trigger after both captures were attempted.
     # Hook-safe: spawn failure only flips the flag, never status/exit.
@@ -417,6 +468,13 @@ def main(
             triggered = bool((drain_spawner or spawn_detached_raw_drain)(drain_argv))
         except Exception:  # noqa: BLE001 - hook-safe boundary
             triggered = False
+    if drain_argv and not triggered:
+        _append_dispatch_witness(
+            args.raw_spool,
+            event=RAW_DRAIN_TRIGGER_FAILED,
+            provider=str(plan.get("provider") or ""),
+            error_class="raw_drain_trigger_failed",
+        )
     report["raw_drain_triggered"] = triggered
     print_json(report)
     if args.strict and report["status"] != "ok":

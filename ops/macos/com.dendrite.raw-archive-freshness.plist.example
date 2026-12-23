@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.dendrite.raw-archive-freshness.plist.example
+
+  Host-native read-only capture→ACK freshness monitor for the raw archive
+  spool. Copy this file after replacing every /REPLACE/... placeholder with
+  the reviewed absolute value for the target host, then install it as the
+  operator user's LaunchAgent. This file contains no secrets and the
+  freshness report must never contain source paths, session ids, machine
+  ids, entry names, hashes, credentials, or exception text.
+
+  The monitor is deliberately separate from com.dendrite.raw-archive-drain:
+  drain is a write/network path, while freshness is an observation path.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dendrite.raw-archive-freshness</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/REPLACE/WITH/ops/macos/raw-archive-freshness.sh</string>
+        <string>/REPLACE/WITH/runtime/venv/bin/raw-archive-freshness</string>
+        <string>/REPLACE/WITH/raw-capture-spool</string>
+        <string>/REPLACE/WITH/raw-archive-freshness-state.json</string>
+        <string>/REPLACE/WITH/jq</string>
+    </array>
+
+    <!-- Match the fallback drain cadence without sharing its failure domain. -->
+    <key>StartInterval</key>
+    <integer>180</integer>
+
+    <!-- A heartbeat soon after boot/login makes checker-silence detection useful. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!--
+      No KeepAlive on purpose: this is a periodic bounded observation job,
+      not a resident daemon. One label never runs concurrently with itself.
+    -->
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <!--
+      Exactly one compact JSON line per tick. Rotate per the log policy in
+      README.md. stderr is joined here only as a defensive sink; the wrapper
+      emits nothing on stderr except usage validation errors.
+    -->
+    <key>StandardOutPath</key>
+    <string>/REPLACE/WITH/logs/raw-archive-freshness.log</string>
+    <key>StandardErrorPath</key>
+    <string>/REPLACE/WITH/logs/raw-archive-freshness.log</string>
+</dict>
+</plist>
