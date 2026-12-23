@@ -106,6 +106,10 @@ summary=$("$jq_bin" -c --arg checked_at_fallback "$checked_at" '
             retry_hot: num($provider; "retry_hot"),
             capture_events_24h: num($provider; "capture_events_24h"),
             capture_rejected_1h: num($provider; "capture_rejected_1h"),
+            capture_noise_confirmed_1h: num($provider; "capture_noise_confirmed_1h"),
+            capture_unclassified_1h: num($provider; "capture_unclassified_1h"),
+            capture_loss_suspected_1h: num($provider; "capture_loss_suspected_1h"),
+            capture_recovered_1h: num($provider; "capture_recovered_1h"),
             drain_trigger_failed_1h: num($provider; "drain_trigger_failed_1h"),
             quarantined: num($provider; "quarantined"),
             legacy_quarantined: num($provider; "legacy_quarantined"),
@@ -131,7 +135,11 @@ summary=$("$jq_bin" -c --arg checked_at_fallback "$checked_at" '
             new_quarantined: num($r.counts; "new_quarantined"),
             invalid: num($r.counts; "invalid"),
             capture_events_24h: num($r.counts; "capture_events_24h"),
-            capture_rejected_1h: num($r.counts; "capture_rejected_1h")
+            capture_rejected_1h: num($r.counts; "capture_rejected_1h"),
+            capture_noise_confirmed_1h: num($r.counts; "capture_noise_confirmed_1h"),
+            capture_unclassified_1h: num($r.counts; "capture_unclassified_1h"),
+            capture_loss_suspected_1h: num($r.counts; "capture_loss_suspected_1h"),
+            capture_recovered_1h: num($r.counts; "capture_recovered_1h")
         },
         providers: (
             if (($r.providers // {}) | type) == "object" then
@@ -149,7 +157,18 @@ summary=$("$jq_bin" -c --arg checked_at_fallback "$checked_at" '
             | select(type == "object")
             | {
                 code: token(.code; "unknown_problem"),
-                provider: token(.provider; "unknown")
+                provider: token(.provider; "unknown"),
+                severity: enum_token(.severity; ["info", "warning", "degraded", "alert"]; "info"),
+                capture_classification: enum_token(.capture_classification; ["noise_confirmed", "loss_suspected", "unclassified", "recovered_capture", "unknown"]; "unknown")
+            }
+        ],
+        signals: [
+            (($r.signals // []) | if type == "array" then .[]? else empty end)
+            | select(type == "object")
+            | {
+                code: token(.code; "unknown_signal"),
+                provider: token(.provider; "unknown"),
+                severity: enum_token(.severity; ["info", "warning", "degraded", "alert"]; "info")
             }
         ],
         unknowns: ([
@@ -171,9 +190,10 @@ if [ -z "${summary:-}" ]; then
         input_state:"input_observability_unknown",
         checked_at:$checked_at,
         coverage:{scan:"unknown",commit_time:"unknown",witness:"unknown"},
-        counts:{pending:0,processing:0,live_debt:0,quarantined:0,legacy_quarantined:0,new_quarantined:0,invalid:0,capture_events_24h:0,capture_rejected_1h:0},
+        counts:{pending:0,processing:0,live_debt:0,quarantined:0,legacy_quarantined:0,new_quarantined:0,invalid:0,capture_events_24h:0,capture_rejected_1h:0,capture_noise_confirmed_1h:0,capture_unclassified_1h:0,capture_loss_suspected_1h:0,capture_recovered_1h:0},
         providers:{},
         problems:[],
+        signals:[],
         unknowns:["freshness_output_invalid"],
         scan_truncated:false,
         quarantine_baseline_at:null
@@ -196,9 +216,10 @@ if [ "$summary_invalid" -eq 0 ] && [ "$child_rc" -ne "$expected_rc" ]; then
         input_state:"input_observability_unknown",
         checked_at:$checked_at,
         coverage:{scan:"unknown",commit_time:"unknown",witness:"unknown"},
-        counts:{pending:0,processing:0,live_debt:0,quarantined:0,legacy_quarantined:0,new_quarantined:0,invalid:0,capture_events_24h:0,capture_rejected_1h:0},
+        counts:{pending:0,processing:0,live_debt:0,quarantined:0,legacy_quarantined:0,new_quarantined:0,invalid:0,capture_events_24h:0,capture_rejected_1h:0,capture_noise_confirmed_1h:0,capture_unclassified_1h:0,capture_loss_suspected_1h:0,capture_recovered_1h:0},
         providers:{},
         problems:[],
+        signals:[],
         unknowns:["freshness_exit_status_mismatch"],
         scan_truncated:false,
         quarantine_baseline_at:null

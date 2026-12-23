@@ -27,6 +27,7 @@ from pathlib import Path
 
 from .cli_handlers import print_json
 from .providers.registry import supported_names
+from .raw_capture_classification import detect_provider_runtime, normalize_provider_runtime
 from .raw_capture_witness import (
     DISPATCH_INPUT_INVALID,
     DISPATCH_LAUNCH_FAILED,
@@ -191,6 +192,7 @@ def build_capture_dispatch_plan(
     credential_backend: str = "",
     no_raw_drain: bool = False,
     allowed_roots: Iterable[str] = (),
+    provider_runtime: str = "",
 ) -> dict:
     """Plan both capture calls for one hook payload (no execution, no payload reads).
 
@@ -231,6 +233,9 @@ def build_capture_dispatch_plan(
         "--stdin-json",
         "--non-fatal",
     ]
+    runtime_token = normalize_provider_runtime(provider_runtime)
+    if runtime_token != "unknown":
+        raw_argv.extend(["--provider-runtime", runtime_token])
     if str(machine_id or "").strip():
         raw_argv.extend(["--machine-id", str(machine_id).strip()])
     if str(credential_file or "").strip():
@@ -398,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--credential-file", default="", help="credential file forwarded to raw-archive-capture (machine_id resolution) and the raw drain trigger")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"], help="credential backend forwarded to raw-archive-capture and the raw drain trigger")
     parser.add_argument("--no-raw-drain", action="store_true", help="do not spawn the detached raw-archive-drain trigger")
+    parser.add_argument("--provider-runtime", default="", help="positive runtime-origin token; default is best-effort parent-process detection")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="per-child timeout")
     parser.add_argument("--dry-run", action="store_true", help="print the dispatch plan only; call neither capture")
     parser.add_argument("--strict", action="store_true", help="exit 1 unless both captures succeed (default: hook-safe exit 0)")
@@ -415,6 +421,9 @@ def main(
     data = stdin_bytes if stdin_bytes is not None else sys.stdin.buffer.read()
     try:
         payload = parse_hook_payload(data)
+        provider_runtime = normalize_provider_runtime(args.provider_runtime)
+        if provider_runtime == "unknown":
+            provider_runtime = detect_provider_runtime()
         plan = build_capture_dispatch_plan(
             payload,
             provider=args.provider,
@@ -431,6 +440,7 @@ def main(
             credential_file=args.credential_file,
             credential_backend=args.credential_backend,
             no_raw_drain=args.no_raw_drain,
+            provider_runtime=provider_runtime,
         )
     except DispatchInputError as exc:
         error_class = safe_error_token(str(exc), "dispatch_input_invalid")
