@@ -56,6 +56,8 @@ printf '{"machine_id":"fixture","token":"fixture"}\n' >"$cred"
 # validation must not require them.
 omp_root="$work/omp-root"
 hermes_root="$work/hermes-root"
+devin_root="$work/devin-root"
+opencode_root="$work/opencode-root"
 ingress="http://127.0.0.1:18080"
 
 sep=$(printf '\037')
@@ -64,6 +66,20 @@ build_expected() {
     local out="" a
     for a in "$@"; do out="$out$a$sep"; done
     printf '%s' "$out"
+}
+
+make_idle_fixture() {
+    # $1 = control directory: devin/opencode default to a defined idle
+    # outcome so scenarios can focus on omp/hermes behaviour.
+    local ctrl=$1 provider
+    for provider in devin opencode; do
+        if [ ! -f "$ctrl/$provider.stdout" ]; then
+            printf '%s\n' '{"status":"idle","attempted":0,"acked":0,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}' >"$ctrl/$provider.stdout"
+        fi
+        if [ ! -f "$ctrl/$provider.rc" ]; then
+            printf '0\n' >"$ctrl/$provider.rc"
+        fi
+    done
 }
 
 make_stub() {
@@ -99,7 +115,7 @@ wrc=0
 run_tick() {
     # $1 = stub path; remaining args are the standard valid fixture set.
     local stub=$1
-    "$wrapper" "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" \
+    "$wrapper" "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root" \
         >"$work/wout" 2>"$work/werr"
     wrc=$?
 }
@@ -132,22 +148,30 @@ cat >"$ctrl/hermes.stdout" <<'EOF'
 EOF
 printf '1\n' >"$ctrl/hermes.rc"
 printf 'BAIT_STDERR_SECRET\n' >"$ctrl/hermes.stderr"
+printf '%s\n' '{"status":"acked","attempted":1,"acked":1,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}' >"$ctrl/devin.stdout"
+printf '0\n' >"$ctrl/devin.rc"
+printf '%s\n' '{"status":"quarantined","attempted":1,"acked":0,"retry_pending":0,"quarantined":1,"oversized":0,"stale_count":0}' >"$ctrl/opencode.stdout"
+printf '1\n' >"$ctrl/opencode.rc"
 
 run_tick "$stub"
 check_eq "S1 wrapper rc is 0 for defined statuses" "0" "$wrc"
-check_eq "S1 exactly two drain calls" "2" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
+check_eq "S1 exactly four drain calls" "4" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
 
 exp1=$(build_expected --once --spool "$spool" --ingress-url "$ingress" --credential-file "$cred" --provider omp --allowed-root "$omp_root" --max-items 1)
 exp2=$(build_expected --once --spool "$spool" --ingress-url "$ingress" --credential-file "$cred" --provider hermes --allowed-root "$hermes_root" --max-items 1)
+exp3=$(build_expected --once --spool "$spool" --ingress-url "$ingress" --credential-file "$cred" --provider devin --allowed-root "$devin_root" --max-items 1)
+exp4=$(build_expected --once --spool "$spool" --ingress-url "$ingress" --credential-file "$cred" --provider opencode --allowed-root "$opencode_root" --max-items 1)
 check_eq "S1 omp argv exact" "$exp1" "$(line_of 1 "$ctrl/calls.log")"
 check_eq "S1 hermes argv exact" "$exp2" "$(line_of 2 "$ctrl/calls.log")"
+check_eq "S1 devin argv exact" "$exp3" "$(line_of 3 "$ctrl/calls.log")"
+check_eq "S1 opencode argv exact" "$exp4" "$(line_of 4 "$ctrl/calls.log")"
 if grep -q -- "--timeout-seconds" "$ctrl/calls.log"; then
     bad "S1 timeout override must not be passed"
 else
     ok "S1 no timeout override (product defaults preserved)"
 fi
 
-check_eq "S1 two summary lines" "2" "$(wc -l <"$work/wout" | tr -d ' ')"
+check_eq "S1 four summary lines" "4" "$(wc -l <"$work/wout" | tr -d ' ')"
 l1=$(line_of 1 "$work/wout")
 l2=$(line_of 2 "$work/wout")
 check_eq "S1 omp status acked" "acked" "$(field "$l1" status)"
@@ -157,6 +181,13 @@ check_eq "S1 omp stale_count passthrough" "2" "$(field "$l1" stale_count)"
 check_eq "S1 hermes status retry_pending" "retry_pending" "$(field "$l2" status)"
 check_eq "S1 hermes retry_pending count" "1" "$(field "$l2" retry_pending)"
 check_eq "S1 hermes provider field" "hermes" "$(field "$l2" provider)"
+l3=$(line_of 3 "$work/wout")
+l4=$(line_of 4 "$work/wout")
+check_eq "S1 devin provider field" "devin" "$(field "$l3" provider)"
+check_eq "S1 devin status acked" "acked" "$(field "$l3" status)"
+check_eq "S1 opencode provider field" "opencode" "$(field "$l4" provider)"
+check_eq "S1 opencode status quarantined" "quarantined" "$(field "$l4" status)"
+check_eq "S1 opencode quarantined count" "1" "$(field "$l4" quarantined)"
 check_eq "S1 summary keys exactly allowlisted" \
     '["acked","attempted","oversized","provider","quarantined","retry_pending","stale_count","status"]' \
     "$(printf '%s' "$l1" | "$jq_bin" -c 'keys' 2>/dev/null)"
@@ -173,13 +204,14 @@ check_absent "S1 no spool path on stderr" "$spool" "$work/werr"
 # already_running is benign and never blocks the next scope.
 ctrl="$work/s2"
 stub=$(make_stub "$ctrl")
+make_idle_fixture "$ctrl"
 printf '%s\n' '{"status":"already_running","attempted":0,"acked":0,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0,"lock_stale":false,"depth_counts":{}}' >"$ctrl/omp.stdout"
 printf '0\n' >"$ctrl/omp.rc"
 printf '%s\n' '{"status":"acked","attempted":1,"acked":1,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}' >"$ctrl/hermes.stdout"
 printf '0\n' >"$ctrl/hermes.rc"
 
 run_tick "$stub"
-check_eq "S2 both scopes still run after already_running" "2" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
+check_eq "S2 all scopes still run after already_running" "4" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
 check_eq "S2 omp status already_running" "already_running" "$(field "$(line_of 1 "$work/wout")" status)"
 check_eq "S2 hermes still acked" "acked" "$(field "$(line_of 2 "$work/wout")" status)"
 check_eq "S2 wrapper rc 0 for already_running" "0" "$wrc"
@@ -188,6 +220,7 @@ check_eq "S2 wrapper rc 0 for already_running" "0" "$wrc"
 # Hard failure of omp must not block hermes; malformed output => failed.
 ctrl="$work/s3"
 stub=$(make_stub "$ctrl")
+make_idle_fixture "$ctrl"
 printf '%s\n' 'this is not json BAIT_TOKEN_VALUE' >"$ctrl/omp.stdout"
 printf '%s\n' 'crash trace BAIT_STDERR_SECRET' >"$ctrl/omp.stderr"
 printf '1\n' >"$ctrl/omp.rc"
@@ -195,7 +228,7 @@ printf '%s\n' '{"status":"acked","attempted":1,"acked":1,"retry_pending":0,"quar
 printf '0\n' >"$ctrl/hermes.rc"
 
 run_tick "$stub"
-check_eq "S3 hermes runs after omp crash" "2" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
+check_eq "S3 later scopes run after omp crash" "4" "$(wc -l <"$ctrl/calls.log" | tr -d ' ')"
 l1=$(line_of 1 "$work/wout")
 check_eq "S3 omp malformed becomes failed" "failed" "$(field "$l1" status)"
 check_eq "S3 omp failed counts zeroed" "0" "$(field "$l1" attempted)"
@@ -209,6 +242,7 @@ check_absent "S3 no crash trace on wrapper stderr" "BAIT_STDERR_SECRET" "$work/w
 # Wrong-typed integer fields coerce to zero; quarantined is not failure.
 ctrl="$work/s4"
 stub=$(make_stub "$ctrl")
+make_idle_fixture "$ctrl"
 printf '%s\n' '{"status":"quarantined","attempted":"9","acked":true,"retry_pending":null,"quarantined":1.7,"oversized":0,"stale_count":"x"}' >"$ctrl/omp.stdout"
 printf '1\n' >"$ctrl/omp.rc"
 printf '%s\n' '{"status":"idle","attempted":0,"acked":0,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}' >"$ctrl/hermes.stdout"
@@ -250,33 +284,40 @@ validation_case() {
 }
 
 validation_case "V1 wrong arg count" \
-    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root"
+    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
 validation_case "V2 relative spool" \
-    "$stub" "relative/spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "relative/spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V3 empty omp root" \
-    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "" "$hermes_root"
+    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V4 drain not executable" \
-    "$plain" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$plain" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V5 jq not executable" \
-    "$stub" "$spool" "$ingress" "$cred" "$plain" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "$ingress" "$cred" "$plain" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V6 https ingress rejected" \
-    "$stub" "$spool" "https://127.0.0.1:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "https://127.0.0.1:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V7 non-loopback ingress rejected" \
-    "$stub" "$spool" "http://10.0.0.9:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "http://10.0.0.9:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V8 wrong port rejected" \
-    "$stub" "$spool" "http://127.0.0.1:9999" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "http://127.0.0.1:9999" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V9 userinfo ingress rejected" \
-    "$stub" "$spool" "http://user@127.0.0.1:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "http://user@127.0.0.1:18080" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V10 path suffix rejected" \
-    "$stub" "$spool" "http://127.0.0.1:18080/path" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "http://127.0.0.1:18080/path" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V11 missing spool directory" \
-    "$stub" "$work/no-such-spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$work/no-such-spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
 validation_case "V12 missing credential file" \
-    "$stub" "$spool" "$ingress" "$work/no-such-cred" "$jq_bin" "$omp_root" "$hermes_root"
+    "$stub" "$spool" "$ingress" "$work/no-such-cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"
+
+validation_case "V14 relative devin root rejected" \
+    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "relative/devin" "$opencode_root"
+validation_case "V15 relative opencode root rejected" \
+    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "relative/opencode"
+validation_case "V16 empty opencode root rejected" \
+    "$stub" "$spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" ""
 
 # Validation errors must not echo offending values.
 rm -f "$ctrl/calls.log"
-"$wrapper" "$stub" "relative/spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" \
+"$wrapper" "$stub" "relative/spool" "$ingress" "$cred" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root" \
     >"$work/vout" 2>"$work/verr"
 check_absent "V13 validation error does not echo the offending value" "relative/spool" "$work/verr"
 

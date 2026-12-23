@@ -37,13 +37,23 @@ REASON_MISROUTED_IMPORTED_HOOK = "misrouted_imported_hook"
 REASON_CLAUDE_NONPERSISTENT = "claude_nonpersistent"
 REASON_CLAUDE_ZERO_TURN_PRINT = "claude_zero_turn_print"
 REASON_DEVIN_LEGACY_CONFIG_ROOT = "devin_legacy_config_root"
+REASON_OPENCODE_LEGACY_CONFIG_ROOT = "opencode_legacy_config_root"
 
 #: Root class tokens for ``allowed_root_classes``. Only exact canonical
 #: matches against well-known fixed locations are named; every other path
 #: collapses to ``other_root`` so no private path shape is ever recorded.
 DEVIN_LEGACY_CONFIG_ROOT_CLASS = "devin_legacy_config_root"
+OPENCODE_LEGACY_CONFIG_ROOT_CLASS = "opencode_legacy_config_root"
 OTHER_ROOT_CLASS = "other_root"
-ROOT_CLASSES = frozenset({DEVIN_LEGACY_CONFIG_ROOT_CLASS, OTHER_ROOT_CLASS})
+ROOT_CLASSES = frozenset({DEVIN_LEGACY_CONFIG_ROOT_CLASS, OPENCODE_LEGACY_CONFIG_ROOT_CLASS, OTHER_ROOT_CLASS})
+
+# Exact legacy config directories that transitional misconfigurations pinned
+# as the only allowed root, keyed by the home-relative path. Everything else
+# collapses to ``other_root``; no path content ever leaves this dimension.
+_LEGACY_CONFIG_ROOT_DIRS = {
+    ".devin": DEVIN_LEGACY_CONFIG_ROOT_CLASS,
+    ".config/opencode": OPENCODE_LEGACY_CONFIG_ROOT_CLASS,
+}
 MAX_ROOT_CLASSES = 8
 
 _AGENT_KINDS = frozenset({"main", "sub"})
@@ -214,12 +224,13 @@ def classify_allowed_root(root: object) -> str:
     canonical = _canonical_root_token_path(root)
     if canonical is None:
         return OTHER_ROOT_CLASS
-    try:
-        legacy = Path.home() / ".devin"
-    except (OSError, RuntimeError, ValueError):
-        return OTHER_ROOT_CLASS
-    if canonical == legacy:
-        return DEVIN_LEGACY_CONFIG_ROOT_CLASS
+    for relative, token in _LEGACY_CONFIG_ROOT_DIRS.items():
+        try:
+            legacy = Path.home() / relative
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if canonical == legacy:
+            return token
     return OTHER_ROOT_CLASS
 
 
@@ -351,7 +362,11 @@ def classify_capture_rejection(context: dict) -> tuple[str, str]:
     mode = str(context.get("invocation_mode") or "unknown")
     error_class = str(context.get("error_class") or "")
 
-    if provider == "devin" and error_class == "source_outside_allowed_root":
+    legacy_root_patterns = {
+        "devin": (DEVIN_LEGACY_CONFIG_ROOT_CLASS, REASON_DEVIN_LEGACY_CONFIG_ROOT),
+        "opencode": (OPENCODE_LEGACY_CONFIG_ROOT_CLASS, REASON_OPENCODE_LEGACY_CONFIG_ROOT),
+    }
+    if provider in legacy_root_patterns and error_class == "source_outside_allowed_root":
         # Transitional misconfiguration positive evidence: the hook was fired
         # by a pre-fix process whose cached config still pins the legacy
         # config directory as the only allowed root, while the trusted store
@@ -361,13 +376,14 @@ def classify_capture_rejection(context: dict) -> tuple[str, str]:
         # captures it. Exactness matters: a root set with anything beyond
         # the legacy directory — or a missing root dimension — stays
         # fail-closed below.
+        expected, reason = legacy_root_patterns[provider]
         classes = context.get("allowed_root_classes")
         if (
             isinstance(classes, list)
             and classes
-            and sorted(set(classes)) == [DEVIN_LEGACY_CONFIG_ROOT_CLASS]
+            and sorted(set(classes)) == [expected]
         ):
-            return CLASSIFICATION_NOISE_CONFIRMED, REASON_DEVIN_LEGACY_CONFIG_ROOT
+            return CLASSIFICATION_NOISE_CONFIRMED, reason
 
     if exists is True:
         return CLASSIFICATION_LOSS_SUSPECTED, REASON_EXISTING_SOURCE_NOT_CAPTURED

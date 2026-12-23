@@ -14,8 +14,11 @@ provider hook의 이벤트 drain이 기본 경로다. 그러나 이벤트 drain�
 pending이 무기한 남을 수 있다. `raw-archive-drain-tick.sh`는 이 공백만
 메꾸는 bounded fallback이다.
 
-- scope는 고정된 두 조합뿐이다: `omp` + `<omp root>`, `hermes` + `<hermes root>`.
-  hook이 실제로 사용하는 custom root와 정확히 일치해야 한다.
+- scope는 고정된 네 조합뿐이다: `omp` + `<omp root>`, `hermes` +
+  `<hermes root>`, `devin` + `<devin root>`, `opencode` + `<opencode root>`.
+  hook이 실제로 사용하는 custom root와 정확히 일치해야 한다. devin/opencode는
+  capture 시점 kick-drain이 기본 경로지만 transient 실패로 retry_pending이
+  생기면 주기적 재시도 경로가 없으므로 이 fallback이 그 공백만 메꾼다.
 - Claude는 이 fallback에 포함하지 않는다. pinned 구버전 runtime의
   unscoped drain이 shared spool을 오염시킬 수 있으므로, Claude는 runtime
   교정 rollout(별도 런북)으로만 다룬다.
@@ -32,12 +35,14 @@ raw-archive-drain-tick.sh \
   <absolute credential file> \
   <absolute jq executable> \
   <omp root> \
-  <hermes root>
+  <hermes root> \
+  <devin root> \
+  <opencode root>
 ```
 
 시작 전 검증(실패 시 drain을 한 번도 호출하지 않고 rc 2):
 
-- 7개 인수, 빈 값 없음
+- 9개 인수, 빈 값 없음
 - executable/spool/credential/jq/root 인수는 절대 경로
 - drain executable과 jq는 실행 가능, spool은 존재하는 디렉터리,
   credential은 존재하는 일반 파일
@@ -52,7 +57,7 @@ root는 존재하지 않아도 된다. root는 정책 namespace이며, 해당 pr
 
 ## 동작
 
-- `omp` → `hermes` 순서로 각 scope당 정확히 한 번씩만:
+- `omp` → `hermes` → `devin` → `opencode` 순서로 각 scope당 정확히 한 번씩만:
   `raw-archive-drain --once --spool ... --ingress-url ... --credential-file ...
   --provider <p> --allowed-root <root> --max-items 1`
 - timeout/retry/budget은 제품 기본값을 그대로 쓴다(`--timeout-seconds`를
@@ -65,7 +70,7 @@ root는 존재하지 않아도 된다. root는 정책 namespace이며, 해당 pr
 
 ## 출력 계약
 
-scope당 compact JSON 한 줄, 최대 두 줄/tick:
+scope당 compact JSON 한 줄, 최대 네 줄/tick:
 
 ```json
 {"provider":"omp","status":"acked","attempted":1,"acked":1,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}
