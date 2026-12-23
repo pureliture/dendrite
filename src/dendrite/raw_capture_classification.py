@@ -36,6 +36,15 @@ REASON_OMP_SUBAGENT_NO_FILE = "omp_subagent_no_file"
 REASON_MISROUTED_IMPORTED_HOOK = "misrouted_imported_hook"
 REASON_CLAUDE_NONPERSISTENT = "claude_nonpersistent"
 REASON_CLAUDE_ZERO_TURN_PRINT = "claude_zero_turn_print"
+REASON_DEVIN_LEGACY_CONFIG_ROOT = "devin_legacy_config_root"
+
+#: Root class tokens for ``allowed_root_classes``. Only exact canonical
+#: matches against well-known fixed locations are named; every other path
+#: collapses to ``other_root`` so no private path shape is ever recorded.
+DEVIN_LEGACY_CONFIG_ROOT_CLASS = "devin_legacy_config_root"
+OTHER_ROOT_CLASS = "other_root"
+ROOT_CLASSES = frozenset({DEVIN_LEGACY_CONFIG_ROOT_CLASS, OTHER_ROOT_CLASS})
+MAX_ROOT_CLASSES = 8
 
 _AGENT_KINDS = frozenset({"main", "sub"})
 _INVOCATION_MODES = frozenset({"tui", "rpc", "json", "print", "headless", "cli"})
@@ -71,7 +80,7 @@ _DISCRIMINATOR_BOOLEAN_KEYS = frozenset({"session_file_exists_at_emit", "zero_tu
 DISCRIMINATOR_KEYS = frozenset(
     set(_DISCRIMINATOR_STRING_KEYS)
     | set(_DISCRIMINATOR_BOOLEAN_KEYS)
-    | {"session_id_hash", "source_locator_hash"}
+    | {"session_id_hash", "source_locator_hash", "allowed_root_classes"}
 )
 
 
@@ -178,6 +187,63 @@ def normalize_session_persistence(value: object) -> str:
     return _choice(value, _SESSION_PERSISTENCE_VALUES)
 
 
+def _canonical_root_token_path(root: object) -> Path | None:
+    """Canonicalize a root exactly as capture validation does (expanduser,
+    then absolutize against cwd); None when the value is not path-shaped."""
+    try:
+        raw = Path(str(root or "")).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not str(raw).strip():
+        return None
+    if raw.is_absolute():
+        return raw
+    try:
+        return Path.cwd() / raw
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def classify_allowed_root(root: object) -> str:
+    """Fixed class token for one allowed root; never any path content.
+
+    Only the exact legacy devin config directory is named positively — it is
+    the transitional misconfiguration this witness dimension exists to
+    expose. Every other location, well-known or not, is ``other_root``.
+    """
+    canonical = _canonical_root_token_path(root)
+    if canonical is None:
+        return OTHER_ROOT_CLASS
+    try:
+        legacy = Path.home() / ".devin"
+    except (OSError, RuntimeError, ValueError):
+        return OTHER_ROOT_CLASS
+    if canonical == legacy:
+        return DEVIN_LEGACY_CONFIG_ROOT_CLASS
+    return OTHER_ROOT_CLASS
+
+
+def allowed_root_classes(roots) -> list[str]:
+    """Sorted unique class tokens for the effective allowed-root set."""
+    return sorted({classify_allowed_root(root) for root in (roots or ())})
+
+
+def effective_allowed_roots(provider: str, roots) -> list:
+    """Mirror capture validation: explicit roots, else the registry default."""
+    explicit = list(roots or ())
+    if explicit:
+        return explicit
+    try:
+        from .providers.registry import get_registry
+
+        entry = get_registry().get(provider)
+        if entry is None or entry.allowed_roots is None:
+            return []
+        return list(entry.allowed_roots())
+    except Exception:  # noqa: BLE001 - observability must never raise
+        return []
+
+
 def sanitize_capture_context(context: dict) -> dict:
     """Reduce a context mapping to the fixed witness discriminator shape."""
     if not isinstance(context, dict):
@@ -196,6 +262,12 @@ def sanitize_capture_context(context: dict) -> dict:
             token = _token(value)
             if token != "unknown" or str(value or "") == "unknown":
                 sanitized[key] = token
+        elif key == "allowed_root_classes":
+            if isinstance(value, list):
+                classes = sorted(
+                    {item for item in value if isinstance(item, str) and _TOKEN.fullmatch(item)}
+                )
+                sanitized[key] = classes[:MAX_ROOT_CLASSES]
     return sanitized
 
 
@@ -277,6 +349,25 @@ def classify_capture_rejection(context: dict) -> tuple[str, str]:
     agent_kind = str(context.get("agent_kind") or "unknown")
     runtime = str(context.get("provider_runtime") or "unknown")
     mode = str(context.get("invocation_mode") or "unknown")
+    error_class = str(context.get("error_class") or "")
+
+    if provider == "devin" and error_class == "source_outside_allowed_root":
+        # Transitional misconfiguration positive evidence: the hook was fired
+        # by a pre-fix process whose cached config still pins the legacy
+        # config directory as the only allowed root, while the trusted store
+        # lives in the XDG location. The rejection is fully explained by the
+        # root mismatch; the transcript is cumulative in the durable store
+        # and any later correctly configured hook for the same session
+        # captures it. Exactness matters: a root set with anything beyond
+        # the legacy directory — or a missing root dimension — stays
+        # fail-closed below.
+        classes = context.get("allowed_root_classes")
+        if (
+            isinstance(classes, list)
+            and classes
+            and sorted(set(classes)) == [DEVIN_LEGACY_CONFIG_ROOT_CLASS]
+        ):
+            return CLASSIFICATION_NOISE_CONFIRMED, REASON_DEVIN_LEGACY_CONFIG_ROOT
 
     if exists is True:
         return CLASSIFICATION_LOSS_SUSPECTED, REASON_EXISTING_SOURCE_NOT_CAPTURED
@@ -308,6 +399,8 @@ def build_rejection_observability(
     session_id: str = "",
     provider_runtime: str = "",
     detect_runtime: bool = False,
+    error_class: str = "",
+    allowed_roots=(),
 ) -> dict:
     """Build a sanitized v2 rejection context from hook/payload metadata."""
     payload = payload if isinstance(payload, dict) else {}
@@ -343,9 +436,12 @@ def build_rejection_observability(
         "provider_runtime": runtime,
         "session_id_hash": session_id_hash(provider_token, session_id or str(payload.get("session_id") or payload.get("sessionId") or payload.get("sessionID") or "")),
         "source_locator_hash": source_locator_hash(locator),
+        "error_class": str(error_class or ""),
+        "allowed_root_classes": allowed_root_classes(effective_allowed_roots(provider_token, allowed_roots)),
     }
     classification, reason = classify_capture_rejection(context)
     context["capture_classification"] = classification
     context["capture_classification_reason"] = reason
     context.pop("provider", None)
+    context.pop("error_class", None)
     return sanitize_capture_context(context)
