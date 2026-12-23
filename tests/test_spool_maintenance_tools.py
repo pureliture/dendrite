@@ -75,6 +75,9 @@ def test_multi_spool_drain_uses_one_shared_bounded_budget(tmp_path):
     assert len(report["per_spool"]) == 2
     assert report["per_spool"][0]["label"] == "spool_1"
     assert report["post_attempt_count"] == 1
+    assert report["delivery_snapshot_created_count"] == 1
+    assert report["delivery_snapshot_resumed_count"] == 0
+    assert report["per_spool"][0]["delivery_snapshot_created_count"] == 1
     assert str(first_root) not in json.dumps(report)
     assert str(second_root) not in json.dumps(report)
 
@@ -102,6 +105,8 @@ def test_multi_spool_drain_shares_multipart_post_budget(tmp_path):
 
     assert report["post_attempt_count"] == 1
     assert report["delivery_pending_count"] == 1
+    assert report["delivery_snapshot_created_count"] == 1
+    assert report["delivery_snapshot_resumed_count"] == 0
     assert report["per_spool"][0]["delivery_pending_count"] == 1
     assert report["per_spool"][1] == {"label": "spool_2", "status": "budget_exhausted", "attempted_count": 0}
     assert len(ingress.calls) == 1

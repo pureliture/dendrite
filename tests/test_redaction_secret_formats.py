@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from dendrite.redaction import redact_public_ingress_text, redact_text, redact_text_v2
+from dendrite.redaction import redact_progress_events, redact_public_ingress_text, redact_text, redact_text_v2
 from dendrite.source_adapters.jsonl_adapter import JsonlSourceAdapter
 
 OPENAI_KEY = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0kLmN"
@@ -402,3 +402,12 @@ def test_object_member_token_counts_are_preserved(text):
 )
 def test_pretty_printed_last_member_keeps_closing_brace(text):
     assert redact_public_ingress_text(text) == text
+
+
+def test_redaction_progress_events_do_not_change_redaction_output():
+    text = "hello\n" * 100
+    events = []
+    with redact_progress_events(lambda: events.append("progress")):
+        redacted = redact_public_ingress_text(text)
+    assert redacted == redact_public_ingress_text(text)
+    assert events

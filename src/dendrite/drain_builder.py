@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 from .providers.registry import entry_for
+from .redaction import redact_progress_events
 
 MAX_TRANSCRIPT_BODY_CHARS = 180_000
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
@@ -35,10 +37,11 @@ def build_drain_document(request: dict) -> PackedTranscriptDocument:
     return documents[0]
 
 
-def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
+def build_drain_documents(request: dict, *, progress_callback=None) -> list[PackedTranscriptDocument]:
     if str(request["provider"]) == "devin":
         request = _devin_project_derived_request(request)
-    redacted_source = adapter_for(str(request["provider"])).read_redacted_transcript(request)
+    with redact_progress_events(progress_callback):
+        redacted_source = adapter_for(str(request["provider"])).read_redacted_transcript(request)
     observed_at = str(request.get("observed_at") or now_iso())
     source_hash = sha256(redacted_source)
     starts, ends = [], []
@@ -56,12 +59,10 @@ def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
         part_index=ceiling, part_count=ceiling,
         turn_start=turn_count, turn_end=turn_count,
     )
-    import json
-
     budget = MAX_TRANSCRIPT_BODY_CHARS - len(json.dumps(envelope.body, ensure_ascii=True))
     if budget < 12:
         raise ValueError("document_envelope_too_large")
-    spans = split_source(redacted_source, budget)
+    spans = split_source(redacted_source, budget, progress_callback=progress_callback)
     documents = []
     for index, (start, end) in enumerate(spans, 1):
         turn_start = min(bisect_right(ends, start) + 1, turn_count)
@@ -74,31 +75,33 @@ def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
         if len(json.dumps(packed.body, ensure_ascii=True)) > MAX_TRANSCRIPT_BODY_CHARS:
             raise ValueError("document_part_too_large")
         documents.append(packed)
+        if progress_callback is not None:
+            progress_callback()
     return documents
 
 
-def split_source(text: str, budget: int) -> list[tuple[int, int]]:
+def _json_encoded_content_length(value: str) -> int:
+    return len(json.dumps(value, ensure_ascii=True)) - 2
+
+
+def split_source(text: str, budget: int, *, progress_callback=None) -> list[tuple[int, int]]:
     if not text:
         return [(0, 0)]
     spans = []
     start = 0
     while start < len(text):
-        end, used = start, 0
-        while end < len(text):
-            char = text[end]
-            code = ord(char)
-            if char in ('"', "\\", "\b", "\f", "\n", "\r", "\t"):
-                cost = 2
-            elif code > 0xFFFF:
-                cost = 12
-            elif code < 32 or code >= 127:
-                cost = 6
-            else:
-                cost = 1
-            if used + cost > budget:
-                break
-            used += cost
-            end += 1
+        upper = min(len(text), start + budget)
+        if _json_encoded_content_length(text[start:upper]) <= budget:
+            end = upper
+        else:
+            low, high = start + 1, upper + 1
+            while low < high:
+                middle = (low + high) // 2
+                if _json_encoded_content_length(text[start:middle]) <= budget:
+                    low = middle + 1
+                else:
+                    high = middle
+            end = low - 1
         if end == start:
             raise ValueError("document_part_too_large")
         if end < len(text):
@@ -106,6 +109,8 @@ def split_source(text: str, budget: int) -> list[tuple[int, int]]:
             if newline >= start + (end - start) // 2:
                 end = newline + 1
         spans.append((start, end))
+        if progress_callback is not None:
+            progress_callback()
         start = end
     return spans
 
