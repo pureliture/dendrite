@@ -28,6 +28,7 @@ from .providers.locators import (
     validate_trusted_devin_store_path,
 )
 from .providers.normalize import resolve_provider_source_locator
+from .providers.registry import is_known_provider
 from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
@@ -254,6 +255,9 @@ def raw_drain_command(args) -> int:
         print_json({"status": "error", "error_class": "once_required"})
         return 2
     try:
+        provider = str(getattr(args, "provider", "") or "").strip()
+        if provider and not is_known_provider(provider):
+            raise ValueError("unknown_provider")
         spool = RawArchiveSpool(args.spool)
         store = RawCredentialStore(
             getattr(args, "credential_file", "") or None,
@@ -268,6 +272,7 @@ def raw_drain_command(args) -> int:
             max_items=args.max_items,
             max_attempts=args.max_attempts,
             max_bytes=args.max_bytes,
+            provider=provider,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
         print_json({"status": "error", "error_class": safe_error_token(str(exc), "drain_failed")})

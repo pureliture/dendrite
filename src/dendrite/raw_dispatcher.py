@@ -224,6 +224,8 @@ def build_capture_dispatch_plan(
             str(raw_spool),
             "--ingress-url",
             ingress,
+            "--provider",
+            resolved_provider,
         ]
         if str(credential_file or "").strip():
             drain_argv.extend(["--credential-file", str(credential_file).strip()])

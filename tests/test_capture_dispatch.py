@@ -348,6 +348,7 @@ def test_dispatch_plan_includes_raw_drain_when_ingress_given():
     assert "--once" in argv
     assert "--spool" in argv and "/tmp/raw-spool" in argv
     assert "--ingress-url" in argv and "http://127.0.0.1:18080" in argv
+    assert "--provider" in argv and argv[argv.index("--provider") + 1] == "claude"
     assert "--credential-file" in argv and "/tmp/cred.json" in argv
     assert "--credential-backend" in argv and "keychain" in argv
     assert "--machine-id" in argv and "machine-1" in argv
@@ -379,6 +380,7 @@ def test_dispatch_main_spawns_raw_drain_with_ingress(capsys):
     argv = spawner.calls[0]
     assert argv[0] == "raw-archive-drain" and "--once" in argv
     assert "--spool" in argv and "/tmp/raw-spool" in argv
+    assert "--provider" in argv and argv[argv.index("--provider") + 1] == "claude"
     assert "--machine-id" in argv and "machine-1" in argv
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "ok"
