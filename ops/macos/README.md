@@ -101,7 +101,11 @@ hash-only witness를 남긴다. 이 파일은 공개 출력이 아니라 freshne
 `hook_event_name`, `agent_kind`, `invocation_mode`, `session_persistence`,
 `locator_state`, `session_file_exists_at_emit`, `zero_turn`, `terminal`,
 `provider_runtime`, `capture_classification`, `capture_classification_reason`을
-고정 shape로 기록할 수 있다. 원문 경로, 원문 session id, token/credential,
+고정 shape로 기록할 수 있다. rejection에는 추가로 `allowed_root_classes`를
+기록한다 — capture에 적용된 effective root 집합의 고정 클래스 토큰 목록이다.
+잘 알려진 고정 위치만 이름을 가지고(현재는 legacy devin config 디렉터리
+하나뿐) 나머지는 모두 `other_root`로 collapse되므로 원문 경로 형태는 절대
+기록되지 않는다. 원문 경로, 원문 session id, token/credential,
 transcript body, exception message는 기록하지 않는다. v1 record는 migration하지
 않고 그대로 공존하며 discriminator가 없으므로 fail-closed `unclassified`로
 해석한다.
@@ -140,7 +144,13 @@ noise로 분류하지 않는다. OMP에서는 runtime이 보고한 in-memory/dis
 persistence, zero-turn + 미materialization, subagent의 명시적 empty session-file
 locator가 noise 근거다. Claude에서는 실제 runtime origin이 `devin_acp`로 확인된
 imported hook, nonpersistent 세션, 또는 print/headless zero-turn이 noise 근거다.
-정보가 부족하면 `unclassified`로 남긴다.
+devin에서는 오직 한 패턴만 noise다: rejection이 `source_outside_allowed_root`이고
+effective allowed-root 집합이 정확히 legacy config 디렉터리(`~/.devin`) 하나뿐인
+경우 — pre-fix 프로세스의 cached config이 낡은 root를 계속 쓰는 과도기 결함으로
+완전히 설명되며, transcript는 durable XDG store에 누적되므로 이후 올바르게 설정된
+hook이 같은 세션을 capture한다. root가 하나라도 다르거나 추가돼 있으면, error
+class가 다르면, root dimension이 결손이면 fail-closed로 loss/unclassified를
+유지한다. 정보가 부족하면 `unclassified`로 남긴다.
 
 witness는 “hook이 호출됐는가”만 관측한다. provider runtime이 hook 자체를 호출하지
 않은 invocation은 witness가 생기지 않으므로 이 monitor의 blind spot이다. 이
