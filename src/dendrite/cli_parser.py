@@ -31,6 +31,7 @@ def _add_drain_args(parser: ArgumentParser) -> None:
     parser.add_argument("--once", action="store_true", help="run one bounded drain tick")
     parser.add_argument("--spool", required=True)
     parser.add_argument("--ingress-url", required=True)
+    parser.add_argument("--provider", default="", help="drain only entries for this provider")
     parser.add_argument("--credential-file", default="")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
     parser.add_argument("--machine-id", default="")

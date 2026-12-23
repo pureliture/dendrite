@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.dendrite.raw-archive-drain.plist.example
+
+  Host-native periodic fallback drain for the raw archive spool.
+  Copy this file after replacing every /REPLACE/... placeholder with the
+  reviewed absolute value for the target host, then install it as the
+  operator user's LaunchAgent. No secrets belong in this file: the drain
+  reads its token from the credential file, never from argv or the
+  environment.
+
+  Registration precondition: the first real OMP hook canary must have
+  passed end to end before this job is bootstrapped. See README.md.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dendrite.raw-archive-drain</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/REPLACE/WITH/ops/macos/raw-archive-drain-tick.sh</string>
+        <string>/REPLACE/WITH/runtime/venv/bin/raw-archive-drain</string>
+        <string>/REPLACE/WITH/raw-capture-spool</string>
+        <string>http://127.0.0.1:18080</string>
+        <string>/REPLACE/WITH/raw-archive-credential.json</string>
+        <string>/REPLACE/WITH/jq</string>
+        <string>/REPLACE/WITH/omp-root</string>
+        <string>/REPLACE/WITH/hermes-root</string>
+    </array>
+
+    <!-- Safety-net cadence: event-triggered drains remain primary. -->
+    <key>StartInterval</key>
+    <integer>180</integer>
+
+    <!-- First tick happens one interval after load, not at load time. -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!--
+      No KeepAlive on purpose: launchd must not restart or overlap this
+      job. One label never runs concurrently with itself, and the shared
+      spool lock inside the drain serializes against event-triggered
+      drains.
+    -->
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <!--
+      Bounded volume by construction: at most two single-line JSON
+      summaries per tick. Rotate per the log policy in README.md.
+    -->
+    <key>StandardOutPath</key>
+    <string>/REPLACE/WITH/logs/raw-archive-drain.log</string>
+    <key>StandardErrorPath</key>
+    <string>/REPLACE/WITH/logs/raw-archive-drain.log</string>
+</dict>
+</plist>

@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .providers.registry import is_known_provider
 from .raw_credential import RawCredentialStore
 from .raw_source_adapters import FileRawSourceAdapter, raw_adapter_for
 from .raw_spool import (
@@ -28,6 +29,7 @@ from .raw_spool import (
     composite_sqlite_source_id,
     safe_error_token,
     sha256_hex,
+    source_path_within_allowed_roots,
     utc_now_iso,
     validate_source_path,
 )
@@ -178,6 +180,50 @@ def _log_outcome(outcome: str, *, locator_hash: str, content_sha256: str, reason
     )
 
 
+def _validated_provider_scope(provider: str) -> str:
+    scope = str(provider or "").strip()
+    if scope and not is_known_provider(scope):
+        raise ValueError("unknown_provider")
+    return scope
+
+
+def _source_within_roots(provider: str, payload: dict, allowed_roots) -> bool:
+    return source_path_within_allowed_roots(
+        provider,
+        str(payload.get("source_path") or ""),
+        allowed_roots=allowed_roots,
+    )
+
+
+def _select_pending_candidates(
+    spool: RawArchiveSpool,
+    pending_snapshot: list[Path],
+    *,
+    provider: str,
+    allowed_roots,
+    max_items: int,
+) -> list[Path]:
+    limit = max(0, max_items)
+    if not provider:
+        return pending_snapshot[:limit]
+    selected: list[Path] = []
+    if limit < 1:
+        return selected
+    for pending_path in pending_snapshot:
+        try:
+            payload = spool.read_payload(pending_path)
+        except (OSError, ValueError):
+            continue
+        if str(payload.get("provider") or "") != provider:
+            continue
+        if not _source_within_roots(provider, payload, allowed_roots):
+            continue
+        selected.append(pending_path)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
 def drain_raw_archive_spool_once(
     *,
     spool: RawArchiveSpool,
@@ -190,9 +236,15 @@ def drain_raw_archive_spool_once(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     max_bytes: int = DEFAULT_MAX_BYTES,
     stale_processing_seconds: float = 0.0,
+    provider: str = "",
 ) -> dict:
+    provider = _validated_provider_scope(provider)
     store = credential_store or RawCredentialStore()
-    token = store.get_token()
+    credential = store.load()
+    token = credential.token if credential is not None and not credential.revoked else ""
+    credential_machine_id = (
+        str(credential.machine_id or "") if credential is not None and not credential.revoked else ""
+    )
     report: dict = {
         "schema_version": RAW_DRAIN_SCHEMA_VERSION,
         "status": "idle",
@@ -225,7 +277,13 @@ def drain_raw_archive_spool_once(
         report["stale_count"] = spool.write_stale_warning()
         # Snapshot the pending queue first: a requeued retry must not be
         # claimed again within the same tick.
-        pending_snapshot = spool.files("pending")[: max(0, max_items)]
+        pending_snapshot = _select_pending_candidates(
+            spool,
+            spool.files("pending"),
+            provider=provider,
+            allowed_roots=allowed_roots,
+            max_items=max_items,
+        )
         for pending_path in pending_snapshot:
             if not pending_path.exists():
                 continue
@@ -238,6 +296,7 @@ def drain_raw_archive_spool_once(
                 allowed_roots=allowed_roots,
                 max_attempts=max_attempts,
                 max_bytes=max_bytes,
+                credential_machine_id=credential_machine_id,
             )
             report["items"].append(outcome)
             bucket = outcome["outcome_class"]
@@ -271,6 +330,7 @@ def _process_one(
     allowed_roots,
     max_attempts: int,
     max_bytes: int,
+    credential_machine_id: str,
 ) -> dict:
     try:
         payload = spool.read_payload(claimed)
@@ -322,6 +382,22 @@ def _process_one(
         )
         spool.notify(reason="invalid_spool_entry", source_locator_hash=locator_hash)
         return _item(locator_hash, "", "quarantined", "invalid_spool_entry", None)
+
+    if str(payload.get("machine_id") or "") != credential_machine_id:
+        reason = "machine_id_credential_mismatch"
+        spool.quarantine_with_failure(
+            claimed,
+            {"attempts": attempts, "last_error_class": reason, "last_http_status": None},
+        )
+        spool.notify(reason=reason, source_locator_hash=locator_hash)
+        _log_outcome(
+            "quarantined",
+            locator_hash=locator_hash,
+            content_sha256="",
+            reason=reason,
+            attempts=attempts,
+        )
+        return _item(locator_hash, "", "quarantined", reason, None)
 
     try:
         resolved = validate_source_path(provider, source_path, allowed_roots=allowed_roots)
