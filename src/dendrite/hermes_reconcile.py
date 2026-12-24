@@ -79,6 +79,8 @@ class SegmentPlanResult:
     rows_scanned: int
     duplicate_rows: int
     inflight_rows: int
+    deadletter_rows: int
+    acked_coverage_rows: int
     oversized_rows: int
     oversized_row_details: list[tuple[int, str, int]]
     highest_scanned_rowid: int
@@ -159,6 +161,10 @@ def reconcile_hermes_sessions(
         "rows_scanned": 0,
         "duplicate_rows_skipped": 0,
         "inflight_rows_skipped": 0,
+        "deadletter_rows_skipped": 0,
+        "acked_coverage_rows_skipped": 0,
+        "deadletter_rows_skipped": 0,
+        "acked_coverage_rows_skipped": 0,
         "oversized_rows_skipped": 0,
         "acked_collision_count": 0,
         "parked_rows_missing_count": 0,
@@ -239,6 +245,8 @@ def reconcile_hermes_sessions(
                         "rows_scanned",
                         "duplicate_rows_skipped",
                         "inflight_rows_skipped",
+                        "deadletter_rows_skipped",
+                        "acked_coverage_rows_skipped",
                         "oversized_rows_skipped",
                         "acked_collision_count",
                         "quarantine_collision_count",
@@ -556,11 +564,12 @@ def _reconcile_session(
     existing_keys = cursor_store.shipped_keys(scan.profile, scan.session_id_hash)
     if generation_reset:
         existing_keys = {key for key in existing_keys if key.startswith(stable_key_prefixes())}
-    session_inflight = [
-        (start, end)
-        for start, end, window_generation in inflight_coverage.get((scan.profile, scan.session_id_hash), [])
+    session_coverage = [
+        (start, end, kind)
+        for start, end, window_generation, kind in inflight_coverage.get((scan.profile, scan.session_id_hash), [])
         if int(window_generation) == generation
     ]
+    session_inflight = [(start, end) for start, end, _kind in session_coverage]
     key_count, max_shipped_rowid = cursor_store.shipped_stats(scan.profile, scan.session_id_hash)
     signature = _scan_signature(
         scan,
@@ -599,7 +608,7 @@ def _reconcile_session(
                     scan.session_id,
                     after_rowid=cursor_rowid,
                     shipped_keys=existing_keys,
-                    inflight_intervals=session_inflight,
+                    coverage_intervals=session_coverage,
                     max_range_bytes=max_range_bytes,
                     max_segments=max_captures,
                     max_rowid=scan.max_rowid,
@@ -612,6 +621,8 @@ def _reconcile_session(
         outcome["rows_scanned"] = plan.rows_scanned
         outcome["duplicate_rows_skipped"] = plan.duplicate_rows
         outcome["inflight_rows_skipped"] = plan.inflight_rows
+        outcome["deadletter_rows_skipped"] = plan.deadletter_rows
+        outcome["acked_coverage_rows_skipped"] = plan.acked_coverage_rows
         outcome["oversized_rows_skipped"] = plan.oversized_rows
         if plan.oversized_rows:
             outcome["error_class"] = outcome["error_class"] or "transcript_bytes_exceeded"
@@ -806,15 +817,17 @@ def read_message_identity_at_rowid(conn: sqlite3.Connection, session_id: str, ro
     return logical_message_key(row), int(row["estimated_cost"] or 0)
 
 
-def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str], list[tuple[int, int, int]]]:
+def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str], list[tuple[int, int, int, str]]]:
     """spool 전체(pending/processing/quarantine/acked)의 hermes incremental window를 rowid 범위로 모은다.
 
-    in-flight row는 scan 계획에서 제외한다. window는 enqueue 시점에 경계가 고정되므로
-    재계획하지 않는 한 shape이 바뀌지 않고, 배송이 끝나면 key dedupe가 이어 받는다.
-    quarantine도 coverage에 포함한다. dead-letter된 deterministic window를 매 run
-    재생성해봤자 같은 충돌만 반복하므로, scan 제외가 amplification을 구조적으로
-    막는다. recovery는 operator requeue(pending 복귀), entry 삭제(signature 변화로
-    재scan), cap 상향(tombstone 경로) 중 하나이며 모두 signature를 바꾼다.
+    각 interval은 상태 태그를 단다. ``inflight``(pending/processing)는 delivery가
+    실제로 진행 중인 row, ``deadletter``(quarantine)는 operator 개입이나 clone 치유가
+    필요한 영구 hole 후보, ``acked``는 delivery가 확인된 row다. 세 상태 모두 scan
+    재계획에서는 제외되지만 optimistic key 억제는 inflight에만 적용된다
+    (plan_capture_segments 참조). deadletter를 재계획에서 제외하는 이유는
+    deterministic window를 매 run 재생성해봤자 같은 충돌만 반복하기 때문이다.
+    recovery 경로는 operator requeue/entry 삭제/cap 상향, 또는 compression clone이
+    새 rowid로 나타나 같은 content key가 ledger에 기록되는 자연 치유다.
 
     acked도 coverage다. ledger-before-ack invariant 아래서 acked row는 ledger에 있어
     어차피 shipped로 분류되지만, cursor state 유실 같은 외부 손상에서는 ledger가 비어
@@ -824,7 +837,13 @@ def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str
     signature가 바뀌어 자연스럽게 재capture되고 server-side idempotency가 흡수한다.
     """
     root = Path(spool_root)
-    coverage: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+    coverage: dict[tuple[str, str], list[tuple[int, int, int, str]]] = {}
+    kinds = {
+        "pending": "inflight",
+        "processing": "inflight",
+        "quarantine": "deadletter",
+        "acked": "acked",
+    }
     for subdir in ("pending", "processing", "quarantine", "acked"):
         directory = root / subdir
         if directory.is_symlink() or not directory.is_dir():
@@ -855,7 +874,7 @@ def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str
             session_id_hash = str(request.get("session_id_hash") or "")
             if not profile or not session_id_hash:
                 continue
-            coverage.setdefault((profile, session_id_hash), []).append((start, end, generation))
+            coverage.setdefault((profile, session_id_hash), []).append((start, end, generation, kinds[subdir]))
     return coverage
 
 
@@ -1020,28 +1039,35 @@ def plan_capture_segments(
     *,
     after_rowid: int,
     shipped_keys: set[str],
-    inflight_intervals: list[tuple[int, int]],
+    coverage_intervals: list[tuple[int, int, str]],
     max_range_bytes: int,
     max_segments: int,
     max_rowid: int | None = None,
     max_transcript_bytes: int | None = None,
 ) -> SegmentPlanResult:
-    """scan row를 durable/inflight/unplanned로 나눠 cursor 진행과 window 계획을 동시에 세운다.
+    """scan row를 durable/covered/unplanned로 나눠 cursor 진행과 window 계획을 동시에 세운다.
 
     cursor는 scan 순서(rowid 순)에서 연속으로 durably shipped인 row까지만 진행한다.
-    in-flight row는 optimistic하게 dedupe visibility에 넣어 compression clone이
-    새 rowid로 나타나도 이중 capture되지 않게 하지만, 새 window에는 포함하지 않는다.
+    coverage 안의 row는 새 window에 포함하지 않지만, optimistic key 억제(clone dedupe)는
+    ``inflight``(pending/processing) 상태에만 적용한다. inflight는 delivery가 실제로
+    진행 중이라는 전제가 성립하는 유일한 상태다. ``deadletter``(quarantine) row의 key를
+    억제하면 compression clone까지 duplicate로 영구 skip돼, clone capture → ledger 기록 →
+    cursor 통과로 이어지는 자연 치유 경로가 막힌다. deadletter와 acked coverage row는
+    억제하지 않으므로 clone이 새 rowid로 나타나면 정상 capture되고, content-scoped ledger
+    key 덕분에 원본 row 지점도 cursor가 통과한다. 억제가 없어도 이중 capture는 아니다 —
+    원본 row는 delivery된 적이 없으므로 clone의 1회 배송이 정확한 결과다.
+
     단일 row 추정치가 transcript cap을 넘으면 어떤 window로도 drain을 통과할 수 없으므로
     scan 시점에 제외한다. quarantine 재생성 누적을 막는 bounded degradation이며, row는
     여전히 scan coverage 안에 남아 매 run count로 보고되고 cap을 올리면 자연스럽게
     capture가 재개된다.
     """
     seen_keys = set(shipped_keys)
-    intervals = sorted((int(start), int(end)) for start, end in inflight_intervals)
+    intervals = sorted((int(start), int(end), str(kind)) for start, end, kind in coverage_intervals)
     interval_index = 0
     segments: list[CaptureSegmentPlan] = []
     current: CaptureSegmentPlan | None = None
-    rows_scanned = duplicate_rows = inflight_rows = oversized_rows = 0
+    rows_scanned = duplicate_rows = inflight_rows = deadletter_rows = acked_coverage_rows = oversized_rows = 0
     oversized_row_details: list[tuple[int, str, int]] = []
     highest = int(after_rowid)
     cursor_advance = int(after_rowid)
@@ -1090,10 +1116,18 @@ def plan_capture_segments(
                 interval_index < len(intervals)
                 and intervals[interval_index][0] <= rowid <= intervals[interval_index][1]
             ):
-                inflight_rows += 1
-                # in-flight original이 곧 delivered된다는 optimistic 전제로 clone dedupe를
-                # 유지한다. terminal failure면 다음 scan에서는 key가 없어 재계획된다.
-                seen_keys.add(key)
+                interval_kind = intervals[interval_index][2]
+                if interval_kind == "inflight":
+                    inflight_rows += 1
+                    # in-flight original이 곧 delivered된다는 optimistic 전제로만 clone
+                    # dedupe를 유지한다. delivery가 terminal failure로 끝나면 window는
+                    # quarantine으로 이동해 이 억제가 풀리고, clone 치유나 operator
+                    # requeue가 회복을 결정한다.
+                    seen_keys.add(key)
+                elif interval_kind == "deadletter":
+                    deadletter_rows += 1
+                else:
+                    acked_coverage_rows += 1
                 continue
             seen_keys.add(key)
             if is_oversized:
@@ -1124,6 +1158,8 @@ def plan_capture_segments(
         rows_scanned=rows_scanned,
         duplicate_rows=duplicate_rows,
         inflight_rows=inflight_rows,
+        deadletter_rows=deadletter_rows,
+        acked_coverage_rows=acked_coverage_rows,
         oversized_rows=oversized_rows,
         oversized_row_details=oversized_row_details,
         highest_scanned_rowid=highest,

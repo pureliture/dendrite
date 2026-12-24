@@ -765,9 +765,13 @@ def _prepare_delivery(
         if snapshot.get("schema_version") != LEGACY_SNAPSHOT_SCHEMA_VERSION:
             _validate_snapshot_source(transport_source, request, documents)
         # pin 검증은 첫 POST보다 반드시 먼저다. pin이 없는 legacy snapshot을 끝까지
-        # upload하고 나서야 ledger 기록에 실패하는 것은 최악의 순서다. 여기서
-        # 명시적으로 quarantine되면 cover된 row는 reconcile이 pin 있는 새 window로
-        # 다시 capture하므로 loss가 아니라 정상적인 migration 경로다.
+        # upload하고 나서야 ledger 기록에 실패하는 것은 최악의 순서다. 여기서 명시적으로
+        # quarantine된 entry는 scan coverage에 남아 같은 deterministic window가 재생성되지
+        # 않는다. cover된 row의 회복 경로는 세 가지다: (1) compression이 row를 새 rowid에
+        # clone하면 clone은 coverage 밖이라 pin 있는 새 window로 capture되고 content-scoped
+        # ledger key가 원본 지점도 cursor가 통과하게 한다, (2) operator가 entry를 삭제하면
+        # signature가 바뀌어 재scan된다, (3) operator가 requeue하면 pending 복귀한다.
+        # pinless legacy migration은 사실상 (1)이나 (2)로 수렴한다.
         _validate_capture_key_pin(request, snapshot)
         # Resume path도 같은 circuit breaker를 적용한다. 이전 버전이나 더 큰
         # configured cap으로 이미 만들어진 snapshot이더라도, 현재 cap을 넘는

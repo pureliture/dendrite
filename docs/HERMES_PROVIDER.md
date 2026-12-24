@@ -167,30 +167,60 @@ uv run python -m dendrite hermes-session-reconcile \
 - capture window는 기본 최대 4MiB 추정치로 나뉘고 한 run은 기본 최대 25개 window만 만든다.
   단, 한 row가 cap보다 크면 그 row 하나로 이루어진 초과 segment가 만들어질 수 있다
   (single-row exception). 최종 방어선은 drain의 per-capture transcript cap(기본 32MiB)이다.
-- **spool coverage는 scan에서 제외한다.** pending/processing/quarantine/acked에 있는
-  window의 rowid 범위(같은 storage generation 한정)는 재계획하지 않는다. 미배송 window의
-  reshape 중복뿐 아니라 dead-letter나 cursor 유실 상태에서 같은 window를 매 run
-  재생성하는 amplification을 구조적으로 막는다. acked row는 delivery가 확인된 row이므로
-  제외해도 loss가 아니며, acked entry가 retention/operator 정리로 사라지면 signature가
-  바뀌어 자연스럽게 재capture되고 server-side idempotency가 중복을 흡수한다. acked인데
-  ledger가 없는 충돌은 scan-time key 추정으로 입양하지 않고 count만 남긴다
-  (`acked_collision_count`) — 배송되지 않은 key를 shipped로 잘못 확정하는 것보다
-  bounded duplication이 낫다는 실패 방향 원칙이다.
-- **위협 모델**: loss-free 보장은 정상 세계에 한정된다 — append-only 성장,
-  compression의 flag-flip(`active=0, compacted=?`, content 불변), clone INSERT(새
-  rowid, byte-exact copy). 이 범위에서는 cursor-at-ack + pinned identity만으로
-  구조적으로 정확하며 detection machinery가 필요없다. upstream 정상 경로에는
-  content in-place rewrite가 존재하지 않는다(admin/_recovery 계열 운영자 수동 도구뿐).
+- **spool coverage는 scan에서 제외하되, optimistic key 억제는 pending/processing으로
+  한정한다.** 네 상태(pending/processing/quarantine/acked) 모두 window rowid 범위(같은
+  storage generation 한정)를 재계획하지 않는 점은 같다 — 미배송 window의 reshape 중복과
+  dead-letter/cursor 유실 상태의 재생성 amplification을 막기 위해서다. 그러나 compression
+  clone을 duplicate로 skip시키는 optimistic 억제는 pending/processing row에만 적용한다.
+  delivery가 실제로 진행 중이라는 전제가 성립하는 상태가 그것뿐이기 때문이다.
+  quarantine(deadletter) row를 억제하면 이중 capture를 막는 것이 아니라 clone 치유를
+  막는다: compression이 row를 새 rowid에 clone하면 clone은 coverage 밖이라 capture될 수
+  있고, clone의 content-scoped key가 ledger에 기록되면 scan이 원본 row 지점도 shipped로
+  분류해 cursor가 hole을 통과한다. 원본은 delivery된 적이 없으므로 clone의 1회 배송은
+  duplicate가 아니라 정확한 회복이다.
+- deadletter coverage row는 report의 `deadletter_rows_skipped`로 in-flight
+  (`inflight_rows_skipped`)와 구분해 보고한다. retry_exhausted(장기 ingress 장애)처럼
+  row 자체는 deliverable한 dead-letter는 operator requeue(`--requeue-recoverable-quarantine`),
+  entry 삭제, 또는 clone 치유로 회복되며, 이 count가 영구적으로 0이 아니면 운영자가
+  hole를 인지해야 한다는 신호다. acked row는 delivery가 확인된 row이므로 제외해도 loss가
+  아니며, acked entry가 retention/operator 정리로 사라지면 signature가 바뀌어 자연스럽게
+  재capture되고 server-side idempotency가 중복을 흡수한다. acked인데 ledger가 없는 충돌은
+  scan-time key 추정으로 입양하지 않고 count만 남긴다(`acked_collision_count`).
+- **위협 모델**: 정상 세계에는 in-place rewrite가 **존재한다**. 다만 정상 세계의
+  rewrite는 대부분 scan-visible 원본을 남기거나 cursor보다 새 row에서 일어난다.
+  이 조건 아래서는 cursor-at-ack + pinned identity만으로 loss-free가 구조적으로
+  성립하며 detection machinery가 필요없다. upstream 정상 경로의 rewrite는 세 종류다:
+
+  | 경로 | 발동 | pre-rewrite 원본 | loss 위험 |
+  |---|---|---|---|
+  | proactive tool-result prune (`rewrite_pruned_rows`) | 자동 — tool round 후/turn 시작 시 | **scan-visible**: 새 rowid에 archived twin으로 보존 | 없음 — twin이 새 rowid append라 scan이 capture |
+  | `set_user_message_content`(@-file expansion 등) | 정상 turn pipeline | 없음(twin 없이 덮어씀) | 사실상 없음 — submit 직후 수 초 안의 brand-new row만 대상이라 cursor 아래일 수 없는 경우가 지배적 |
+  | flush-repair(`transcript_repair` — blank assistant row 채우기, drift 교정) | 정상 write pipeline | 없음 | **있음 — 명시적 residual risk**. already-shipped row에도 닿을 수 있고 timing 보호가 없다 |
+
+  prune rewrite는 원본을 archived twin(`active=0`)으로 새 rowid에 INSERT하고 원래
+  rowid가 교정본을 가지므로, byte-exact 원본은 scan이 새 append로 capture한다 —
+  append-only 세계와 동치다. prompt expansion rewrite는 cursor가 따라잡기 전의 최신
+  row에서만 일어나므로 교정본이 그대로 capture된다.
+- **flush-repair는 정상 세계의 유실 채널이다.** interrupted stream의 blank assistant
+  row를 후속 flush가 in-place로 채우거나, live/durable drift를 교정할 때 twin 없이
+  content가 바뀐다. 이 row가 이미 shipped 상태면(cursor 아래면) server는 오래된
+  durable projection을 영구히 유지하고 교정본은 어떤 scan에도 보이지 않는다. 빈도는
+  낮다(stream interrupt + blank flush가 reconcile scan과 경주해야 함)고 영향은
+  교정 한 건의 내용 차이에 한정된다. 이 위험을 감수하는 것이 proportional한 이유:
+  검출은 client-side에서 원리상 불가능하고(file identity와 rowid 순서를 보존하는
+  in-place mutation이므로), 추측 검출 machinery는 상태 기계 복잡성이 crash-ordering
+  결함을 더 많이 생산하며, 완전한 해결은 upstream durable generation/mutation token
+  뿐이다. token이 도입되면 구조적 신호 자리에 대체할 수 있다.
 - storage generation 검출은 구조적 신호 두 가지다: store file identity(inode/birthtime)
   교체와 `MAX(rowid)` 후퇴. 둘 다 metadata 비교라 비용이 0에 수렴하며, export/import,
   restore, rebuild 같은 교체형 이벤트를 잡는다. reset은 scan보다 먼저 하나의 durable
   transaction으로 commit되므로 scan failure/crash가 reset 결정을 지우지 못한다.
-- **bounded detection residual risk**: file identity와 rowid 순서를 모두 보존하는
-  in-place content mutation은 client-side에서 원리상 검출할 수 없다. admin/recovery 급
-  mutation은 감지되는 경우 loud full-rescan(generation reset)으로 충분하며, 감지 못하는
-  잔여 영역은 upstream이 durable store generation token을 제공해야만 닫힌다. client-side
-  추측 검출 machinery(위치 증거 rotation 등)는 상태 기계 복잡성이 crash-ordering 결함을
-  더 많이 생산하므로 채택하지 않는다.
+- **bounded detection residual risk 요약**: (a) flush-repair를 포함해 file identity와
+  rowid 순서를 모두 보존하는 in-place content mutation은 client-side에서 원리상 검출할
+  수 없다 — admin/recovery 급 수동 도구도 같은 채널을 쓴다. (b) `message_uid`는 content
+  identity가 아니라 message identity라 key로 쓰지 않는다 — upstream schema에 존재하지만
+  같은 uid 아래 content가 바뀌면 rewritten 본문을 가리므로 의도적으로 배제한다.
+  uid-only schema는 rowid fallback으로 degrade한다(중복 감수, loss 회피).
 - reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived stable key는
   generation을 넘어 유지해 dedupe가 계속 동작하지만, physical fallback은 generation 간
   안정성이 없어 폐기하고 다시 capture한다(loss 방지 우선). parked 증거는

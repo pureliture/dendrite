@@ -118,8 +118,12 @@ snapshot의 top-level local field에 둔다 — control-plane rowid/key 목록�
 
 pin 검증은 첫 POST보다 반드시 먼저다. pin이 없는 legacy snapshot이나 pin/window 불일치는
 `capture_pin_invalid`로 명시적 quarantine된다 — 끝까지 upload하고 나서야 실패하는 최악의
-순서를 피하기 위해서다. quarantine된 row는 reconcile이 pin 있는 새 window로 다시
-capture하므로 loss가 아니라 정상적인 migration 경로다.
+순서를 피하기 위해서다. quarantine된 deterministic window는 scan coverage에 남아 재생성되지
+않는다. cover된 row의 회복 경로는: compression clone이 새 rowid로 나타나면 coverage 밖이라
+pin 있는 새 window로 capture되고 content-scoped ledger key가 원본 지점도 통과시키는 자연
+치유, operator의 entry 삭제(signature 변화로 재scan), operator requeue다. pinless legacy
+migration은 사실상 clone 치유나 entry 정리로 수렴한다. deadletter coverage row는 report의
+`deadletter_rows_skipped`로 in-flight와 구분돼 운영자가 영구 hole를 볼 수 있다.
 
 drain은 ledger 기록 없이 절대 ack하지 않는다. ledger 쓰기가 실패하면 ack 대신
 delivery_state_unavailable retry 경로로 보내고, checkpoint resume 덕분에 재시도는

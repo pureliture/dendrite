@@ -463,6 +463,96 @@ def test_quarantined_window_is_scan_excluded_and_backoff_engages(tmp_path):
     assert skipped_seen > 0
 
 
+def test_quarantined_window_does_not_suppress_compression_clone_healing(tmp_path):
+    """deadletter coverage는 clone 치유를 억제하지 않는다 — round-4 blocking 2의 핵심 상호작용.
+
+    rows 1-3이 quarantine된 뒤 compression이 active tail을 새 rowid에 clone하면,
+    clone은 coverage 밖의 새 rowid라 capture될 수 있다. clone의 key는 content-scoped라
+    원본 row의 key와 같으므로, clone delivery가 ledger에 기록되면 scan이 원본 row
+    지점도 shipped로 분류해 cursor가 hole을 통과한다. 이 치유는 deadletter row의 key를
+    optimistic하게 억제하지 않을 때만 가능하다 — 억제하면 clone이 duplicate로 영구
+    skip돼 hole이 자연 치유되지 않는다.
+    """
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    original_rows = [
+        _row("user", "synthetic tail one", "uid-tail-1", timestamp=10),
+        _row("assistant", "synthetic tail two", "uid-tail-2", timestamp=20),
+        _row("user", "synthetic tail three", "uid-tail-3", timestamp=30),
+    ]
+    db = _default_store(home, list(original_rows))
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+
+    # window가 terminal failure로 dead-letter된다. row 자체는 deliverable하지만
+    # deterministic window는 재계획되지 않는다 (coverage).
+    report, _ingress = _drain(spool, max_transcript_bytes=16)
+    assert report["status"] == "quarantined"
+
+    # compression이 active tail 전체를 새 rowid에 clone한다 (byte-exact copy —
+    # 같은 display_identity seed). active flag flip은 dedupe가 key-scoped라 결과에 무관하다.
+    conn = sqlite3.connect(db)
+    for index, original in enumerate(original_rows):
+        _insert_fixture_message(conn, SESSION_ID, _row(
+            original["role"], original["content"], original["uid"], timestamp=40 + index,
+        ))
+    conn.commit()
+    conn.close()
+    _age_store(db)
+
+    # clone은 suppress되지 않고 capture된다. deadletter 원본은 count로만 보고된다.
+    second = _reconcile(home, spool)
+    assert second["captures_enqueued"] == 1
+    assert second["deadletter_rows_skipped"] == 3
+    assert second["inflight_rows_skipped"] == 0
+    clone_window = _pending_requests(spool)[0]["capture_window"]
+    assert clone_window["rowid_start"] == 4
+    assert clone_window["row_count"] == 3
+
+    # clone window delivery가 ledger를 기록한다.
+    second_drain, _ingress2 = _drain(spool)
+    assert second_drain["status"] == "queued"
+
+    # content-scoped key 덕분에 원본 row 지점도 shipped로 분류돼 cursor가 hole을 통과한다.
+    third = _reconcile(home, spool)
+    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 6
+    assert third["captures_enqueued"] == 0
+
+
+def test_inflight_coverage_still_suppresses_clone_duplicates(tmp_path):
+    """pending/processing coverage는 delivery 진행 중이라는 전제가 성립하므로 clone 억제를 유지한다.
+
+    in-flight row의 clone까지 capture하면 같은 content가 두 번 배송되는 duplicate다.
+    억제는 inflight에만 한정되고, terminal failure로 quarantine에 가면 풀린다.
+    """
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    original_rows = [
+        _row("user", "synthetic inlight one", "uid-live-1", timestamp=10),
+        _row("user", "synthetic inlight two", "uid-live-2", timestamp=20),
+    ]
+    db = _default_store(home, list(original_rows))
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    # drain하지 않는다 — window는 pending(in-flight) 상태로 남는다.
+
+    conn = sqlite3.connect(db)
+    for index, original in enumerate(original_rows):
+        _insert_fixture_message(conn, SESSION_ID, _row(
+            original["role"], original["content"], original["uid"], timestamp=30 + index,
+        ))
+    conn.commit()
+    conn.close()
+    _age_store(db)
+
+    second = _reconcile(home, spool)
+    # clone은 in-flight original이 곧 배송할 content라 duplicate로 skip된다.
+    assert second["captures_enqueued"] == 0
+    assert second["duplicate_rows_skipped"] == 2
+    assert second["inflight_rows_skipped"] == 2
+    assert second["deadletter_rows_skipped"] == 0
+
+
 def test_parked_row_disappearance_is_counted_separately_from_delivery(tmp_path):
     """row 소실 unpark는 delivery 회수와 다른 count다 — 유실 은닉이 아니라 명시적 폐기."""
     home = tmp_path / "hermes-home"
