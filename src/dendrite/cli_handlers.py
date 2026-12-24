@@ -178,6 +178,7 @@ def hermes_session_reconcile(args) -> int:
             profiles=list(getattr(args, "hermes_profile", []) or []),
             adopt_current=bool(getattr(args, "adopt_current", False)),
             debounce_seconds=args.debounce_seconds,
+            starvation_seconds=args.starvation_seconds,
             max_captures=args.max_captures,
             max_range_bytes=args.max_range_bytes,
             max_pending_bytes=args.max_pending_bytes,

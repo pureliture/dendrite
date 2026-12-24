@@ -9,6 +9,7 @@ from .hermes_reconcile import (
     DEFAULT_MAX_CAPTURES,
     DEFAULT_MAX_PENDING_BYTES,
     DEFAULT_MAX_RANGE_BYTES,
+    DEFAULT_STARVATION_SECONDS,
 )
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
@@ -177,6 +178,8 @@ def build_parser() -> ArgumentParser:
     reconcile.add_argument("--hermes-profile", action="append", default=[], help="limit to this Hermes profile; repeatable")
     reconcile.add_argument("--adopt-current", action="store_true", help="operator opt-in: treat current store as already delivered without backfilling history")
     reconcile.add_argument("--debounce-seconds", type=float, default=DEFAULT_DEBOUNCE_SECONDS)
+    reconcile.add_argument("--starvation-seconds", type=float, default=DEFAULT_STARVATION_SECONDS,
+                           help="maximum time a debounce-skipped hot profile may go unscanned before the debounce is overridden")
     reconcile.add_argument("--max-captures", type=int, default=DEFAULT_MAX_CAPTURES)
     reconcile.add_argument("--max-range-bytes", type=int, default=DEFAULT_MAX_RANGE_BYTES)
     reconcile.add_argument("--max-pending-bytes", type=int, default=DEFAULT_MAX_PENDING_BYTES)
