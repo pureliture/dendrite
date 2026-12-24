@@ -449,6 +449,7 @@ def _reconcile_session(
                 scan.profile,
                 scan.session_id_hash,
                 list(zip(segment.message_keys, segment.message_rowids, strict=True)),
+                generation=generation,
                 now=now_iso,
             )
             outcome["acked_delivery_adopted_count"] += 1
@@ -534,7 +535,10 @@ def detect_store_generation_reset(
     if scan.max_rowid < cursor_rowid:
         return "rowid_regression"
     samples = cursor_store.shipped_key_samples(
-        scan.profile, scan.session_id_hash, limit=SPOT_CHECK_SAMPLE_COUNT
+        scan.profile,
+        scan.session_id_hash,
+        generation=int(state.get("storage_generation") or 1),
+        limit=SPOT_CHECK_SAMPLE_COUNT,
     )
     if not samples:
         return ""

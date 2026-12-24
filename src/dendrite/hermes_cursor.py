@@ -17,7 +17,7 @@ from pathlib import Path
 
 CURSOR_DB_FILENAME = "hermes-incremental-cursor.sqlite3"
 CURSOR_LOCK_FILENAME = "hermes-incremental-cursor.lock"
-CURSOR_USER_VERSION = 2
+CURSOR_USER_VERSION = 3
 
 
 def default_cursor_db_path(spool_root: Path | str) -> Path:
@@ -119,9 +119,11 @@ class HermesIncrementalCursorStore:
                 "message_key TEXT NOT NULL, "
                 "first_rowid INTEGER NOT NULL, "
                 "first_seen_at TEXT NOT NULL, "
+                "generation INTEGER NOT NULL DEFAULT 0, "
                 "PRIMARY KEY (profile, session_id_hash, message_key))"
             )
             self._migrate_sessions_columns()
+            self._migrate_shipped_columns()
             self.conn.execute(f"PRAGMA user_version = {CURSOR_USER_VERSION}")
 
     def _migrate_sessions_columns(self) -> None:
@@ -137,6 +139,19 @@ class HermesIncrementalCursorStore:
         ):
             if name not in columns:
                 self.conn.execute(ddl)
+
+    def _migrate_shipped_columns(self) -> None:
+        # generation은 key가 기록된 store generation이다. dedupe visibility는
+        # generation을 넘어 유지하되, spot-check의 rowid 위치 기대는 현재 generation의
+        # key에만 적용해야 반복 false reset이 생기지 않는다.
+        columns = {
+            str(row["name"])
+            for row in self.conn.execute("PRAGMA table_info(shipped_messages)")
+        }
+        if "generation" not in columns:
+            self.conn.execute(
+                "ALTER TABLE shipped_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _validate_existing_schema(self) -> None:
         tables = {
@@ -165,12 +180,24 @@ class HermesIncrementalCursorStore:
         ).fetchall()
         return {str(row["message_key"]) for row in rows}
 
-    def shipped_key_samples(self, profile: str, session_id_hash: str, *, limit: int = 8) -> list[tuple[int, str]]:
-        """spot-check용으로 rowid 범위에 고르게 퍼진 (first_rowid, key) sample을 고른다."""
+    def shipped_key_samples(
+        self,
+        profile: str,
+        session_id_hash: str,
+        *,
+        generation: int,
+        limit: int = 8,
+    ) -> list[tuple[int, str]]:
+        """spot-check용으로 rowid 범위에 고르게 퍼진 (first_rowid, key) sample을 고른다.
+
+        현재 generation의 key만 본다. 이전 generation key는 content dedupe memory로는
+        유효하지만, 그 rowid 위치 기대는 이미 교체된 store에 대한 것이라 mismatch가
+        나는 것이 정상이다. 그것까지 sample에 섞으면 reset이 매 run 반복된다.
+        """
         rows = self.conn.execute(
             "SELECT first_rowid, message_key FROM shipped_messages "
-            "WHERE profile = ? AND session_id_hash = ? ORDER BY first_rowid",
-            (profile, session_id_hash),
+            "WHERE profile = ? AND session_id_hash = ? AND generation = ? ORDER BY first_rowid",
+            (profile, session_id_hash, int(generation)),
         ).fetchall()
         pairs = [(int(row["first_rowid"]), str(row["message_key"])) for row in rows]
         if len(pairs) <= limit:
@@ -184,6 +211,7 @@ class HermesIncrementalCursorStore:
         session_id_hash: str,
         key_rowids: list[tuple[str, int]],
         *,
+        generation: int,
         now: str,
     ) -> None:
         """drain이 durable delivery를 확인한 row의 key만 기록한다. enqueue 시점에는 절대 호출하지 않는다."""
@@ -191,11 +219,15 @@ class HermesIncrementalCursorStore:
             return
         with self.conn:
             self.conn.executemany(
-                "INSERT OR IGNORE INTO shipped_messages "
-                "(profile, session_id_hash, message_key, first_rowid, first_seen_at) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO shipped_messages "
+                "(profile, session_id_hash, message_key, first_rowid, first_seen_at, generation) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile, session_id_hash, message_key) DO UPDATE SET "
+                # 같은 content가 새 generation에서 실제로 다시 배송되면 위치 기대는
+                # 최신 delivery 증거를 따른다. first_seen_at은 최초 관측을 유지한다.
+                "first_rowid = excluded.first_rowid, generation = excluded.generation",
                 [
-                    (profile, session_id_hash, key, int(rowid), now)
+                    (profile, session_id_hash, key, int(rowid), now, int(generation))
                     for key, rowid in key_rowids
                 ],
             )
@@ -214,10 +246,10 @@ class HermesIncrementalCursorStore:
         with self.conn:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO shipped_messages "
-                "(profile, session_id_hash, message_key, first_rowid, first_seen_at) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "(profile, session_id_hash, message_key, first_rowid, first_seen_at, generation) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 [
-                    (profile, session_id_hash, logical_message_key(row), int(row["rowid"]), now)
+                    (profile, session_id_hash, logical_message_key(row), int(row["rowid"]), now, int(generation))
                     for row in rows
                 ],
             )

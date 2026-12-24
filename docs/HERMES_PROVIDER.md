@@ -205,7 +205,10 @@ uv run python -m dendrite hermes-session-reconcile \
   넘어 유지해 dedupe가 계속 동작하지만, 둘 다 없는 구 schema의 physical row fallback은
   generation 간 안정성이 없으므로 중복을 감수하고 다시 capture한다(loss 방지 우선).
   spot-check의 false positive는 bounded rescan 비용만 내지만 false negative는 영구 loss라서
-  민감도를 loss 방지 쪽에 둔다.
+  민감도를 loss 방지 쪽에 둔다. 단 spot-check의 rowid 위치 기대는 현재 generation에서
+  기록된 key만 따른다. stale generation key는 dedupe memory로는 유효하지만 위치 기대는
+  교체된 store에 대한 것이므로, 그것까지 섞으면 대형→소형 restore에서 reset이 매 run
+  반복되고 full-store scan amplification이 부활한다.
 - disjoint incremental window는 full snapshot이 아니므로 서로 supersede하지 않는다. 최신
   window delivery가 이전 window를 ack 처리해 transcript hole을 만들지 않는다. incremental
   chunk id는 request retry id가 아니라 window 선택 digest와 redacted source hash 기준으로

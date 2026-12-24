@@ -612,12 +612,17 @@ def _record_incremental_delivery_if_applicable(capture_spool: TranscriptCaptureS
         locator = request.get("source_locator") or {}
         handle = _source_path(locator.get("runtime_handle"))
         key_rowids = read_hermes_window_key_rowids(handle, str(request.get("session_id") or ""), window)
+        try:
+            generation = int(window.get("storage_generation") or 0)
+        except (TypeError, ValueError):
+            return True
         store = HermesIncrementalCursorStore(default_cursor_db_path(capture_spool.root), create=True)
         try:
             store.record_window_delivery(
                 profile,
                 session_id_hash,
                 key_rowids,
+                generation=generation,
                 now=_now_iso(),
             )
         finally:

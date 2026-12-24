@@ -775,6 +775,50 @@ def test_generation_reset_detected_by_spot_check_when_file_rewritten_in_place(tm
     assert request["capture_window"]["row_count"] == 2
 
 
+def test_generation_reset_does_not_repeat_after_convergence(tmp_path):
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    # 대형 세션이 소형 store로 교체되는 시나리오다. stale key가 live key보다 많아
+    # generation 무시 sample이라면 mismatch 과반으로 reset이 매 run 반복된다.
+    db = _default_store(
+        home,
+        [
+            _row("user", f"synthetic old large {index}", f"uid-old-{index}", timestamp=index * 10)
+            for index in range(1, 13)
+        ],
+    )
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+    assert _reconcile(home, spool)["captures_enqueued"] == 0
+
+    replacement = tmp_path / "replacement.db"
+    _write_hermes_store(
+        replacement,
+        [_row("user", "synthetic small survivor", "uid-survivor", timestamp=10)],
+    )
+    os.replace(replacement, db)
+    _age_store(db)
+
+    first = _reconcile(home, spool)
+    assert first["generation_reset_count"] == 1
+    assert first["captures_enqueued"] == 1
+    drain_report, _ingress = _drain(spool)
+    assert drain_report["status"] == "queued"
+
+    # 수렴 후에는 reset이 반복되지 않는다. stale gen1 key는 dedupe memory로만 남고
+    # spot-check의 위치 기대는 현재 generation key만 따르기 때문이다. 이것이 없으면
+    # 매 run cursor가 0으로 돌아가 content length를 읽는 full-store scan이 반복되어
+    # 이 PR이 없앤 read amplification이 부작동으로 부활한다.
+    second = _reconcile(home, spool)
+    assert second["generation_reset_count"] == 0
+    assert second["captures_enqueued"] == 0
+    third = _reconcile(home, spool)
+    assert third["generation_reset_count"] == 0
+    assert third["rows_scanned"] == 0
+
+
 def test_single_row_rewrite_noise_does_not_false_positive_generation_reset(tmp_path):
     home = tmp_path / "hermes-home"
     spool = tmp_path / "spool"
