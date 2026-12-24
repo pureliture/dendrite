@@ -10,7 +10,7 @@ import pytest
 
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.cli import main
-from dendrite.drain_lock import DRAIN_LOCK_FILENAME
+from dendrite.drain_lock import DRAIN_LOCK_FILENAME, DrainLock
 from dendrite.providers.normalize import normalize_provider_capture_request
 from dendrite.spool_retention import (
     DEFAULT_ACKED_MAX_AGE_SECONDS,
@@ -20,6 +20,7 @@ from dendrite.spool_retention import (
     SpoolRetentionPolicy,
     reap_spool_terminal_residue,
     reap_spool_terminal_residue_with_lock,
+    run_spool_retention_maintenance,
 )
 
 DAY = 86400.0
@@ -547,8 +548,14 @@ def test_retention_failure_is_reported_without_breaking_delivery_cli(tmp_path, m
 # --- PR #74 review regressions: destructive-retention safety boundaries ---
 
 
-def test_symlinked_spool_root_resolves_and_reaps_only_inside_target(tmp_path):
-    """Production configuration: the spool root itself is a relocation symlink."""
+def test_symlinked_spool_root_fails_closed_with_degraded_report(tmp_path):
+    """Production-path (locked wrapper): symlinked root is rejected explicitly.
+
+    Repo-wide invariant parity with JsonFileSpool/DrainLock: retention does not
+    resolve or chase symlinks. The degraded report must surface the cause so an
+    operator can detect the misconfiguration; relocation is configured with the
+    real path at deployment time, not with a symlink.
+    """
     target = tmp_path / "real-spool"
     _make_capture_tree(target)
     link = tmp_path / "spool-link"
@@ -557,14 +564,28 @@ def test_symlinked_spool_root_resolves_and_reaps_only_inside_target(tmp_path):
     now = base + 10 * DAY
     old = _write_file(target / "acked" / "old.json")
     _set_mtime(old, base + DAY)
-    outside = _write_file(tmp_path / "outside.json")
 
-    report = reap_spool_terminal_residue(link, policy=_policy(), now=now)
+    report = reap_spool_terminal_residue_with_lock(link, policy=_policy(), now=now)
 
-    assert report["status"] == "ok"
-    assert report["acked"]["reaped_count"] == 1
-    assert not old.exists()
-    assert outside.exists()
+    assert report["status"] == "degraded"
+    assert report["error_class"] == "symlinked_spool_root"
+    assert report["mutation_performed"] is False
+    assert report["acked"]["reaped_count"] == 0
+    assert old.exists()
+
+
+def test_symlinked_spool_root_degrades_aggregate_maintenance_report(tmp_path):
+    """The drain-facing aggregate must surface a symlinked root, not hide it."""
+    target = tmp_path / "real-spool"
+    _make_capture_tree(target)
+    link = tmp_path / "spool-link"
+    link.symlink_to(target, target_is_directory=True)
+
+    summary = run_spool_retention_maintenance([link], policy=_policy())
+
+    assert summary["status"] == "degraded"
+    assert summary["mutation_performed"] is False
+    assert summary["per_spool"][0]["error_class"] == "symlinked_spool_root"
 
 
 def test_outbox_symlink_escaping_root_suppresses_snapshot_deletion(tmp_path):
@@ -575,7 +596,7 @@ def test_outbox_symlink_escaping_root_suppresses_snapshot_deletion(tmp_path):
     victim = _write_file(outside / "snapshots" / "orphan.json")
     (root / "outbox").symlink_to(outside, target_is_directory=True)
 
-    report = reap_spool_terminal_residue(
+    report = reap_spool_terminal_residue_with_lock(
         root,
         policy=_policy(orphan_snapshot_min_age_seconds=0),
         now=_future_now(),
@@ -586,22 +607,23 @@ def test_outbox_symlink_escaping_root_suppresses_snapshot_deletion(tmp_path):
     assert report["status"] == "degraded"
 
 
-def test_outbox_symlink_within_root_allows_in_tree_reaping(tmp_path):
-    """Containment is the policy boundary: symlinks staying inside root are acceptable."""
+def test_outbox_symlink_within_root_also_fails_closed(tmp_path):
+    """Uniform policy: any symlink in the deletion path is rejected, even in-tree."""
     root = tmp_path / "spool"
     _make_capture_tree(root)
     real_outbox = root / "outbox-real"
     snapshot = _write_file(real_outbox / "snapshots" / "orphan.json")
     (root / "outbox").symlink_to(real_outbox, target_is_directory=True)
 
-    report = reap_spool_terminal_residue(
+    report = reap_spool_terminal_residue_with_lock(
         root,
         policy=_policy(orphan_snapshot_min_age_seconds=0),
         now=_future_now(),
     )
 
-    assert report["orphan_snapshots"]["reaped_count"] == 1
-    assert not snapshot.exists()
+    assert report["orphan_snapshots"]["reaped_count"] == 0
+    assert report["status"] == "degraded"
+    assert snapshot.exists()
 
 
 def test_acked_scan_error_suppresses_all_acked_deletion(tmp_path, monkeypatch):
@@ -619,7 +641,7 @@ def test_acked_scan_error_suppresses_all_acked_deletion(tmp_path, monkeypatch):
 
     monkeypatch.setattr("dendrite.spool_retention._scan_json_files", flawed_scan)
 
-    report = reap_spool_terminal_residue(root, policy=_policy(), now=_future_now())
+    report = reap_spool_terminal_residue_with_lock(root, policy=_policy(), now=_future_now())
 
     assert victim.exists()
     assert report["acked"]["reaped_count"] == 0
@@ -641,7 +663,7 @@ def test_snapshot_scan_error_suppresses_snapshot_deletion(tmp_path, monkeypatch)
 
     monkeypatch.setattr("dendrite.spool_retention._scan_json_files", flawed_scan)
 
-    report = reap_spool_terminal_residue(
+    report = reap_spool_terminal_residue_with_lock(
         root,
         policy=_policy(orphan_snapshot_min_age_seconds=0),
         now=_future_now(),
@@ -661,7 +683,7 @@ def test_symlinked_manual_state_dir_evidence_protects_snapshot(tmp_path):
     (root / "retired").symlink_to(retired_target, target_is_directory=True)
     snapshot = _write_file(root / "outbox" / "snapshots" / "req-linked.json")
 
-    report = reap_spool_terminal_residue(
+    report = reap_spool_terminal_residue_with_lock(
         root,
         policy=_policy(orphan_snapshot_min_age_seconds=0),
         now=_future_now(),
@@ -683,7 +705,7 @@ def test_unlink_time_state_evidence_blocks_orphan_snapshot_deletion(tmp_path, mo
         lambda _root: (set(), True),
     )
 
-    report = reap_spool_terminal_residue(
+    report = reap_spool_terminal_residue_with_lock(
         root,
         policy=_policy(orphan_snapshot_min_age_seconds=0),
         now=_future_now(),
@@ -727,3 +749,30 @@ def test_retention_does_not_reclaim_lock_with_live_holder_pid(tmp_path):
     assert report["status"] == "already_running"
     assert report["mutation_performed"] is False
     assert snapshot.exists()
+
+
+def test_retention_renews_lock_lease_during_execution(tmp_path, monkeypatch):
+    """Reverse TTL race: retention renews the lease so drains cannot reclaim mid-run."""
+    root = tmp_path / "spool"
+    _make_capture_tree(root)
+    for index in range(5):
+        _write_file(root / "acked" / f"old-{index}.json")
+
+    refreshes = []
+    real_refresh = DrainLock.refresh
+
+    def spy_refresh(self):
+        refreshes.append(1)
+        return real_refresh(self)
+
+    monkeypatch.setattr(DrainLock, "refresh", spy_refresh)
+
+    report = reap_spool_terminal_residue_with_lock(
+        root,
+        policy=_policy(acked_max_age_seconds=0),
+        now=_future_now(),
+    )
+
+    assert report["status"] == "ok"
+    assert report["acked"]["reaped_count"] == 5
+    assert len(refreshes) >= 1

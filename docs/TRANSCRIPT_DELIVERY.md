@@ -118,26 +118,29 @@ request id 같은 raw identifier를 포함하지 않는다.
 
 파괴적 삭제 경계는 다음과 같이 fail-closed로 설계돼 있다.
 
-- **symlink containment**: spool root는 재배치 symlink일 수 있다(운영 배포가 이
-  구성을 사용). root를 먼저 realpath로 resolve하고, `acked/`와 `outbox/snapshots/`도
-  모든 중간 구성요소를 따라가 fully resolve한 뒤 resolved root 아래 containment를
-  검증한다. 어느 한 구성요소라도 root 밖으로 나가면(`outbox`가 외부를 가리키는 경우
-  포함) 해당 residue class의 scan과 삭제를 전부 억제하고 `degraded`로 보고한다.
-  root 안에 머무는 symlink는 허용한다. unlink 직전에 parent 경로를 다시 resolve해
-  scan 시점과 같은지 확인하므로, scan 이후 중간 구성요소가 symlink로 교체된 경우도
-  race skip된다.
+- **symlink 일괄 거부**: retention은 symlinked spool root를 거부한다. 이는
+  `JsonFileSpool`/`DrainLock`이 강제하는 repo invariant와 같은 정책이며, retention만
+  예외적으로 symlink를 따라가는 반쪽 지원은 하지 않는다. 거부는 silent skip이 아니라
+  `degraded` status와 `symlinked_spool_root` error class로 drain 출력에 표시돼
+  운영자가 감지할 수 있다. 볼륨 이사(relocation)가 필요하면 symlink가 아니라
+  real path를 배포 config의 spool 경로에 직접 설정한다 — symlink를 둘 이유가 없다.
+  같은 정책으로 `outbox` 같은 중간 구성요소가 symlink이면 해당 residue class의
+  scan·삭제를 전부 억제하고 `degraded`로 보고한다. in-tree symlink도 예외 없다.
 - **scan fail-closed**: scan이 불완전하거나 안전하지 않으면(읽기 실패, symlinked
-  residue directory, containment 실패) 그 residue class의 candidate는 비워진다.
-  부분 scan 증거로는 아무것도 지우지 않는다. sibling state 열거가 불완전하면
-  snapshot 삭제 전체가 멈춘다.
-- **unlink 직전 재확인**: state scan은 여러 디렉터리를 순차로 보는 non-atomic
-  snapshot이므로, orphan candidate마다 unlink 직전에 live filesystem을 다시 probe해
-  `<request_id>.json`이 어떤 state-like 디렉터리에도 없는지 확인한다. evidence를
-  읽을 수 없으면 있는 것으로 간주해 삭제를 억제한다.
-- **lock 상호배제**: drain은 진행 중 lease를 갱신하므로(#76) active drain의 lock은
-  TTL이 만료되지 않는다. retention은 추가로, 유효 metadata가 live PID를 가리키는
-  lock은 TTL 만료 여부와 무관하게 회수하지 않고 `already_running`으로 건너뛴다.
-  hang 후 resume되는 drain과의 residual race는 위 unlink 직전 재확인이 닫는다.
+  residue directory) 그 residue class의 candidate는 비워진다. 부분 scan 증거로는
+  아무것도 지우지 않는다. sibling state 열거가 불완전하면 snapshot 삭제 전체가
+  멈춘다.
+- **lock 상호배제가 race의 해법**: state scan이 non-atomic이라는 문제는 probe
+  개선으로 닫지 않는다. retention은 drain lock을 실행 전체 기간 동안 보유하고
+  mutation 시도마다 lease를 갱신하므로(reverse TTL race 해소 — retention이 TTL보다
+  오래 걸려도 drain이 reclaim하지 못함), 유효 metadata가 live PID를 가리키는 lock은
+  TTL과 무관하게 회수하지 않는다. drain은 진행 중 lease를 갱신하고(#76) state move의
+  유일한 writer이므로, 이 상호배제가 성립하는 한 scan 도중의 state 전이 race는
+  구조적으로 소멸한다.
+- **unlink 직전 재확인은 advisory**: orphan candidate마다 unlink 직전에 live
+  filesystem을 재probe하지만, 이것은 안전의 근거가 아니라 lock 없이 state를 건드리는
+  contract 위반(수동 state surgery 등)에 대한 defense-in-depth다. evidence를 읽을
+  수 없으면 있는 것으로 간주해 삭제를 억제한다.
 
 ### migrate idempotence tradeoff
 
