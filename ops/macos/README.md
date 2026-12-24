@@ -14,8 +14,11 @@ provider hook의 이벤트 drain이 기본 경로다. 그러나 이벤트 drain�
 pending이 무기한 남을 수 있다. `raw-archive-drain-tick.sh`는 이 공백만
 메꾸는 bounded fallback이다.
 
-- scope는 고정된 두 조합뿐이다: `omp` + `<omp root>`, `hermes` + `<hermes root>`.
-  hook이 실제로 사용하는 custom root와 정확히 일치해야 한다.
+- scope는 고정된 네 조합뿐이다: `omp` + `<omp root>`, `hermes` +
+  `<hermes root>`, `devin` + `<devin root>`, `opencode` + `<opencode root>`.
+  hook이 실제로 사용하는 custom root와 정확히 일치해야 한다. devin/opencode는
+  capture 시점 kick-drain이 기본 경로지만 transient 실패로 retry_pending이
+  생기면 주기적 재시도 경로가 없으므로 이 fallback이 그 공백만 메꾼다.
 - Claude는 이 fallback에 포함하지 않는다. pinned 구버전 runtime의
   unscoped drain이 shared spool을 오염시킬 수 있으므로, Claude는 runtime
   교정 rollout(별도 런북)으로만 다룬다.
@@ -32,12 +35,14 @@ raw-archive-drain-tick.sh \
   <absolute credential file> \
   <absolute jq executable> \
   <omp root> \
-  <hermes root>
+  <hermes root> \
+  <devin root> \
+  <opencode root>
 ```
 
 시작 전 검증(실패 시 drain을 한 번도 호출하지 않고 rc 2):
 
-- 7개 인수, 빈 값 없음
+- 9개 인수, 빈 값 없음
 - executable/spool/credential/jq/root 인수는 절대 경로
 - drain executable과 jq는 실행 가능, spool은 존재하는 디렉터리,
   credential은 존재하는 일반 파일
@@ -52,7 +57,7 @@ root는 존재하지 않아도 된다. root는 정책 namespace이며, 해당 pr
 
 ## 동작
 
-- `omp` → `hermes` 순서로 각 scope당 정확히 한 번씩만:
+- `omp` → `hermes` → `devin` → `opencode` 순서로 각 scope당 정확히 한 번씩만:
   `raw-archive-drain --once --spool ... --ingress-url ... --credential-file ...
   --provider <p> --allowed-root <root> --max-items 1`
 - timeout/retry/budget은 제품 기본값을 그대로 쓴다(`--timeout-seconds`를
@@ -65,7 +70,7 @@ root는 존재하지 않아도 된다. root는 정책 namespace이며, 해당 pr
 
 ## 출력 계약
 
-scope당 compact JSON 한 줄, 최대 두 줄/tick:
+scope당 compact JSON 한 줄, 최대 네 줄/tick:
 
 ```json
 {"provider":"omp","status":"acked","attempted":1,"acked":1,"retry_pending":0,"quarantined":0,"oversized":0,"stale_count":0}
@@ -101,7 +106,11 @@ hash-only witness를 남긴다. 이 파일은 공개 출력이 아니라 freshne
 `hook_event_name`, `agent_kind`, `invocation_mode`, `session_persistence`,
 `locator_state`, `session_file_exists_at_emit`, `zero_turn`, `terminal`,
 `provider_runtime`, `capture_classification`, `capture_classification_reason`을
-고정 shape로 기록할 수 있다. 원문 경로, 원문 session id, token/credential,
+고정 shape로 기록할 수 있다. rejection에는 추가로 `allowed_root_classes`를
+기록한다 — capture에 적용된 effective root 집합의 고정 클래스 토큰 목록이다.
+잘 알려진 고정 위치만 이름을 가지고(현재는 legacy devin config 디렉터리
+하나뿐) 나머지는 모두 `other_root`로 collapse되므로 원문 경로 형태는 절대
+기록되지 않는다. 원문 경로, 원문 session id, token/credential,
 transcript body, exception message는 기록하지 않는다. v1 record는 migration하지
 않고 그대로 공존하며 discriminator가 없으므로 fail-closed `unclassified`로
 해석한다.
@@ -140,7 +149,13 @@ noise로 분류하지 않는다. OMP에서는 runtime이 보고한 in-memory/dis
 persistence, zero-turn + 미materialization, subagent의 명시적 empty session-file
 locator가 noise 근거다. Claude에서는 실제 runtime origin이 `devin_acp`로 확인된
 imported hook, nonpersistent 세션, 또는 print/headless zero-turn이 noise 근거다.
-정보가 부족하면 `unclassified`로 남긴다.
+devin에서는 오직 한 패턴만 noise다: rejection이 `source_outside_allowed_root`이고
+effective allowed-root 집합이 정확히 legacy config 디렉터리(`~/.devin`) 하나뿐인
+경우 — pre-fix 프로세스의 cached config이 낡은 root를 계속 쓰는 과도기 결함으로
+완전히 설명되며, transcript는 durable XDG store에 누적되므로 이후 올바르게 설정된
+hook이 같은 세션을 capture한다. root가 하나라도 다르거나 추가돼 있으면, error
+class가 다르면, root dimension이 결손이면 fail-closed로 loss/unclassified를
+유지한다. 정보가 부족하면 `unclassified`로 남긴다.
 
 witness는 “hook이 호출됐는가”만 관측한다. provider runtime이 hook 자체를 호출하지
 않은 invocation은 witness가 생기지 않으므로 이 monitor의 blind spot이다. 이
@@ -206,6 +221,80 @@ state file은 두 가지를 보존한다: quarantine baseline과 provider별 sta
 monitor-private operational state로 보존하고, 손상 시 `state_unreadable`
 또는 `quarantine_baseline_unavailable` unknown으로 드러난다.
 
+## freshness relay (Phase 2)
+
+`raw-archive-freshness-relay`는 freshness monitor의 compact verdict JSON을
+approved ingress의 `POST /v1/raw-archive/freshness-report`로 보내는 별도
+launchd job이다. monitor job과 label/로그/실패 도메인을 분리하되, 독립적인
+reporter가 아니다 — monitor가 만든 최신 fresh report만 전송한다.
+
+핵심 의존관계(Phase 2 설계 §8.1): relay는 freshness gate(기본
+`--max-report-age-seconds 360`)를 제품 안에서 강제한다. monitor가 죽으면
+마지막 report는 gate window 안에서만 relay되고 이후 전송이 멈추므로
+server-side deadman(`received_at` staleness)이 monitor 사망을 잡을 수 있다.
+오래된 report를 계속 재전송하면 `received_at`이 fresh해져 monitor 사망을
+숨기므로, gate를 넓혀 "전송률을 개선"하는 것은 금지다. retry queue와
+backoff는 없다 — latest-only semantics이므로 다음 tick이 최신 상태를 다시
+보내면 된다.
+
+privacy: machine id는 body/header 어느 곳에도 넣지 않는다. server가
+credential(`X-Raw-Archive-Credential`)에서 machine id를 유도한다. relay는
+report 원문 bytes를 검증 후 그대로 전송한다(byte-transparent). 검증은
+구조적이다 — schema의 모든 문자열 값이 fixed token/enum/timestamp이므로
+통과하는 report에는 경로·session id·machine id·token이 들어갈 필드 자체가
+없다. malformed/stale/future/oversized report는 전송하지 않는다.
+
+### relay argv 계약
+
+```
+raw-archive-freshness-relay.sh \
+  <absolute raw-archive-freshness-relay executable> \
+  <absolute freshness monitor report log> \
+  <approved local ingress URL> \
+  <absolute credential file> \
+  <absolute relay state file> \
+  <absolute jq executable>
+```
+
+시작 전 검증(실패 시 relay를 한 번도 호출하지 않고 rc 2): 6개 인수, 빈 값
+없음, executable/jq는 절대 경로의 실행 가능한 일반 파일, report log는
+symlink가 아니며 parent가 존재, credential은 symlink가 아닌 기존 일반
+파일, state file은 절대 경로이며 parent가 존재, ingress는 drain과 같은
+승인 loopback endpoint만.
+
+### relay 출력 계약
+
+tick당 compact outcome JSON 정확히 한 줄:
+
+```json
+{"schema_version":"dendrite_raw_archive_freshness_relay.v1","at":"<utc>","outcome":"accepted","http_status":200,"report_checked_at":"<utc>","report_age_seconds":12,"consecutive_failures":0,"detail":""}
+```
+
+outcome과 wrapper rc는 `accepted`=0, `rejected_http`/`ingress_unreachable`=1,
+`credential_missing`=2, `report_missing`/`report_malformed`/`report_stale`=3이다.
+relay의 rc와 출력이 malformed/crash면 wrapper는 `internal_error` fallback 한
+줄로 강제하고 rc 3이다. POST 실패는 outcome line과 relay state file의
+`consecutive_failures`로만 식별한다 — 로컬 로그가 연속 실패의 유일한
+기록이며 재시도 큐는 없다.
+
+### relay launchd와 rollback
+
+`com.dendrite.raw-archive-freshness-relay.plist.example`을 참고한다.
+
+- label `com.dendrite.raw-archive-freshness-relay`
+- `StartInterval=180`(monitor cadence와 동일), `RunAtLoad=true`, KeepAlive 없음
+- 전용 stdout/stderr 로그, tick당 compact outcome JSON 한 줄
+
+relay만 끄는 rollback:
+
+```bash
+launchctl bootout gui/<uid>/com.dendrite.raw-archive-freshness-relay
+```
+
+그 뒤 설치한 plist 사본만 제거한다. relay state file과 로그는 보존한다.
+monitor job, spool, quarantine, credential, drain job은 relay rollback에서
+절대 건드리지 않는다.
+
 ## freshness launchd와 rollback
 
 `com.dendrite.raw-archive-freshness.plist.example`을 참고한다.
@@ -250,13 +339,15 @@ drain plist는 freshness rollback에서 절대 건드리지 않는다. runtime �
   바이트). freshness는 tick당 정확히 1줄 × 180초 간격 ≈ 최대 480줄/일이다.
   무한 적재 위험은 낮지만 rotation은 둔다.
 - 권장 경로: `~/Library/Logs/dendrite/raw-archive-drain.log`,
-  `~/Library/Logs/dendrite/raw-archive-freshness.log`
+  `~/Library/Logs/dendrite/raw-archive-freshness.log`,
+  `~/Library/Logs/dendrite/raw-archive-freshness-relay.log`
 - newsyslog 예시(`/etc/newsyslog.d/dendrite-raw-archive.conf`):
 
   ```
   # logfilename                    owner:group  mode  count  size(KB)  when  flags
   /Users/OPERATOR/Library/Logs/dendrite/raw-archive-drain.log  :  600  7  512  *  NZ
   /Users/OPERATOR/Library/Logs/dendrite/raw-archive-freshness.log  :  600  7  512  *  NZ
+  /Users/OPERATOR/Library/Logs/dendrite/raw-archive-freshness-relay.log  :  600  7  512  *  NZ
   ```
 
   newsyslog 적용과 rotation에 따른 job 재오픈은 이 문서와 분리된 운영 적용
@@ -351,3 +442,6 @@ omp/hermes 외 scope가 없는지 확인한다. 끄기:
 - `raw-archive-freshness.sh` — freshness wrapper 본체
 - `raw-archive-freshness.test.sh` — freshness stub 기반 자가 검증(실제 시스템 비접촉)
 - `com.dendrite.raw-archive-freshness.plist.example` — freshness launchd 예제
+- `raw-archive-freshness-relay.sh` — relay wrapper 본체
+- `raw-archive-freshness-relay.test.sh` — relay stub 기반 자가 검증(실제 시스템 비접촉)
+- `com.dendrite.raw-archive-freshness-relay.plist.example` — relay launchd 예제

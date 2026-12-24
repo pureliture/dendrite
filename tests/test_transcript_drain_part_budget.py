@@ -71,9 +71,10 @@ def parts_by_request(monkeypatch):
 
     parts: dict[str, int] = {}
 
-    def prepare(spool, claimed, request, target_profile):
+    def prepare(spool, claimed, request, target_profile, progress_callback=None):
         data = json.loads(claimed.read_text(encoding="utf-8"))
         next_part = int((data.get("delivery") or {}).get("next_part") or 0)
+        created_snapshot = "delivery" not in data
         return (
             _Outbox(),
             "sha256:" + "0" * 64,
@@ -85,6 +86,7 @@ def parts_by_request(monkeypatch):
                 "provider": str(request["provider"]),
                 "project": str(request["project"]),
             },
+            created_snapshot,
         )
 
     def checkpoint(spool, claimed, snapshot_hash, next_part):
@@ -144,6 +146,8 @@ def test_multiple_ticks_finish_large_item_without_quarantine(tmp_path: Path, par
         "last_attempt_at": progress["last_failure"]["last_attempt_at"],
         "budget_deferred": True,
     }
+    assert first["delivery_snapshot_created_count"] == 1
+    assert first["delivery_snapshot_resumed_count"] == 0
 
     ticks = 1
     while spool.depth_counts()["acked"] == 0 and ticks < 5:
@@ -153,6 +157,8 @@ def test_multiple_ticks_finish_large_item_without_quarantine(tmp_path: Path, par
         )
         assert report["queued_part_count"] <= 2
         assert report["quarantined_count"] == 0
+        assert report["delivery_snapshot_created_count"] == 0
+        assert report["delivery_snapshot_resumed_count"] == 1
         ticks += 1
 
     assert spool.depth_counts() == {"pending": 0, "processing": 0, "acked": 1, "quarantine": 0}

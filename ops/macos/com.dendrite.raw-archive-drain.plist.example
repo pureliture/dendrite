@@ -29,6 +29,8 @@
         <string>/REPLACE/WITH/jq</string>
         <string>/REPLACE/WITH/omp-root</string>
         <string>/REPLACE/WITH/hermes-root</string>
+        <string>/REPLACE/WITH/devin-root</string>
+        <string>/REPLACE/WITH/opencode-root</string>
     </array>
 
     <!-- Safety-net cadence: event-triggered drains remain primary. -->
@@ -53,7 +55,7 @@
     <true/>
 
     <!--
-      Bounded volume by construction: at most two single-line JSON
+      Bounded volume by construction: at most four single-line JSON
       summaries per tick. Rotate per the log policy in README.md.
     -->
     <key>StandardOutPath</key>

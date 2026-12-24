@@ -2,7 +2,7 @@
 # raw-archive-drain-tick.sh — host-native periodic fallback for the raw
 # archive spool. This is an operations example, not a product interface.
 #
-# Contract (7 positional arguments, all mandatory, all absolute paths
+# Contract (9 positional arguments, all mandatory, all absolute paths
 # except the ingress URL):
 #   1. raw-archive-drain executable (absolute, executable)
 #   2. raw capture spool directory (absolute, existing directory)
@@ -11,9 +11,11 @@
 #   5. jq executable (absolute, executable)
 #   6. omp root (absolute; policy namespace, existence not required)
 #   7. hermes root (absolute; policy namespace, existence not required)
+#   8. devin root (absolute; policy namespace, existence not required)
+#   9. opencode root (absolute; policy namespace, existence not required)
 #
 # Behavior:
-#   - drains each fixed scope (omp, hermes) at most once per tick, in order
+#   - drains each fixed scope (omp, hermes, devin, opencode) at most once per tick, in order
 #   - no timeout/retry/budget overrides: product defaults apply
 #   - no curl, no retries, no hard kill of in-flight children
 #   - one scope misbehaving never blocks the next scope
@@ -41,7 +43,7 @@ is_absolute() {
     esac
 }
 
-[ "$#" -eq 7 ] || usage_error "expected 7 arguments (drain-exe spool ingress-url credential-file jq omp-root hermes-root)"
+[ "$#" -eq 9 ] || usage_error "expected 9 arguments (drain-exe spool ingress-url credential-file jq omp-root hermes-root devin-root opencode-root)"
 
 drain_exe=$1
 spool=$2
@@ -50,8 +52,10 @@ credential_file=$4
 jq_bin=$5
 omp_root=$6
 hermes_root=$7
+devin_root=$8
+opencode_root=$9
 
-for value in "$drain_exe" "$spool" "$ingress" "$credential_file" "$jq_bin" "$omp_root" "$hermes_root"; do
+for value in "$drain_exe" "$spool" "$ingress" "$credential_file" "$jq_bin" "$omp_root" "$hermes_root" "$devin_root" "$opencode_root"; do
     [ -n "$value" ] || usage_error "empty argument"
 done
 
@@ -65,6 +69,8 @@ is_absolute "$credential_file" || usage_error "credential file must be an absolu
 [ -f "$credential_file" ] || usage_error "credential file is not an existing regular file"
 is_absolute "$omp_root" || usage_error "omp root must be an absolute path"
 is_absolute "$hermes_root" || usage_error "hermes root must be an absolute path"
+is_absolute "$devin_root" || usage_error "devin root must be an absolute path"
+is_absolute "$opencode_root" || usage_error "opencode root must be an absolute path"
 
 # Loopback-only ingress on the approved port, plain HTTP, no userinfo,
 # no query, no fragment, no path beyond an optional trailing slash.
@@ -79,10 +85,12 @@ trap 'rm -rf "$work"' EXIT
 
 any_failed=0
 
-for provider in omp hermes; do
+for provider in omp hermes devin opencode; do
     case "$provider" in
         omp) root=$omp_root ;;
         hermes) root=$hermes_root ;;
+        devin) root=$devin_root ;;
+        opencode) root=$opencode_root ;;
     esac
 
     out="$work/$provider.stdout"

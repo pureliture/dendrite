@@ -132,7 +132,7 @@ def _capture_source_candidate(provider: str, fields: dict, explicit_source_path:
         return explicit if isinstance(explicit, str) else ""
 
 
-def _rejection_observability_from_args(args, fields: dict) -> dict:
+def _rejection_observability_from_args(args, fields: dict, *, error_class: str = "") -> dict:
     provider = str(getattr(args, "provider", "") or fields.get("provider") or "")
     session_id = str(getattr(args, "session_id", "") or "") or _stdin_session_id(provider, fields)
     source_candidate = _capture_source_candidate(provider, fields, str(getattr(args, "source_path", "") or ""))
@@ -142,6 +142,8 @@ def _rejection_observability_from_args(args, fields: dict) -> dict:
         source_path=source_candidate,
         session_id=session_id,
         provider_runtime=str(getattr(args, "provider_runtime", "") or ""),
+        error_class=error_class,
+        allowed_roots=list(getattr(args, "allowed_root", None) or []),
     )
 
 
@@ -154,15 +156,15 @@ def raw_capture_command(args) -> int:
     except Exception as exc:  # noqa: BLE001 - metadata parsing shares the CLI failure boundary
         input_error = exc
     try:
-        observability = _rejection_observability_from_args(args, fields)
-    except Exception:  # noqa: BLE001 - witness enrichment must never block capture failure recording
-        observability = {}
-    try:
         if input_error is not None:
             raise input_error
         request = _capture_payload_from_args(args, fields=fields)
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
         error_class = _error_class(exc)
+        try:
+            observability = _rejection_observability_from_args(args, fields, error_class=error_class)
+        except Exception:  # noqa: BLE001 - witness enrichment must never block capture failure recording
+            observability = {}
         try_append_capture_witness(
             getattr(args, "spool", ""),
             event=CAPTURE_REJECTED,
