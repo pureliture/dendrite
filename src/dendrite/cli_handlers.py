@@ -9,7 +9,7 @@ from pathlib import Path
 from .capture import capture_event
 from .capture_spool import TranscriptCaptureSpool, count_pending_and_processing
 from .drain_trigger import spawn_detached_drain
-from .hermes_reconcile import default_legacy_checkpoint_path, reconcile_hermes_sessions
+from .hermes_reconcile import reconcile_hermes_sessions
 from .providers.normalize import has_workspace_path, normalize_provider_capture_request
 from .session_project_state import default_hermes_session_project_state_path
 from .spool_health import evaluate_stale_spool_warning
@@ -172,13 +172,11 @@ def capture_from_stdin(args) -> int:
 def hermes_session_reconcile(args) -> int:
     non_fatal = bool(getattr(args, "non_fatal", False))
     try:
-        legacy_checkpoint = str(getattr(args, "legacy_checkpoint", "") or "").strip()
         report = reconcile_hermes_sessions(
             spool_root=args.spool,
             hermes_home=str(getattr(args, "hermes_home", "") or "").strip() or None,
             profiles=list(getattr(args, "hermes_profile", []) or []),
-            legacy_checkpoint_path=legacy_checkpoint or default_legacy_checkpoint_path(),
-            migration_mode=args.migration_mode,
+            adopt_current=bool(getattr(args, "adopt_current", False)),
             debounce_seconds=args.debounce_seconds,
             max_captures=args.max_captures,
             max_range_bytes=args.max_range_bytes,
@@ -205,8 +203,13 @@ def hermes_session_reconcile(args) -> int:
             )
         report["drain_triggered"] = drain_triggered
         print_json(report)
-        if report.get("status") in {"ok", "circuit_open"}:
+        status = str(report.get("status") or "")
+        if status == "ok":
             return 0
+        # circuit_open은 보호적 중단이지만 capture가 멈춘 상태다. 운영 monitoring이
+        # exit code만으로도 감지할 수 있도록 별도 code(3)를 쓴다. JSON status가 1차 신호다.
+        if status == "circuit_open":
+            return 0 if non_fatal else 3
         return 0 if non_fatal else 1
     except Exception as exc:
         print_json(

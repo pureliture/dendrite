@@ -63,8 +63,12 @@ capture 형태는 둘로 나뉜다. 기존 hook capture는 그 시점의 전체 
 rowid 범위와 logical duplicate skip set을 가진 disjoint window다. 따라서 Hermes live
 세션의 성장분은 전체를 다시 읽지 않고 새 row만 delta로 보낼 수 있다. incremental chunk의
 `chunk_id`는 request retry id가 아니라 window selection digest와 redacted source hash를
-포함한 content-addressed identity다. compression clone이나 crash-retry가 같은 bytes를
-재생성해도 같은 identity가 되며, 최종 중복 제거 authority는 여전히 neurons다.
+포함한 content-addressed identity다. 같은 window를 재생성하는 crash-retry나 acked
+collision 재계획은 같은 identity로 collapse되며, 최종 중복 제거 authority는 여전히
+neurons다. 단 chunk id namespace는 capture 형태 사이에서 다르다. legacy full-snapshot
+chunk와 incremental window chunk는 같은 본문이어도 다른 chunk id를 가지므로 upgrade
+전환기의 legacy↔incremental overlap은 `ON CONFLICT(chunk_id)`로 collapse되지 않는다.
+이 방향의 실패는 loss가 아니라 bounded duplication이다.
 
 모든 capture에는 per-capture transcript byte circuit breaker가 있다. Hermes incremental
 window는 drain이 본문을 읽기 전에 scan 시점 byte 추정치로 먼저 거절할 수 있고, 모든
@@ -96,6 +100,16 @@ supersede하지 않는다. `capture_window`를 가진 Hermes incremental capture
 **모든 조각이 ingress에서 수락된 뒤에만 capture를 ack한다.** 이 ack는 서버 ingress
 수락을 뜻하며 최종 색인 완료를 뜻하지 않는다. ack 후 해당 snapshot은 제거한다.
 ack와 snapshot 제거 사이에서 프로세스가 죽으면 snapshot 파일이 남을 수 있다.
+
+Hermes incremental capture에는 ack 직전 단계가 하나 더 있다. 마지막 조각이 수락되면
+drain은 spool ack보다 먼저 그 window가 배송한 row의 logical key를 cursor
+DB(`<spool>/state/hermes-incremental-cursor.sqlite3`, durable delivery ledger)에 기록한다.
+reconcile은 enqueue 시점에 key를 쓰지 않으므로, ledger에 있는 key는 항상 server가
+durable하게 확인한 row만 가리킨다. ledger 기록이 실패해도 delivery를 되돌리지는 않는다
+(`incremental_ledger_failed_count`로 보고). 다음 reconcile이 acked 상태의 동일
+deterministic window를 만나면 selection digest 동치를 delivery 증명으로 key를 입양해
+ledger가 수렴한다. 기록 시점의 key는 window와 같은 rowid 범위·skip set을 metadata만
+다시 읽어 계산하며, drain이 실제 배송한 본문과 같은 scan-selection을 따른다.
 
 ## 로컬 terminal residue retention
 

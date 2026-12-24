@@ -9,7 +9,6 @@ from .hermes_reconcile import (
     DEFAULT_MAX_CAPTURES,
     DEFAULT_MAX_PENDING_BYTES,
     DEFAULT_MAX_RANGE_BYTES,
-    MIGRATION_MODES,
 )
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
@@ -176,8 +175,7 @@ def build_parser() -> ArgumentParser:
     reconcile.add_argument("--spool", required=True)
     reconcile.add_argument("--hermes-home", default="", help="Hermes home or one state.db; defaults to ~/.hermes")
     reconcile.add_argument("--hermes-profile", action="append", default=[], help="limit to this Hermes profile; repeatable")
-    reconcile.add_argument("--legacy-checkpoint", default="", help="legacy hermes-session-reconciler checkpoint path; default is the operational AgentKnowledge path")
-    reconcile.add_argument("--migration-mode", choices=sorted(MIGRATION_MODES), default="hybrid")
+    reconcile.add_argument("--adopt-current", action="store_true", help="operator opt-in: treat current store as already delivered without backfilling history")
     reconcile.add_argument("--debounce-seconds", type=float, default=DEFAULT_DEBOUNCE_SECONDS)
     reconcile.add_argument("--max-captures", type=int, default=DEFAULT_MAX_CAPTURES)
     reconcile.add_argument("--max-range-bytes", type=int, default=DEFAULT_MAX_RANGE_BYTES)

@@ -155,24 +155,57 @@ uv run python -m dendrite hermes-session-reconcile \
 
 - scan은 본문을 읽지 않고 rowid, byte length 추정치, stable identity 메타데이터만 읽는다.
   본문은 기존과 동일하게 drain 시점 read-only adapter가 redaction 후 읽는다.
-- cursor는 monotonic `MAX(rowid)`다. established cursor가 있으면 그 뒤의 row만 scan한다.
+- **cursor DB는 durable delivery ledger다.** reconcile은 window를 enqueue만 하고 shipped
+  key를 쓰지 않는다. key는 drain이 그 window의 마지막 chunk에 대한 ingress ack를 받은
+  시점에만 기록된다. 따라서 cursor가 지나간 row는 항상 server가 durable하게 확인한 row다.
+  terminal delivery failure(quarantine)가 발생해도 cursor는 앞으로 가지 않으므로 다음
+  scan이 같은 row를 자연스럽게 다시 본다. loss가 아니라 bounded duplication 방향으로만
+  실패한다.
+- cursor watermark 자체는 reconcile scan이 소유한다. scan은 rowid 순서에서 연속으로
+  durably shipped인 row까지만 cursor를 전진하고, established cursor 뒤만 scan한다.
   store mtime/size는 request identity에 들어가지 않으므로 같은 논리 window를 재실행해도
   같은 request id가 되어 spool write-once dedupe가 동작한다.
 - capture window는 기본 최대 4MiB 추정치로 나뉘고 한 run은 기본 최대 25개 window만 만든다.
-  다음 run은 commit된 cursor 뒤에서 이어진다.
-- logical key는 `message_uid`(미래/호환 schema) → `display_identity`(현재 upstream Hermes
-  schema) → physical rowid fallback 순으로 결정한다. 현재 upstream은 compression clone에
-  `display_identity` BLOB를 byte-exact하게 복사하므로, active row soft-archive 후 새 rowid로
-  append된 clone은 shipped key로 제외된다. drain 시점에도 `capture_window.skip_rowids`에 의해
-  clone 본문을 다시 읽지 않는다. identity 값 자체도 cursor state에는 다시 해시해 저장한다.
-- active row가 같은 rowid에서 in-place rewrite돼도 재capture하지 않는다. 이는 live context를
-  매번 해시하는 비용을 피하기 위한 append-only first-seen 결정이다. 반대로 replacement가 새
-  rowid를 받으면 scan에 보이고, stable identity가 같으면 logical dedupe, 새 identity면 새
-  window로 capture된다.
-- store의 `MAX(rowid)`가 cursor보다 후퇴하면 export/import·repair·교체로 보고 storage
-  generation을 올리고 cursor만 0으로 되돌린다. `message_uid`/`display_identity` key는
-  generation을 넘어 유지하지만, 둘 다 없는 구 schema의 physical row fallback은 generation 간
-  안정성이 없으므로 중복을 감수하고 다시 capture한다(loss 방지 우선).
+  단, 한 row가 cap보다 크면 그 row 하나로 이루어진 초과 segment가 만들어질 수 있다
+  (single-row exception). 최종 방어선은 drain의 per-capture transcript cap(기본 32MiB)이다.
+- **in-flight window는 scan에서 제외한다.** pending/processing에 있는 window의 rowid
+  범위(같은 storage generation 한정)는 재계획하지 않는다. 미배송 window를 다음 run이
+  다시 만들면 byte cap 안에서 window가 재형성(reshape)되어 같은 row의 중복 window가
+  누적될 수 있기 때문이다. delivery가 끝나면 key dedupe가 이어 받는다.
+- drain crash로 ack 후 ledger 기록이 유실돼도 수렴한다. 다음 scan은 key가 없는 row를
+  다시 계획하지만 deterministic window digest가 동일하므로 enqueue는 acked copy와
+  충돌하고, selection digest 동치가 곧 delivery 증명이므로 reconcile이 key를 입양한다
+  (`acked_delivery_adopted_count`). 재POST는 일어나지 않는다.
+- quarantine된 window와 동일 shape가 다시 만들어지면 loud collision이다
+  (`quarantine_collision_count`, report status는 degraded). poison row는 사라지지 않고
+  scan coverage에 남으며, 뒤의 새 row는 계속 capture된다. operator는 cap 조정 후
+  quarantine을 requeue하거나, 영구 제외를 원하면 row 자체를 정리한다.
+- 단일 row 추정치가 transcript cap을 넘으면 어떤 window로도 drain을 통과할 수 없으므로
+  scan 시점에 계획에서 제외한다(`oversized_rows_skipped`, 매 run 보고되는 loud parking).
+  quarantine 재생성 누적을 막는 bounded degradation이며, row는 scan coverage에 남아
+  cap을 올리면 자연스럽게 capture가 재개된다. interleaved oversized row는 window 범위에
+  끼면 skip_rowids에 기록해 drain이 본문을 읽지 않게 한다. skip set이 20,000을 넘는
+  compression churn에서는 window를 거기서 닫아 분할할 뿐 reconcile 전체가 죽지 않는다.
+- logical key는 `display_identity`(현재 upstream Hermes schema) → `message_uid`(미래/호환
+  schema) → physical rowid fallback 순이다. `display_identity`는 upstream이 content에서
+  유도하는 digest라서 generation을 넘은 false collision이 원천적으로 불가능하고,
+  compression clone은 이 값을 byte-exact하게 복사하므로 clone dedupe의 primary key다.
+  drain 시점에도 `capture_window.skip_rowids`에 의해 clone 본문을 다시 읽지 않는다.
+  identity 값 자체도 cursor state에는 다시 해시해 저장한다.
+- rewrite 의미론: active row가 scan coverage 안에서 같은 rowid로 in-place rewrite되면
+  display identity가 바뀌므로 미배송 content로 보고 정확히 한 번 capture한다. upstream의
+  replace/archive 계열이 pre-rewrite twin을 새 rowid로 남기면 twin도 별도 identity로
+  capture되어 append-only history가 보존된다. 반대로 cursor가 지나간 row는 scan이 다시
+  읽지 않으므로(cursor-bounded first-seen), settled row의 뒤늦은 rewrite는 보이지 않는다.
+  이것은 scan 비용 상한을 위한 의도된 trade-off다.
+- storage generation 검출은 세 가지다: store file identity(inode/birthtime) 교체,
+  `MAX(rowid)` 후퇴, shipped boundary key의 spot-check(최대 8개 샘플 과반 불일치).
+  restore 후 append로 max가 회복되거나 inode를 유지한 채 in-place rebuild돼도 검출된다.
+  reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived key는 generation을
+  넘어 유지해 dedupe가 계속 동작하지만, 둘 다 없는 구 schema의 physical row fallback은
+  generation 간 안정성이 없으므로 중복을 감수하고 다시 capture한다(loss 방지 우선).
+  spot-check의 false positive는 bounded rescan 비용만 내지만 false negative는 영구 loss라서
+  민감도를 loss 방지 쪽에 둔다.
 - disjoint incremental window는 full snapshot이 아니므로 서로 supersede하지 않는다. 최신
   window delivery가 이전 window를 ack 처리해 transcript hole을 만들지 않는다. incremental
   chunk id는 request retry id가 아니라 window 선택 digest와 redacted source hash 기준으로
@@ -181,9 +214,10 @@ uv run python -m dendrite hermes-session-reconcile \
   raw store path, 본문은 저장하지 않는다(hash와 rowid/key만 저장). 파일은 `0600`, 상위 state
   디렉터리는 `0700`이다.
 - pending/processing/outbox backlog와 이 run의 예약 추정치를 합산하는 pending-bytes circuit
-  breaker가 기본 256MiB다. 열리면 새 capture를 멈추고 `circuit_open`을 보고하지만 보호적
-  중단이므로 CLI exit은 0이다. drain은 별도 per-capture transcript cap(기본 32MiB)을 exact
-  redacted bytes와 resume path에도 적용한다.
+  breaker가 기본 256MiB다. 열리면 새 capture를 멈추고 `circuit_open`을 보고하며 CLI exit은
+  3이다(0이 아니다). capture 정지 상태이므로 운영 monitoring이 반드시 봐야 할 신호다.
+  drain은 별도 per-capture transcript cap(기본 32MiB)을 exact redacted bytes와 resume
+  path에도 적용한다.
 
 #### compression 두 경로와 session 경계
 
@@ -204,29 +238,29 @@ upstream Hermes compression에는 두 경로가 있다.
 
 #### migration/interop
 
-기본 `--migration-mode hybrid`는 legacy checkpoint와의 호환을 다음 규칙으로 처리한다.
-legacy checkpoint는 dendrite repo 밖 untracked operational reconciler가 쓰던 JSON으로,
-기본 경로는 `~/Library/Application Support/AgentKnowledge/hermes-session-reconciler.json`이고
-`--legacy-checkpoint`로 바꿀 수 있다. 형식은 profile 이름 아래 session별 `messages` count와
-`ended` flag를 가진다.
+새 cursor 체계의 첫 run은 **항상 one-time incremental full backfill**이다. legacy
+checkpoint(untracked operational reconciler의 JSON)는 capture request를 spool에 enqueue한
+직후 기록되므로 server 도달의 delivery 증명이 아니다. count equality로 history를 채택하면
+legacy snapshot이 아직 in-flight이거나 cap에 걸려 quarantine된 세션에서 영구 hole이 생길 수
+있으므로, 이 체계는 checkpoint adoption 경로를 아예 갖지 않는다. 중복 비용은 감수하고
+hole은 만들지 않는 방향이다.
 
-1. legacy checkpoint의 message count와 현재 active `message_count`가 정확히 같고 compacted/
-   summary compression witness가 없으면 기존 history를 이미 보냈다고 보고 현재 rowid/uid를
-   baseline으로 채택한다. 이후 성장분만 incremental capture한다.
-2. count가 증가·감소했거나 compression witness가 있으면 checkpoint에는 rowid가 없어 안전한
-   경계를 계산할 수 없으므로 one-time full backfill을 새 cursor 체계로 enqueue한다.
-3. checkpoint가 없거나 읽을 수 없으면 같은 이유로 one-time full backfill이다.
-4. `--migration-mode full-capture`는 checkpoint를 무시하고 항상 현재 store를 1회 백필한다.
-   `--migration-mode adopt-current`는 기존 history를 보내지 않고 현재 시점만 채택하므로
-   operator가 과거 history loss를 명시적으로 수용할 때만 사용한다.
-5. cursor DB를 삭제하면 다음 run은 새 baseline이 없으므로 위 migration 규칙을 다시 적용한다.
-   legacy checkpoint 파일은 읽기만 하고 갱신하지 않는다.
-
-hybrid adoption은 중복 전송을 줄이기 위한 최적화이고, backfill은 data-loss avoidance를
-우선한 보수적 선택이다. 이 전환기에 legacy full snapshot과 incremental window가 server에서
-겹칠 수 있다. 현재 neurons worker ledger는 `transcript_chunks`를 `ON CONFLICT(chunk_id)`
-upsert로 저장하므로 같은 content-addressed chunk는 collapse되지만, 실제 배포 runtime이 그
-버전인지는 roll-out 전에 확인해야 한다.
+- `--adopt-current`는 operator가 과거 history loss를 명시적으로 수용할 때만 쓰는 opt-in이다.
+  현재 row를 shipped로 채택하고 backfill을 생략한다.
+- cursor DB를 삭제하면 다음 run은 delivery evidence가 없으므로 역시 full backfill로
+  시작한다. 이미 acked인 동일 window와의 collision 입양 경로가 수렴을 돕는다.
+- **chunk-id namespace 주의**: incremental chunk는 `provider:session:window:<digest>...`
+  namespace, legacy full-snapshot chunk는 `session:request_id...` namespace다. 같은
+  본문이어도 chunk id가 다르므로 neurons ledger의 `ON CONFLICT(chunk_id)` upsert는
+  legacy↔incremental overlap을 collapse하지 **않는다**. collapse가 동작하는 범위는
+  incremental 내부의 deterministic retry(window digest 동일)뿐이다. 따라서 upgrade 직후
+  one-time backfill은 server에 실제 중복 chunk를 만들 수 있으며, 이 비용은 배포 계획에서
+  budget해야 한다. 반대로 방향은 없다: dedupe 실패는 중복이지 loss가 아니다.
+- 배포 시점에 구버전 drain이 처리 중인 거대 legacy snapshot이 in-flight일 수 있다. 새
+  32MiB cap은 resume path에도 적용되므로 그런 snapshot은 첫 새 drain tick에서
+  `transcript_bytes_exceeded`로 quarantine된다. 이것은 loss가 아니다: incremental
+  backfill이 같은 content를 rowid window로 다시 capture한다. quarantine된 거대
+  snapshot은 operator가 확인 후 정리하면 된다.
 
 ### 3) hook plan (non-mutating, deferred)
 

@@ -14,6 +14,9 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from .capture_spool import TranscriptCaptureSpool
+from .hermes_cursor import HermesIncrementalCursorStore, default_cursor_db_path
+from .source_adapters.common import source_path as _source_path
+from .source_adapters.hermes import read_hermes_window_key_rowids
 from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
 from .providers.normalize import validate_capture_request
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS, evaluate_stale_spool_warning
@@ -456,6 +459,7 @@ def _drain_transcript_spool_once(
     if requeue_recoverable_quarantine:
         requeued = capture_spool.requeue_recoverable_quarantine(max_items=max(max_items, 0))
     attempted = queued = queued_parts = delivery_pending = quarantined = retry_pending = post_attempts = 0
+    incremental_ledger_failed = 0
     snapshot_created = snapshot_resumed = 0
     superseded_pending = supersede_failed = 0
     part_budget = max(max_parts_per_tick, 0)
@@ -508,6 +512,8 @@ def _drain_transcript_spool_once(
                     progress_callback()
                 last_status = str(enqueue.get("status") or "queued") if isinstance(enqueue, dict) else "queued"
             if next_part == len(documents):
+                if _record_incremental_delivery_if_applicable(capture_spool, request):
+                    incremental_ledger_failed += 1
                 capture_spool.ack(claimed)
                 queued += 1
                 try:
@@ -575,12 +581,50 @@ def _drain_transcript_spool_once(
         "quarantined_count": quarantined,
         "retry_pending_count": retry_pending,
         "requeued_recoverable_count": requeued,
+        "incremental_ledger_failed_count": incremental_ledger_failed,
         "last_error_class": last_error_class,
         "mutation_performed": bool(attempted or requeued),
         "network_used": network_used,
         "raw_locator_printed": False,
         "raw_transcript_printed": False,
     }
+
+
+def _record_incremental_delivery_if_applicable(capture_spool: TranscriptCaptureSpool, request: dict) -> bool:
+    """hermes incremental window의 durable delivery를 cursor ledger에 기록한다. 실패하면 True.
+
+    기록은 spool ack보다 먼저 시도한다. 기록 실패가 delivery를 되돌리지는 않는다.
+    다음 reconcile이 acked 상태의 동일 deterministic request를 만나면 selection
+    digest 동치로 key를 입양하므로 ledger는 결국 수렴한다.
+    """
+    if str(request.get("provider") or "") != "hermes":
+        return False
+    window = request.get("capture_window")
+    if not isinstance(window, dict):
+        return False
+    profile = str(request.get("hermes_profile") or "")
+    session_id_hash = str(request.get("session_id_hash") or "")
+    if not profile or not session_id_hash:
+        # identity가 없는 ledger 기록은 scan key와 절대 일치하지 않으므로 쓰지 않는다.
+        # acked-collision 입양 경로도 request의 identity로 찾으므로 결국 복구된다.
+        return True
+    try:
+        locator = request.get("source_locator") or {}
+        handle = _source_path(locator.get("runtime_handle"))
+        key_rowids = read_hermes_window_key_rowids(handle, str(request.get("session_id") or ""), window)
+        store = HermesIncrementalCursorStore(default_cursor_db_path(capture_spool.root), create=True)
+        try:
+            store.record_window_delivery(
+                profile,
+                session_id_hash,
+                key_rowids,
+                now=_now_iso(),
+            )
+        finally:
+            store.close()
+    except Exception:
+        return True
+    return False
 
 
 def _checkpoint_delivery(
@@ -773,6 +817,7 @@ def drain_transcript_spools_once(
             "supersede_failed_count",
             "quarantined_count",
             "retry_pending_count",
+            "incremental_ledger_failed_count",
         ):
             totals[key] += int(report.get(key) or 0)
         if report.get("last_status") != "idle":
@@ -821,6 +866,7 @@ def drain_transcript_spools_once(
         "quarantined_count": totals["quarantined_count"],
         "retry_pending_count": totals["retry_pending_count"],
         "requeued_recoverable_count": requeued_total,
+        "incremental_ledger_failed_count": totals["incremental_ledger_failed_count"],
         "stale_lock_recovered_count": stale_lock_recovered_count,
         "stale_spool_warning": stale_spool_warning,
         "stale_spool_count": stale_spool_count,
