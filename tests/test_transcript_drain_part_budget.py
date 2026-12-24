@@ -87,6 +87,7 @@ def parts_by_request(monkeypatch):
                 "project": str(request["project"]),
             },
             created_snapshot,
+            None,
         )
 
     def checkpoint(spool, claimed, snapshot_hash, next_part):

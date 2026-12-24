@@ -479,7 +479,15 @@ def _drain_transcript_spool_once(
             delivery_request = dict(request)
             if max_transcript_bytes is not None:
                 delivery_request["_dendrite_max_transcript_bytes"] = int(max_transcript_bytes)
-            outbox, snapshot_hash, documents, next_part, transport_source, created_snapshot = _prepare_delivery(
+            (
+                outbox,
+                snapshot_hash,
+                documents,
+                next_part,
+                transport_source,
+                created_snapshot,
+                capture_key_rowids,
+            ) = _prepare_delivery(
                 capture_spool,
                 claimed,
                 delivery_request,
@@ -511,8 +519,14 @@ def _drain_transcript_spool_once(
                     progress_callback()
                 last_status = str(enqueue.get("status") or "queued") if isinstance(enqueue, dict) else "queued"
             if next_part == len(documents):
-                if _record_incremental_delivery_if_applicable(capture_spool, request, documents):
+                # ledger는 spool ack보다 먼저다. 기록이 실패하면 ack하지 않고
+                # delivery_state_unavailable retry 경로로 보내 다음 drain이 같은 pinned
+                # snapshot을 재시도하게 한다. POST는 server-side idempotency가
+                # 흡수하므로 재시도 비용은 bandwidth뿐이며, ledger는 결국 수렴한다.
+                # acked인데 ledger가 없는 상태는 이 invariant로 구조적으로 봉쇄된다.
+                if not _record_incremental_delivery_if_applicable(capture_spool, request, capture_key_rowids):
                     incremental_ledger_failed += 1
+                    raise RuntimeError("delivery_state_unavailable: incremental ledger write failed")
                 capture_spool.ack(claimed)
                 queued += 1
                 try:
@@ -590,42 +604,31 @@ def _drain_transcript_spool_once(
 
 
 def _record_incremental_delivery_if_applicable(
-    capture_spool: TranscriptCaptureSpool, request: dict, documents: list[PackedTranscriptDocument]
+    capture_spool: TranscriptCaptureSpool, request: dict, capture_key_rowids
 ) -> bool:
-    """hermes incremental window의 durable delivery를 cursor ledger에 기록한다. 실패하면 True.
+    """hermes incremental window의 durable delivery를 cursor ledger에 기록한다. 성공하면 True.
 
-    기록은 spool ack보다 먼저 시도한다. key는 upload 완료 후 live source를 다시 읽은
-    값이 아니라, snapshot build에 사용된 exact rows에서 계산돼 document metadata에
-    고정(pin)된 값이어야 한다. mutable source에서는 post-upload 재독이 배송된 bytes의
-    identity를 증명하지 못한다. pin이 없는 legacy snapshot은 기록하지 않고 실패로
-    보고한다 — acked-collision 입양 경로가 digest 동치로 수렴시킨다.
+    key는 snapshot build에 사용된 exact rows에서 계산돼 snapshot top-level local
+    field에 고정(pin)된 값뿐이다. upload 후 live source 재독은 어떤 경로에서도
+    delivery identity 증거로 쓰지 않는다. pin의 유효성은 첫 POST 전에 이미 검증됐으므로
+    여기서의 실패는 local cursor state 쓰기 실패이며, 호출부는 ack 없이 retry로 보낸다.
     """
     if str(request.get("provider") or "") != "hermes":
-        return False
+        return True
     window = request.get("capture_window")
     if not isinstance(window, dict):
-        return False
+        return True
     profile = str(request.get("hermes_profile") or "")
     session_id_hash = str(request.get("session_id_hash") or "")
     if not profile or not session_id_hash:
-        # identity가 없는 ledger 기록은 scan key와 절대 일치하지 않으므로 쓰지 않는다.
-        # acked-collision 입양 경로도 request의 identity로 찾으므로 결국 복구된다.
-        return True
-    pinned = None
-    if documents:
-        metadata = documents[0].metadata if isinstance(documents[0].metadata, dict) else {}
-        pinned = metadata.get("capture_key_rowids")
-    if not isinstance(pinned, list) or not pinned:
-        return True
+        return False
+    if not isinstance(capture_key_rowids, list) or not capture_key_rowids:
+        return False
     try:
-        key_rowids = [(str(key), int(rowid)) for key, rowid in pinned]
+        key_rowids = [(str(key), int(rowid)) for key, rowid in capture_key_rowids]
         generation = int(window.get("storage_generation") or 0)
-        expected_count = int(window.get("row_count") or 0)
     except (TypeError, ValueError):
-        return True
-    if len(key_rowids) != expected_count:
-        # pin과 window selection이 어긋나면 조용히 잘못된 증거를 쓰는 것보다 실패가 낫다.
-        return True
+        return False
     try:
         store = HermesIncrementalCursorStore(default_cursor_db_path(capture_spool.root), create=True)
         try:
@@ -639,8 +642,8 @@ def _record_incremental_delivery_if_applicable(
         finally:
             store.close()
     except Exception:
-        return True
-    return False
+        return False
+    return True
 
 
 def _checkpoint_delivery(
@@ -664,6 +667,51 @@ def _documents_transcript_bytes(documents: list[PackedTranscriptDocument]) -> in
     return sum(len(document.body.encode("utf-8")) for document in documents)
 
 
+def _extract_capture_key_pin(documents: list[PackedTranscriptDocument]) -> list | None:
+    """build 시점 in-memory pin을 metadata에서 꺼내고 metadata에서는 제거한다.
+
+    builder는 adapter가 본문과 같은 row 읽기에서 만든 key를 첫 document metadata에
+    싣는다. 그대로 두면 server-bound payload에 control-plane rowid/key 목록이 노출되고
+    payload가 부풀므로, snapshot write 전에 반드시 빼내 top-level local field로 옮긴다.
+    """
+    if not documents:
+        return None
+    first = documents[0]
+    metadata = first.metadata if isinstance(first.metadata, dict) else {}
+    pin = metadata.get("capture_key_rowids")
+    if pin is None:
+        return None
+    stripped = dict(metadata)
+    stripped.pop("capture_key_rowids", None)
+    documents[0] = PackedTranscriptDocument(
+        kind=first.kind,
+        title=first.title,
+        body=first.body,
+        metadata=stripped,
+        filename=first.filename,
+    )
+    return pin
+
+
+def _validate_capture_key_pin(request: dict, snapshot: dict) -> None:
+    """hermes incremental window의 pin이 POST 전에 증명 가능한지 검증한다."""
+    if str(request.get("provider") or "") != "hermes":
+        return
+    window = request.get("capture_window")
+    if not isinstance(window, dict):
+        return
+    pin = snapshot.get("capture_key_rowids")
+    valid = isinstance(pin, list) and bool(pin)
+    if valid:
+        try:
+            key_rowids = [(str(key), int(rowid)) for key, rowid in pin]
+            valid = len(key_rowids) == int(window.get("row_count") or 0) and len(key_rowids) > 0
+        except (TypeError, ValueError):
+            valid = False
+    if not valid:
+        raise ValueError("capture_pin_invalid")
+
+
 def _prepare_delivery(
     capture_spool: TranscriptCaptureSpool,
     claimed: Path,
@@ -672,7 +720,7 @@ def _prepare_delivery(
     *,
     progress_callback=None,
     max_transcript_bytes: int | None = None,
-) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int, dict[str, str], bool]:
+) -> tuple:
     if max_transcript_bytes is None:
         configured = request.get("_dendrite_max_transcript_bytes")
         if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
@@ -695,11 +743,16 @@ def _prepare_delivery(
             documents = build_drain_documents(request, progress_callback=progress_callback)
             if max_transcript_bytes is not None and _documents_transcript_bytes(documents) > max_transcript_bytes:
                 raise ValueError("transcript_bytes_exceeded")
+            # shipped identity pin은 build 시점 in-memory transport로만 metadata에
+            # 실려 있다. server로 가는 payload에서 빼내 snapshot top-level local
+            # field로 옮긴다. hash가 보호하므로 immutable하게 운반된다.
+            capture_key_rowids = _extract_capture_key_pin(documents)
             snapshot = outbox.create(
                 str(request["request_id"]),
                 target_profile=target_profile,
                 documents=[asdict(part) for part in documents],
                 source=_snapshot_source_if_required(request, documents),
+                capture_key_rowids=capture_key_rowids,
             )
             created_snapshot = True
         if snapshot.get("schema_version") == LEGACY_SNAPSHOT_SCHEMA_VERSION:
@@ -711,6 +764,11 @@ def _prepare_delivery(
         documents = [PackedTranscriptDocument(**part) for part in snapshot["documents"]]
         if snapshot.get("schema_version") != LEGACY_SNAPSHOT_SCHEMA_VERSION:
             _validate_snapshot_source(transport_source, request, documents)
+        # pin 검증은 첫 POST보다 반드시 먼저다. pin이 없는 legacy snapshot을 끝까지
+        # upload하고 나서야 ledger 기록에 실패하는 것은 최악의 순서다. 여기서
+        # 명시적으로 quarantine되면 cover된 row는 reconcile이 pin 있는 새 window로
+        # 다시 capture하므로 loss가 아니라 정상적인 migration 경로다.
+        _validate_capture_key_pin(request, snapshot)
         # Resume path도 같은 circuit breaker를 적용한다. 이전 버전이나 더 큰
         # configured cap으로 이미 만들어진 snapshot이더라도, 현재 cap을 넘는
         # transcript를 계속 POST하지 않고 quarantine한다.
@@ -725,7 +783,15 @@ def _prepare_delivery(
                 raise ValueError("delivery_progress_invalid")
         else:
             _checkpoint_delivery(capture_spool, claimed, snapshot["snapshot_hash"], 0)
-        return outbox, snapshot["snapshot_hash"], documents, next_part, transport_source, created_snapshot
+        return (
+            outbox,
+            snapshot["snapshot_hash"],
+            documents,
+            next_part,
+            transport_source,
+            created_snapshot,
+            snapshot.get("capture_key_rowids"),
+        )
     except OSError as exc:
         raise RuntimeError("delivery_state_unavailable") from exc
 

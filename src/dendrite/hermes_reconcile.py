@@ -1,8 +1,8 @@
 """Hermes profile store를 rowid cursor 기반으로 증분 capture하는 reconciler.
 
 이 모듈은 locator-only boundary를 유지한다. scan 단계에서는 rowid, 길이,
-display_identity/message_uid 같은 메타데이터만 읽고 본문은 spool request에 싣지
-않는다. 본문은 기존과 동일하게 drain 시점 read-only adapter가 redaction 후 전송한다.
+display_identity 같은 메타데이터만 읽고 본문은 spool request에 싣지 않는다.
+본문은 기존과 동일하게 drain 시점 read-only adapter가 redaction 후 전송한다.
 
 핵심 invariant: cursor state는 durable delivery ledger다. reconcile은 enqueue만 하고
 shipped key를 쓰지 않는다. key는 drain이 마지막 chunk의 ingress ack를 받은 시점에만
@@ -81,7 +81,6 @@ class SegmentPlanResult:
     inflight_rows: int
     oversized_rows: int
     oversized_row_details: list[tuple[int, str, int]]
-    positional_rows: list[tuple[int, str, int]]
     highest_scanned_rowid: int
     advanced_cursor_rowid: int
 
@@ -161,7 +160,8 @@ def reconcile_hermes_sessions(
         "duplicate_rows_skipped": 0,
         "inflight_rows_skipped": 0,
         "oversized_rows_skipped": 0,
-        "acked_delivery_adopted_count": 0,
+        "acked_collision_count": 0,
+        "parked_rows_missing_count": 0,
         "quarantine_collision_count": 0,
         "parked_rows_count": 0,
         "unparked_rows_count": 0,
@@ -240,10 +240,11 @@ def reconcile_hermes_sessions(
                         "duplicate_rows_skipped",
                         "inflight_rows_skipped",
                         "oversized_rows_skipped",
-                        "acked_delivery_adopted_count",
+                        "acked_collision_count",
                         "quarantine_collision_count",
                         "parked_rows_count",
                         "unparked_rows_count",
+                        "parked_rows_missing_count",
                         "scan_backoff_skipped_count",
                     ):
                         report[key] += int(outcome.get(key) or 0)
@@ -293,7 +294,6 @@ def _enqueue_segment_capture(
     generation: int,
     spool: TranscriptCaptureSpool | None,
     spool_root: Path,
-    cursor_store: HermesIncrementalCursorStore,
     pending_budget: PendingCaptureBudget,
     dry_run: bool,
     now_iso: str,
@@ -345,18 +345,13 @@ def _enqueue_segment_capture(
         outcome["error_class"] = outcome["error_class"] or "capture_preexisting_quarantine"
         return
     if location == "acked":
-        # 동일 request id = 동일 selection digest = 동일 key selection이다.
-        # digest 동치는 scan1과 scan2 사이 mutation이 없었다는 뜻이므로 scan-time key가
-        # pinned delivery key와 같다. drain crash 등으로 ledger 기록이 유실됐어도
-        # acked라는 delivery 증명이 있으므로 key를 여기서 입양해 scan이 수렴한다.
-        cursor_store.record_window_delivery(
-            scan.profile,
-            scan.session_id_hash,
-            list(zip(segment.message_keys, segment.message_rowids, strict=True)),
-            generation=generation,
-            now=now_iso,
-        )
-        outcome["acked_delivery_adopted_count"] += 1
+        # drain은 ledger 기록 없이 ack하지 않으므로, acked인데 ledger에 key가 없는
+        # 충돌은 cursor state 손상/유실 같은 외부 요인이다. scan-time key 추정으로
+        # 입양하면 배송되지 않은 key를 shipped로 잘못 확정할 수 있어 절대 입양하지
+        # 않는다. 재enqueue는 write-once dedupe로 collapse되어 비용이 없고, acked
+        # entry가 retention으로 정리되면 자연스럽게 재배송되며 server-side
+        # idempotency가 중복을 흡수한다. 여기서는 loud count만 남긴다.
+        outcome["acked_collision_count"] += 1
         return
     outcome["captures_enqueued"] += 1
 
@@ -395,25 +390,26 @@ def _evaluate_parked_rows(
         conn.row_factory = sqlite3.Row
         for entry in parked:
             rowid = int(entry["rowid"])
-            key = str(entry["message_key"])
-            if key in shipped_keys:
-                # 같은 content가 다른 rowid/경로로 delivered됐다. tombstone은 거둔다.
-                if not dry_run:
-                    cursor_store.unpark_row(scan.profile, scan.session_id_hash, generation=generation, rowid=rowid)
-                outcome["unparked_rows_count"] += 1
-                continue
             try:
                 identity = read_message_identity_at_rowid(conn, scan.session_id, rowid)
             except (OSError, sqlite3.Error, ValueError):
                 continue
             if identity is None:
-                # row 자체가 사라졌다. capture 대상이 아니므로 tombstone을 거둔다.
+                # row 자체가 사라졌다. delivery 없는 abandonment이므로 delivered
+                # 회수와 count를 분리한다. 유실 은닉이 아니라 명시적 폐기다.
+                if not dry_run:
+                    cursor_store.unpark_row(scan.profile, scan.session_id_hash, generation=generation, rowid=rowid)
+                outcome["parked_rows_missing_count"] += 1
+                continue
+            current_key, estimated = identity
+            if current_key in shipped_keys:
+                # 현재 identity 기준으로 delivered됐다. tombstone의 오래된 key가 아니라
+                # 지금 content의 key로 판단해야 rewrite/abnormal mutation에도 정확하다.
                 if not dry_run:
                     cursor_store.unpark_row(scan.profile, scan.session_id_hash, generation=generation, rowid=rowid)
                 outcome["unparked_rows_count"] += 1
                 continue
-            current_key, content_bytes = identity
-            estimated = max(1, content_bytes + 128)
+            estimated = max(1, estimated)
             if max_transcript_bytes is not None and estimated > int(max_transcript_bytes):
                 continue
             if remaining_captures <= 0:
@@ -439,7 +435,6 @@ def _evaluate_parked_rows(
                 generation=generation,
                 spool=spool,
                 spool_root=spool_root,
-                cursor_store=cursor_store,
                 pending_budget=pending_budget,
                 dry_run=dry_run,
                 now_iso=now_iso,
@@ -482,10 +477,11 @@ def _reconcile_session(
         "duplicate_rows_skipped": 0,
         "inflight_rows_skipped": 0,
         "oversized_rows_skipped": 0,
-        "acked_delivery_adopted_count": 0,
+        "acked_collision_count": 0,
         "quarantine_collision_count": 0,
         "parked_rows_count": 0,
         "unparked_rows_count": 0,
+        "parked_rows_missing_count": 0,
         "scan_backoff_skipped_count": 0,
         "circuit_open": False,
         "error_class": "",
@@ -499,7 +495,6 @@ def _reconcile_session(
     migration_action = str(state.get("migration_action") or "") if state else ""
     scan_idle_count = int(state.get("scan_idle_count") or 0) if state else 0
     scan_skip_remaining = int(state.get("scan_skip_remaining") or 0) if state else 0
-    verify_rowid = int(state.get("positional_verify_rowid") or 0) if state else 0
     try:
         store_inode, store_birthtime = store_file_identity(scan.store_path)
     except OSError:
@@ -512,28 +507,18 @@ def _reconcile_session(
         reset_reason = detect_store_generation_reset(
             scan,
             state,
-            cursor_store=cursor_store,
             cursor_rowid=cursor_rowid,
             store_inode=store_inode,
             store_birthtime=store_birthtime,
         )
-    # positional evidence rotation은 scan 상세 여부와 무관하게 매 run 돌린다.
-    # 32건 point read는 store 크기와 무관하게 bounded다.
-    if state and not reset_reason:
-        positional_reason, verify_rowid, _checked = verify_positional_evidence(
-            scan,
-            state,
-            cursor_store=cursor_store,
-            generation=generation,
-            verify_after_rowid=verify_rowid,
-        )
-        if positional_reason:
-            reset_reason = positional_reason
     if reset_reason:
         # AUTOINCREMENT rowid는 같은 store generation 안에서 후퇴하지 않는다.
-        # 후퇴·file 교체·positional 증거 불일치는 export/import·repair·교체·rewrite를
-        # 뜻하므로 cursor만 새 generation으로 되돌린다. content-derived stable key는
-        # generation을 넘어 유지하고, physical rowid fallback은 폐기한다.
+        # 후퇴·file 교체는 export/import·restore·rebuild를 뜻하므로 cursor만 새
+        # generation으로 되돌린다. content-derived stable key는 generation을 넘어
+        # 유지하고, physical rowid fallback은 폐기한다.
+        # reset 전이는 scan보다 먼저 하나의 durable transaction으로 commit한다.
+        # scan failure/crash가 reset 결정을 지우면 fail-closed full scan 기회가
+        # 영구히 사라지므로, commit-first 순서가 아니면 안 된다.
         generation += 1
         generation_reset = True
         cursor_rowid = 0
@@ -541,13 +526,15 @@ def _reconcile_session(
         outcome["generation_reset_count"] += 1
         scan_idle_count = 0
         scan_skip_remaining = 0
-        verify_rowid = 0
         if not dry_run:
-            cursor_store.drop_positional_generations_before(
-                scan.profile, scan.session_id_hash, generation=generation
-            )
-            cursor_store.drop_parked_generations_before(
-                scan.profile, scan.session_id_hash, generation=generation
+            cursor_store.commit_generation_reset(
+                scan.profile,
+                scan.session_id_hash,
+                generation=generation,
+                migration_action=migration_action,
+                now=now_iso,
+                store_inode=store_inode,
+                store_birthtime=store_birthtime,
             )
 
     if state is None:
@@ -641,14 +628,6 @@ def _reconcile_session(
         scan_skip_remaining = 0
 
     if not dry_run and plan is not None:
-        if plan.positional_rows:
-            cursor_store.record_positional_evidence(
-                scan.profile,
-                scan.session_id_hash,
-                plan.positional_rows,
-                generation=generation,
-                now=now_iso,
-            )
         for rowid, key, cost in plan.oversized_row_details:
             cursor_store.park_row(
                 scan.profile,
@@ -678,7 +657,6 @@ def _reconcile_session(
             scan_idle_count=scan_idle_count,
             scan_skip_remaining=scan_skip_remaining,
             scan_signature=signature,
-            positional_verify_rowid=verify_rowid,
         )
 
     captures_used = 0
@@ -693,7 +671,6 @@ def _reconcile_session(
                 generation=generation,
                 spool=spool,
                 spool_root=spool_root,
-                cursor_store=cursor_store,
                 pending_budget=pending_budget,
                 dry_run=dry_run,
                 now_iso=now_iso,
@@ -709,22 +686,21 @@ def _reconcile_session(
                 break
 
     # tombstone 재평가는 상세 scan과 무관하게 매 run 실행한다. point query만 쓴다.
-    if True:
-        _evaluate_parked_rows(
-            scan,
-            cursor_store=cursor_store,
-            generation=generation,
-            shipped_keys=existing_keys,
-            session_inflight=session_inflight,
-            max_transcript_bytes=max_transcript_bytes,
-            remaining_captures=max(0, max_captures - captures_used),
-            spool=spool,
-            spool_root=spool_root,
-            pending_budget=pending_budget,
-            dry_run=dry_run,
-            now_iso=now_iso,
-            outcome=outcome,
-        )
+    _evaluate_parked_rows(
+        scan,
+        cursor_store=cursor_store,
+        generation=generation,
+        shipped_keys=existing_keys,
+        session_inflight=session_inflight,
+        max_transcript_bytes=max_transcript_bytes,
+        remaining_captures=max(0, max_captures - captures_used),
+        spool=spool,
+        spool_root=spool_root,
+        pending_budget=pending_budget,
+        dry_run=dry_run,
+        now_iso=now_iso,
+        outcome=outcome,
+    )
     return outcome
 
 
@@ -784,17 +760,17 @@ def detect_store_generation_reset(
     scan: HermesSessionScan,
     state: dict,
     *,
-    cursor_store: HermesIncrementalCursorStore,
     cursor_rowid: int,
     store_inode: int,
     store_birthtime: float,
 ) -> str:
     """generation reset 사유를 돌려준다. 없으면 빈 문자열.
 
-    file identity 교체와 `MAX(rowid)` 후퇴는 여기서 본다. positional evidence
-    rotation 검증은 verify_positional_evidence가 담당하고, 호출부에서 둘을 합친다.
-    stable key가 content-derived라는 점 때문에 false positive은 rescan 비용만 내고,
-    false negative만이 실제 collision 위험이다.
+    detection은 구조적 신호인 file identity 교체와 `MAX(rowid)` 후퇴뿐이다.
+    둘 다 본문 read가 없는 metadata 비교라 비용이 0에 수렴한다. file identity와
+    rowid 순서를 모두 보존하는 in-place content mutation은 client-side에서 원리상
+    검출할 수 없으므로 bounded detection residual risk로 문서화하고, upstream이
+    durable store generation token을 제공하면 그것으로 대체한다.
     """
     stored_inode = int(state.get("store_inode") or 0)
     stored_birthtime = float(state.get("store_birthtime") or 0.0)
@@ -808,88 +784,48 @@ def detect_store_generation_reset(
 
 
 def read_message_identity_at_rowid(conn: sqlite3.Connection, session_id: str, rowid: int) -> tuple[str, int] | None:
-    """한 rowid의 (logical key, content byte length)를 읽는다. row가 없으면 None.
+    """한 rowid의 (logical key, scan과 같은 추정 byte cost)를 읽는다. row가 없으면 None.
 
-    physical rowid fallback key는 content 검출력이 없으므로 length가 유일한 신호다.
-    length 보존 in-place rewrite는 local metadata만으로 검출할 수 없고, 그 영역은
-    bounded detection residual risk로 문서화한다.
+    추정치는 scan의 `content length + role length + 128`과 정확히 같은 식이어야
+    tombstone 재평가와 scan-time 제외 판정이 어긋나지 않는다.
     """
     columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(messages)")}
     if "session_id" not in columns:
         raise ValueError("source_unreadable")
-    uid_sql = "message_uid" if "message_uid" in columns else "NULL"
     display_sql = "display_identity" if "display_identity" in columns else "NULL"
     length_sql = "length(CAST(coalesce(content, '') AS BLOB))" if "content" in columns else "0"
+    role_sql = "length(CAST(coalesce(role, '') AS BLOB))" if "role" in columns else "0"
     row = conn.execute(
-        f"SELECT rowid AS rowid, {uid_sql} AS message_uid, {display_sql} AS display_identity, "
-        f"{length_sql} AS content_bytes "
+        f"SELECT rowid AS rowid, {display_sql} AS display_identity, "
+        f"{length_sql} + {role_sql} + 128 AS estimated_cost "
         "FROM messages WHERE session_id = ? AND rowid = ?",
         (session_id, int(rowid)),
     ).fetchone()
     if row is None:
         return None
-    return logical_message_key(row), int(row["content_bytes"] or 0)
-
-
-def verify_positional_evidence(
-    scan: "HermesSessionScan",
-    state: dict,
-    *,
-    cursor_store: HermesIncrementalCursorStore,
-    generation: int,
-    verify_after_rowid: int,
-    batch_size: int = 32,
-) -> tuple[str, int, int]:
-    """positional evidence를 rotation으로 검증한다. (reset 사유, 다음 rotation rowid, 검증 수).
-
-    evidence는 scan이 shipped/parked로 분류한 row의 위치 기억으로, delivery ledger와
-    분리되어 reset 후에도 full scan 한 번이면 다시 세워진다. mismatch 판정은
-    any-mismatch다: in-place rewrite noise와 partial repair를 local key만으로 구분할
-    수 없고, false positive는 dedupe가 흡수하는 bounded 비용인 반면 false negative는
-    영구 loss이므로 편향은 loss 방지 쪽에 둔다.
-    """
-    samples = cursor_store.positional_samples_page(
-        scan.profile,
-        scan.session_id_hash,
-        generation=generation,
-        after_rowid=verify_after_rowid,
-        limit=batch_size,
-    )
-    if not samples:
-        # rotation 끝에 도달했다. 다음 run은 처음부터 다시 검증한다.
-        return "", 0, 0
-    next_rowid = int(samples[-1][0])
-    checked = 0
-    try:
-        with closing(readonly_wal_connection(scan.store_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            for rowid, expected_key, expected_bytes in samples:
-                identity = read_message_identity_at_rowid(conn, scan.session_id, rowid)
-                checked += 1
-                if identity is None:
-                    return "positional_row_missing", next_rowid, checked
-                key, content_bytes = identity
-                if key != expected_key:
-                    return "positional_key_mismatch", next_rowid, checked
-                if expected_key.startswith("rowid:") and content_bytes != expected_bytes:
-                    # physical fallback은 key가 위치만 말하므로 length가 유일한 content 신호다.
-                    return "positional_key_mismatch", next_rowid, checked
-    except (OSError, sqlite3.Error, ValueError):
-        return "", next_rowid, checked
-    return "", next_rowid, checked
+    return logical_message_key(row), int(row["estimated_cost"] or 0)
 
 
 def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str], list[tuple[int, int, int]]]:
-    """pending/processing의 hermes incremental window를 (profile, session)별 rowid 범위로 모은다.
+    """spool 전체(pending/processing/quarantine/acked)의 hermes incremental window를 rowid 범위로 모은다.
 
     in-flight row는 scan 계획에서 제외한다. window는 enqueue 시점에 경계가 고정되므로
     재계획하지 않는 한 shape이 바뀌지 않고, 배송이 끝나면 key dedupe가 이어 받는다.
-    acked/quarantine은 in-flight가 아니다. acked는 collision 입양 경로가, quarantine은
-    loud collision 경로가 처리한다.
+    quarantine도 coverage에 포함한다. dead-letter된 deterministic window를 매 run
+    재생성해봤자 같은 충돌만 반복하므로, scan 제외가 amplification을 구조적으로
+    막는다. recovery는 operator requeue(pending 복귀), entry 삭제(signature 변화로
+    재scan), cap 상향(tombstone 경로) 중 하나이며 모두 signature를 바꾼다.
+
+    acked도 coverage다. ledger-before-ack invariant 아래서 acked row는 ledger에 있어
+    어차피 shipped로 분류되지만, cursor state 유실 같은 외부 손상에서는 ledger가 비어
+    있을 수 있다. 그때 acked window를 scan이 계속 재계획하면 collision만 영구히
+    반복되는 scan amplification이 된다. acked row는 delivery가 이미 확인된 row이므로
+    제외해도 loss가 아니며, acked entry가 retention/operator 정리로 사라지면
+    signature가 바뀌어 자연스럽게 재capture되고 server-side idempotency가 흡수한다.
     """
     root = Path(spool_root)
     coverage: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
-    for subdir in ("pending", "processing"):
+    for subdir in ("pending", "processing", "quarantine", "acked"):
         directory = root / subdir
         if directory.is_symlink() or not directory.is_dir():
             continue
@@ -1021,7 +957,6 @@ def iter_message_metadata_batches(
     columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(messages)")}
     if "content" not in columns or "session_id" not in columns:
         raise ValueError("source_unreadable")
-    uid_sql = "message_uid" if "message_uid" in columns else "NULL"
     display_identity_sql = "display_identity" if "display_identity" in columns else "NULL"
     role_sql = "length(CAST(coalesce(role, '') AS BLOB))" if "role" in columns else "0"
     size_sql = (
@@ -1031,7 +966,7 @@ def iter_message_metadata_batches(
     )
     upper_clause = " AND rowid <= ?" if max_rowid is not None else ""
     sql = (
-        f"SELECT rowid AS rowid, {uid_sql} AS message_uid, "
+        f"SELECT rowid AS rowid, "
         f"{display_identity_sql} AS display_identity, {size_sql} AS estimated_bytes "
         "FROM messages WHERE session_id = ? AND rowid > ?"
         f"{upper_clause} ORDER BY rowid LIMIT ?"
@@ -1108,7 +1043,6 @@ def plan_capture_segments(
     current: CaptureSegmentPlan | None = None
     rows_scanned = duplicate_rows = inflight_rows = oversized_rows = 0
     oversized_row_details: list[tuple[int, str, int]] = []
-    positional_rows: list[tuple[int, str, int]] = []
     highest = int(after_rowid)
     cursor_advance = int(after_rowid)
     blocked = False
@@ -1131,18 +1065,13 @@ def plan_capture_segments(
             if not blocked:
                 if key in shipped_keys:
                     # drain이 durable delivery를 기록한 row만 cursor를 넘긴다.
-                    # 이 row는 cursor가 지나가면 다시 scan하지 않으므로, 현재 위치와
-                    # content의 positional evidence를 여기서 확립한다. delivery와 분리된
-                    # 이 기억이 reset 후 repair/replace 검출의 기반이다.
                     cursor_advance = rowid
-                    positional_rows.append((rowid, key, cost))
                     continue
                 if is_oversized:
                     # cap을 영구히 통과할 수 없는 row는 명시적 parked(tombstone)로 기록되고
                     # cursor는 그 지점을 지나간다. silent skip이 아니다. reconcile이 매 run
                     # cap 상향/row 소실/대체 delivery를 재평가해 tombstone lifecycle을 관리한다.
                     cursor_advance = rowid
-                    positional_rows.append((rowid, key, cost))
                 else:
                     blocked = True
             if key in seen_keys:
@@ -1197,7 +1126,6 @@ def plan_capture_segments(
         inflight_rows=inflight_rows,
         oversized_rows=oversized_rows,
         oversized_row_details=oversized_row_details,
-        positional_rows=positional_rows,
         highest_scanned_rowid=highest,
         advanced_cursor_rowid=cursor_advance,
     )

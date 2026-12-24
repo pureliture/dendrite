@@ -105,19 +105,26 @@ Hermes incremental capture에는 ack 직전 단계가 하나 더 있다. 마지�
 drain은 spool ack보다 먼저 그 window가 배송한 row의 logical key를 cursor
 DB(`<spool>/state/hermes-incremental-cursor.sqlite3`, durable delivery ledger)에 기록한다.
 reconcile은 enqueue 시점에 key를 쓰지 않으므로, ledger에 있는 key는 항상 server가
-durable하게 확인한 row만 가리킨다. ledger 기록이 실패해도 delivery를 되돌리지는 않는다
-(`incremental_ledger_failed_count`로 보고). 다음 reconcile이 acked 상태의 동일
-deterministic window를 만나면 selection digest 동치를 delivery 증명으로 key를 입양해
-ledger가 수렴한다.
+durable하게 확인한 row만 가리킨다. ledger 기록이 실패하면 ack하지 않고 retry로 보낸다
+(`incremental_ledger_failed_count`로 보고) — acked인데 ledger가 없는 상태는 이
+ordering으로 구조적으로 봉쇄된다.
 
 key는 upload 완료 후 live source를 다시 읽은 값이 **아니라**, snapshot build에 사용된
-exact rows에서 계산돼 첫 document metadata에 고정(pin)된 값이다. mutable source에서
-upload 도중 row가 rewrite되면 post-upload 재독은 배송된 bytes가 아니라 그 시점의 현재
-내용을 보게 되어 미배송 key를 shipped로 잘못 기록한다. pin은 snapshot과 함께 immutable
-하게 이동하고 resume path에서도 복원되므로, ledger는 "무엇이 배송됐는가"를 구성적으로
-증명한다. pin과 window의 row_count가 어긋나거나 pin이 없는 legacy snapshot이면 기록하지
-않고 실패로 보고한다 — 조용한 부정합보다 명시적 실패가 낫고, acked-collision 입양이
-수렴을 돕는다.
+exact rows에서 계산돼 고정(pin)된 값이다. mutable source에서 upload 도중 row가 바뀌면
+post-upload 재독은 배송된 bytes가 아니라 그 시점의 현재 내용을 보게 되어 미배송 key를
+shipped로 잘못 기록한다. pin은 server로 가는 document metadata가 아니라 hash로 보호되는
+snapshot의 top-level local field에 둔다 — control-plane rowid/key 목록이 server에 노출되지
+않고 payload도 부풀지 않으며, resume path에서도 같은 값이 복원된다.
+
+pin 검증은 첫 POST보다 반드시 먼저다. pin이 없는 legacy snapshot이나 pin/window 불일치는
+`capture_pin_invalid`로 명시적 quarantine된다 — 끝까지 upload하고 나서야 실패하는 최악의
+순서를 피하기 위해서다. quarantine된 row는 reconcile이 pin 있는 새 window로 다시
+capture하므로 loss가 아니라 정상적인 migration 경로다.
+
+drain은 ledger 기록 없이 절대 ack하지 않는다. ledger 쓰기가 실패하면 ack 대신
+delivery_state_unavailable retry 경로로 보내고, checkpoint resume 덕분에 재시도는
+rePOST 없이 ledger만 수렴시킨다. 따라서 acked인데 ledger가 없는 상태는 발생하지 않으며,
+scan-time key 추정으로 key를 입양하는 경로도 없다.
 
 ## 로컬 terminal residue retention
 

@@ -1,10 +1,11 @@
 """Hermes 증분 capture의 spool-private cursor state와 logical message key.
 
 cursor state는 **durable delivery ledger**다. shipped key는 reconcile이 enqueue할 때가
-아니라 drain이 마지막 chunk의 ingress ack를 받은 시점에만 기록된다(또는 reconcile이
-이미 acked인 동일 window를 만났을 때 selection_digest 동치로 입양). 따라서 cursor가
-지나간 row는 항상 server에 durable하게 확인된 row다. terminal delivery failure는
-cursor가 앞으로 가지 않으므로 다음 scan이 자연스럽게 같은 row를 다시 본다.
+아니라 drain이 마지막 chunk의 ingress ack를 받은 시점에만 기록된다. drain은 ledger
+기록 없이 ack하지 않으므로, acked인데 ledger가 없는 상태는 새 코드에서는 발생하지
+않는다. 따라서 cursor가 지나간 row는 항상 server에 durable하게 확인된 row다.
+terminal delivery failure는 cursor가 앞으로 가지 않으므로 다음 scan이 자연스럽게
+같은 row를 다시 본다.
 
 raw session id, raw store path, 본문은 저장하지 않는다. hash된 key와 rowid뿐이다.
 """
@@ -17,7 +18,7 @@ from pathlib import Path
 
 CURSOR_DB_FILENAME = "hermes-incremental-cursor.sqlite3"
 CURSOR_LOCK_FILENAME = "hermes-incremental-cursor.lock"
-CURSOR_USER_VERSION = 4
+CURSOR_USER_VERSION = 5
 
 
 def default_cursor_db_path(spool_root: Path | str) -> Path:
@@ -25,29 +26,28 @@ def default_cursor_db_path(spool_root: Path | str) -> Path:
 
 
 def logical_message_key(row) -> str:
-    """row의 stable identity를 결정한다. 우선순위는 display_identity → message_uid → rowid.
+    """row의 stable identity를 결정한다. 우선순위는 display_identity → rowid.
 
     display_identity는 upstream이 content에서 유도하는 digest다. compression clone은
-    이 값을 byte-exact하게 복사하므로 clone dedupe의 primary key다. 같은 rowid의
-    in-place rewrite는 identity를 바꾸므로 rewritten 본문과 pre-rewrite twin이 서로
-    다른 key를 갖고 둘 다 append-only history에 남는다. message_uid는 rewrite에도
-    유지되는 호환/미래 schema 필드라 twin의 original 본문을 가릴 수 있어 둘째로 둔다.
+    이 값을 byte-exact하게 복사하므로 clone dedupe의 primary key다. content-derived
+    key만이 generation을 넘는 dedupe를 안전하게 유지한다.
+
+    message_uid는 의도적으로 쓰지 않는다. uid는 content identity가 아니라 message
+    identity라서, 같은 uid 아래 content가 바뀌는 비정상 mutation에서 rewritten 본문을
+    가린다. uid만 있는 schema는 rowid fallback으로 degrade한다 — 중복은 감수하되
+    loss 방향으로는 절대 기울지 않는다.
     """
     display_identity = row["display_identity"] if _has_key(row, "display_identity") else None
     if isinstance(display_identity, memoryview):
         display_identity = display_identity.tobytes()
     if isinstance(display_identity, (bytes, bytearray)) and len(display_identity) > 0:
-        # upstream은 sha256 digest를 BLOB로 저장하지만, 비정상/미래 schema가 의미 있는
+        # upstream은 sha256 digest를 BLOB으로 저장하지만, 비정상/미래 schema가 의미 있는
         # bytes를 넣더라도 cursor state에 원형을 복사하지 않도록 한 번 더 해시한다.
         digest = hashlib.sha256(bytes(display_identity)).hexdigest()
         return f"display:{digest}"
     if isinstance(display_identity, str) and display_identity.strip():
         digest = hashlib.sha256(display_identity.encode("utf-8", "surrogatepass")).hexdigest()
         return f"display:{digest}"
-    uid = row["message_uid"] if _has_key(row, "message_uid") else None
-    if isinstance(uid, str) and uid.strip():
-        digest = hashlib.sha256(uid.encode("utf-8", "surrogatepass")).hexdigest()
-        return f"uid:{digest}"
     return f"rowid:{int(row['rowid'])}"
 
 
@@ -61,7 +61,7 @@ def _has_key(row, name: str) -> bool:
 
 def stable_key_prefixes() -> tuple[str, ...]:
     """storage generation을 넘어 유효한 content-derived key prefix."""
-    return ("display:", "uid:")
+    return ("display:",)
 
 
 class HermesIncrementalCursorStore:
@@ -127,17 +127,6 @@ class HermesIncrementalCursorStore:
                 "PRIMARY KEY (profile, session_id_hash, message_key))"
             )
             self.conn.execute(
-                "CREATE TABLE IF NOT EXISTS positional_samples ("
-                "profile TEXT NOT NULL, "
-                "session_id_hash TEXT NOT NULL, "
-                "generation INTEGER NOT NULL, "
-                "rowid INTEGER NOT NULL, "
-                "message_key TEXT NOT NULL, "
-                "content_bytes INTEGER NOT NULL DEFAULT 0, "
-                "observed_at TEXT NOT NULL, "
-                "PRIMARY KEY (profile, session_id_hash, generation, rowid))"
-            )
-            self.conn.execute(
                 "CREATE TABLE IF NOT EXISTS parked_rows ("
                 "profile TEXT NOT NULL, "
                 "session_id_hash TEXT NOT NULL, "
@@ -151,6 +140,8 @@ class HermesIncrementalCursorStore:
             )
             self._migrate_sessions_columns()
             self._migrate_shipped_columns()
+            # positional evidence machinery는 제거됐다. dev DB에 남은 표는 버린다.
+            self.conn.execute("DROP TABLE IF EXISTS positional_samples")
             self.conn.execute(f"PRAGMA user_version = {CURSOR_USER_VERSION}")
 
     def _migrate_sessions_columns(self) -> None:
@@ -184,61 +175,40 @@ class HermesIncrementalCursorStore:
                 "ALTER TABLE shipped_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
             )
 
-    def record_positional_evidence(
+    def commit_generation_reset(
         self,
         profile: str,
         session_id_hash: str,
-        rows: list[tuple[int, str, int]],
         *,
         generation: int,
+        migration_action: str,
         now: str,
+        store_inode: int,
+        store_birthtime: float,
     ) -> None:
-        """scan이 shipped로 분류한 row의 위치 증거를 기록한다. (rowid, key, content_bytes)
+        """generation reset을 하나의 durable transaction으로 commit한다.
 
-        positional evidence는 delivery ledger와 분리된 개념이다. cursor가 지나가 다시는
-        scan하지 않을 row가 현재 store에서 어떤 모습이었는지에 대한 기억이며, reset 후
-        full scan 한 번이면 surviving row의 새 위치 증거가 새 generation에 다시 세워진다.
+        scan보다 먼저 commit해야 scan failure/crash가 reset 결정을 지우지 못한다.
+        새 generation + cursor 0 + file identity 갱신 + 이전 generation parked
+        정리가 원자적으로 일어나며, scan이 실패해도 다음 run은 fail-closed full
+        scan 상태에서 시작한다.
         """
-        if not rows:
-            return
         with self.conn:
-            self.conn.executemany(
-                "INSERT INTO positional_samples "
-                "(profile, session_id_hash, generation, rowid, message_key, content_bytes, observed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(profile, session_id_hash, generation, rowid) DO UPDATE SET "
-                "message_key = excluded.message_key, content_bytes = excluded.content_bytes, "
-                "observed_at = excluded.observed_at",
-                [
-                    (profile, session_id_hash, int(generation), int(rowid), key, int(content_bytes), now)
-                    for rowid, key, content_bytes in rows
-                ],
+            self._upsert_cursor(
+                profile,
+                session_id_hash,
+                cursor_rowid=0,
+                generation=generation,
+                migration_action=migration_action,
+                now=now,
+                store_inode=store_inode,
+                store_birthtime=store_birthtime,
+                scan_idle_count=0,
+                scan_skip_remaining=0,
+                scan_signature="",
             )
-
-    def positional_samples_page(
-        self,
-        profile: str,
-        session_id_hash: str,
-        *,
-        generation: int,
-        after_rowid: int = 0,
-        limit: int = 32,
-    ) -> list[tuple[int, str, int]]:
-        """verification rotation용으로 rowid 순 (rowid, key, content_bytes)를 페이지로 돌려준다."""
-        rows = self.conn.execute(
-            "SELECT rowid, message_key, content_bytes FROM positional_samples "
-            "WHERE profile = ? AND session_id_hash = ? AND generation = ? AND rowid > ? "
-            "ORDER BY rowid LIMIT ?",
-            (profile, session_id_hash, int(generation), int(after_rowid), int(limit)),
-        ).fetchall()
-        return [(int(row["rowid"]), str(row["message_key"]), int(row["content_bytes"])) for row in rows]
-
-    def drop_positional_generations_before(self, profile: str, session_id_hash: str, *, generation: int) -> None:
-        """reset 확정 시 이전 generation의 위치 증거를 정리한다. 교체된 store의 기억은 무의미하다."""
-        with self.conn:
             self.conn.execute(
-                "DELETE FROM positional_samples "
-                "WHERE profile = ? AND session_id_hash = ? AND generation < ?",
+                "DELETE FROM parked_rows WHERE profile = ? AND session_id_hash = ? AND generation < ?",
                 (profile, session_id_hash, int(generation)),
             )
 
@@ -310,7 +280,7 @@ class HermesIncrementalCursorStore:
             str(row["name"])
             for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        if not {"sessions", "shipped_messages", "positional_samples", "parked_rows"}.issubset(tables):
+        if not {"sessions", "shipped_messages", "parked_rows"}.issubset(tables):
             raise ValueError("cursor_state_unreadable")
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if int(version or 0) > CURSOR_USER_VERSION:
@@ -407,7 +377,6 @@ class HermesIncrementalCursorStore:
         scan_idle_count: int = 0,
         scan_skip_remaining: int = 0,
         scan_signature: str = "",
-        positional_verify_rowid: int | None = None,
     ) -> None:
         with self.conn:
             self._upsert_cursor(
@@ -422,7 +391,6 @@ class HermesIncrementalCursorStore:
                 scan_idle_count=scan_idle_count,
                 scan_skip_remaining=scan_skip_remaining,
                 scan_signature=scan_signature,
-                positional_verify_rowid=positional_verify_rowid,
             )
 
     def _upsert_cursor(
@@ -439,14 +407,13 @@ class HermesIncrementalCursorStore:
         scan_idle_count: int = 0,
         scan_skip_remaining: int = 0,
         scan_signature: str = "",
-        positional_verify_rowid: int | None = None,
     ) -> None:
         self.conn.execute(
             "INSERT INTO sessions "
             "(profile, session_id_hash, cursor_rowid, storage_generation, migration_action, "
             "store_inode, store_birthtime, scan_idle_count, scan_skip_remaining, scan_signature, "
-            "positional_verify_rowid, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(profile, session_id_hash) DO UPDATE SET "
             "cursor_rowid = CASE "
             "WHEN sessions.storage_generation = excluded.storage_generation "
@@ -464,7 +431,6 @@ class HermesIncrementalCursorStore:
             "scan_skip_remaining = excluded.scan_skip_remaining, "
             "scan_signature = CASE WHEN excluded.scan_signature != '' THEN excluded.scan_signature "
             "ELSE sessions.scan_signature END, "
-            "positional_verify_rowid = excluded.positional_verify_rowid, "
             "updated_at = excluded.updated_at",
             (
                 profile,
@@ -477,7 +443,6 @@ class HermesIncrementalCursorStore:
                 int(scan_idle_count),
                 int(scan_skip_remaining),
                 scan_signature,
-                int(positional_verify_rowid or 0),
                 now,
             ),
         )

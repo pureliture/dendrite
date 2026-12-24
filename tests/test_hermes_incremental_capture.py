@@ -177,7 +177,7 @@ def _pending_requests(spool: Path) -> list[dict]:
     ]
 
 
-def _drain(spool: Path, *, max_items: int = 20, max_transcript_bytes=None):
+def _drain(spool: Path, *, max_items: int = 20, max_transcript_bytes=None, max_parts_per_tick=None):
     ingress = _RecordingIngress()
     kwargs = {
         "capture_spool": TranscriptCaptureSpool(spool),
@@ -187,6 +187,8 @@ def _drain(spool: Path, *, max_items: int = 20, max_transcript_bytes=None):
     }
     if max_transcript_bytes is not None:
         kwargs["max_transcript_bytes"] = max_transcript_bytes
+    if max_parts_per_tick is not None:
+        kwargs["max_parts_per_tick"] = max_parts_per_tick
     report = drain_transcript_spool_once(**kwargs)
     return report, ingress
 
@@ -239,6 +241,286 @@ def _window_request(db: Path, window: dict, *, observed_at: str) -> dict:
 # ---------------------------------------------------------------------------
 # delivery-ledger architecture
 # ---------------------------------------------------------------------------
+
+
+def test_ledger_write_failure_prevents_ack_and_retry_converges_without_repost(tmp_path, monkeypatch):
+    """ledger 기록 실패 시 ack하지 않는다. retry는 checkpoint resume로 rePOST 없이 수렴한다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(home, [_row("user", "synthetic ledger retry", "uid-ledger-retry", timestamp=10)])
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+
+    from dendrite.hermes_cursor import HermesIncrementalCursorStore
+
+    def _failing_record(self, profile, session_id_hash, key_rowids, *, generation, now):
+        raise OSError("synthetic ledger write failure")
+
+    monkeypatch.setattr(HermesIncrementalCursorStore, "record_window_delivery", _failing_record)
+    first_report, first_ingress = _drain(spool)
+    # POST는 완료됐지만 ledger 실패로 ack하지 못해 retry 경로로 돌아간다.
+    assert first_report["status"] == "retry_pending"
+    assert first_report["incremental_ledger_failed_count"] == 1
+    assert len(first_ingress.calls) == 1
+    assert _cursor_rows(spool)["keys"] == []
+    # ack되지 않았으므로 acked 디렉터리는 비어 있다.
+    assert list((spool / "acked").glob("*.json")) == []
+    monkeypatch.undo()
+
+    # retry는 checkpoint resume이므로 rePOST 없이 ledger만 수렴시킨다.
+    second_report, second_ingress = _drain(spool)
+    assert second_report["status"] == "queued"
+    assert len(second_ingress.calls) == 0
+    assert len(_cursor_rows(spool)["keys"]) == 1
+
+    settled = _reconcile(home, spool)
+    assert settled["captures_enqueued"] == 0
+    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
+
+
+def test_cursor_loss_does_not_amplify_through_acked_windows_and_converges_on_cleanup(tmp_path):
+    """cursor state 유실 후에도 acked window는 scan coverage로 제외되어 amplification이 없다.
+
+    acked row는 delivery가 확인된 row이므로 제외해도 loss가 아니다. scan-time key
+    입양 같은 미증명 추정은 하지 않는다. acked entry가 정리(retention/operator)되면
+    signature가 바뀌어 재scan되고, 재배송은 server-side idempotency가 흡수한다.
+    """
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(home, [_row("user", "synthetic collision", "uid-collision", timestamp=10)])
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+
+    # cursor state 유실(외부 손상) 시뮬레이션: delivery는 됐지만 ledger가 비게 된다.
+    default_cursor_db_path(spool).unlink()
+
+    outcome = _reconcile(home, spool)
+    # acked coverage가 row를 scan에서 제외하므로 재계획도 collision도 재POST도 없다.
+    # scan amplification이 구조적으로 차단된다.
+    assert outcome["captures_enqueued"] == 0
+    assert outcome["acked_collision_count"] == 0
+    assert list((spool / "pending").glob("*.json")) == []
+
+    # acked entry가 정리되면 signature가 바뀌어 재scan되고 row는 다시 capture된다.
+    # server는 idempotency로 중복을 흡수하며 ledger가 정상 경로로 재건된다.
+    for acked in (spool / "acked").glob("*.json"):
+        acked.unlink()
+    recovered = _reconcile(home, spool)
+    assert recovered["captures_enqueued"] == 1
+    second_report, _ingress2 = _drain(spool)
+    assert second_report["status"] == "queued"
+    assert len(_cursor_rows(spool)["keys"]) == 1
+    settled = _reconcile(home, spool)
+    assert settled["captures_enqueued"] == 0
+    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
+
+
+def test_pinless_legacy_snapshot_quarantines_before_any_post(tmp_path):
+    """pin 없는 pre-upgrade legacy snapshot은 첫 POST 전에 명시적으로 quarantine된다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(home, [_row("user", "synthetic legacy", "uid-legacy", timestamp=10)])
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+
+    # pre-upgrade 시대의 snapshot을 재현한다: documents는 있지만 pin이 없다.
+    from dendrite.transcript_outbox import TranscriptOutbox
+    from dataclasses import asdict
+
+    request = _pending_requests(spool)[0]
+    documents = build_drain_documents(request)
+    stripped = []
+    for part in documents:
+        metadata = dict(part.metadata)
+        metadata.pop("capture_key_rowids", None)
+        stripped.append(asdict(part) | {"metadata": metadata})
+    outbox = TranscriptOutbox(spool / "outbox")
+    outbox.create(
+        str(request["request_id"]),
+        target_profile="index-transcript-memory",
+        documents=stripped,
+    )
+
+    report, ingress = _drain(spool)
+    assert report["status"] == "quarantined"
+    # single byte도 POST되지 않았다.
+    assert ingress.calls == []
+    failure = json.loads(next((spool / "quarantine").glob("*.json")).read_text(encoding="utf-8"))["last_failure"]
+    assert failure["error_class"] == "capture_pin_invalid"
+
+
+def test_pin_is_not_in_server_payload_and_survives_multipart_resume(tmp_path):
+    """pin은 server-bound metadata에 없고, snapshot top-level에서 multipart resume을 살아남는다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    big_content = "synthetic multipart " + ("x" * 200_000)
+    db = _default_store(home, [_row("user", big_content, "uid-multipart", timestamp=10)])
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+
+    # part budget 1로 첫 part만 보내고 멈춘다. partial 진행은 queued_parts를 동반하므로
+    # 최종 status가 아니라 delivery_pending_count로 본다.
+    first_report, first_ingress = _drain(spool, max_parts_per_tick=1)
+    assert first_report["delivery_pending_count"] == 1
+    assert len(first_ingress.calls) == 1
+    # server로 간 metadata에 pin이 없다 — control-plane 노출 차단.
+    for call in first_ingress.calls:
+        assert "capture_key_rowids" not in call["packed"].metadata
+
+    # resume이 완료되면 ledger는 pin대로 기록된다.
+    second_report, second_ingress = _drain(spool)
+    assert second_report["status"] == "queued"
+    assert len(_cursor_rows(spool)["keys"]) == 1
+    for call in second_ingress.calls:
+        assert "capture_key_rowids" not in call["packed"].metadata
+    keys = _cursor_rows(spool)["keys"]
+    assert len(keys) == 1
+    expected_key = "display:" + hashlib.sha256(hashlib.sha256(b"uid-multipart").digest()).hexdigest()
+    assert keys[0]["message_key"] == expected_key
+
+
+def test_generation_reset_commit_is_not_redetected_after_scan_failure(tmp_path, monkeypatch):
+    """reset은 scan보다 먼저 durable하게 commit된다. scan failure가 reset을 되돌리지 못한다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    rows = [_row("user", "synthetic reset ordering", "uid-reset-order", timestamp=10)]
+    db = _default_store(home, rows)
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+    assert _reconcile(home, spool)["captures_enqueued"] == 0
+
+    # 파일 교체(export/import restore)로 structural reset을 유발한다.
+    replacement = tmp_path / "replacement.db"
+    _write_hermes_store(replacement, rows)
+    os.replace(replacement, db)
+    _age_store(db)
+
+    import dendrite.hermes_reconcile as reconcile_module
+
+    original_plan = reconcile_module.plan_capture_segments
+
+    def _failing_plan(*args, **kwargs):
+        raise sqlite3.Error("synthetic scan failure")
+
+    monkeypatch.setattr(reconcile_module, "plan_capture_segments", _failing_plan)
+    failed = _reconcile(home, spool)
+    assert failed["generation_reset_count"] == 1
+    assert "source_unreadable" in failed["error_counts"]
+    monkeypatch.undo()
+
+    # scan이 실패했지만 reset은 commit됐다. 다음 run은 reset을 다시 검출하지 않고
+    # fail-closed full scan을 바로 수행한다.
+    state = _cursor_rows(spool)["sessions"][0]
+    assert state["storage_generation"] == 2
+    assert state["cursor_rowid"] == 0
+    recovered = _reconcile(home, spool)
+    assert recovered["generation_reset_count"] == 0
+    # stable key dedupe로 재배송은 없지만 scan은 수행된다.
+    assert recovered["captures_enqueued"] == 0
+    assert recovered["rows_scanned"] == 1
+
+
+def test_quarantined_window_is_scan_excluded_and_backoff_engages(tmp_path):
+    """dead-letter hole은 매 run 재생성되지 않는다. exclusion + backoff가 amplification을 막는다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(home, [_row("user", "synthetic poison row", "uid-poison", timestamp=10)])
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, ingress = _drain(spool, max_transcript_bytes=16)
+    assert report["status"] == "quarantined"
+    assert ingress.calls == []
+
+    # 새 row가 와도 quarantined row는 scan에서 제외되므로 window에 섞이지 않는다.
+    # reshape-merge amplification이 구조적으로 차단된다.
+    conn = sqlite3.connect(db)
+    _insert_fixture_message(conn, SESSION_ID, _row("user", "synthetic later row", "uid-later", timestamp=20))
+    conn.commit()
+    conn.close()
+    _age_store(db)
+
+    followup = _reconcile(home, spool)
+    assert followup["captures_enqueued"] == 1
+    window = _pending_requests(spool)[0]["capture_window"]
+    assert window["row_count"] == 1
+    assert window["rowid_start"] == 2
+
+    # 새 row는 delivery된다. cursor는 hole(row 1)에 막혀 전진하지 못하지만 system은 산다.
+    second_report, _ingress2 = _drain(spool)
+    assert second_report["status"] == "queued"
+    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 0
+
+    # 정적 상태가 반복되면 상세 scan이 geometric하게 드물어진다.
+    skipped_seen = 0
+    for _ in range(6):
+        outcome = _reconcile(home, spool)
+        skipped_seen += int(outcome["scan_backoff_skipped_count"])
+        assert outcome["captures_enqueued"] == 0
+    assert skipped_seen > 0
+
+
+def test_parked_row_disappearance_is_counted_separately_from_delivery(tmp_path):
+    """row 소실 unpark는 delivery 회수와 다른 count다 — 유실 은닉이 아니라 명시적 폐기."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(
+        home,
+        [
+            _row("user", "synthetic small a", "uid-small-a", timestamp=10),
+            _row("user", "synthetic oversized " + ("y" * 2000), "uid-big", timestamp=20),
+            _row("user", "synthetic small b", "uid-small-b", timestamp=30),
+        ],
+    )
+    _age_store(db)
+    low_cap = 512
+    first = _reconcile(home, spool, max_transcript_bytes=low_cap)
+    assert first["oversized_rows_skipped"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+    # 소형 row들이 delivery되고 cursor는 oversized row 위를 지나간다.
+    settled = _reconcile(home, spool, max_transcript_bytes=low_cap)
+    assert settled["parked_rows_count"] == 1
+
+    # oversized row가 store에서 사라진다(비정상 운영 이벤트). max rowid는 유지된다.
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM messages WHERE rowid = 2")
+    conn.commit()
+    conn.close()
+    _age_store(db)
+
+    outcome = _reconcile(home, spool, max_transcript_bytes=low_cap)
+    assert outcome["parked_rows_missing_count"] == 1
+    assert outcome["unparked_rows_count"] == 0
+    # tombstone은 회수됐다.
+    assert outcome["parked_rows_count"] == 0
+
+
+def test_message_uid_column_does_not_become_content_identity(tmp_path):
+    """message_uid만 있는 schema는 uid key를 쓰지 않고 physical rowid fallback으로 degrade한다.
+
+    uid는 content identity가 아니라 message identity다. uid 아래 content가 바뀌는
+    비정상 mutation에서 uid key는 rewritten 본문을 가리므로, loss 방향을 피해
+    중복을 감수하는 쪽으로 degrade한다.
+    """
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _write_hermes_store(
+        home / "state.db",
+        [_row("user", "synthetic uid schema", "uid-schema", timestamp=10)],
+        include_message_uid=True,
+        include_display_identity=False,
+    )
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+    keys = _cursor_rows(spool)["keys"]
+    assert len(keys) == 1
+    assert keys[0]["message_key"].startswith("rowid:")
 
 
 def test_enqueue_does_not_write_shipped_keys_or_advance_coverage_loss(tmp_path):
@@ -321,68 +603,14 @@ def test_delivery_ack_writes_keys_and_next_reconcile_only_captures_new_rows(tmp_
     assert third["inflight_rows_skipped"] == 1
 
 
-def test_crash_after_ack_before_ledger_write_is_healed_by_acked_collision_adoption(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(home, [_row("user", "synthetic once", "uid-once", timestamp=10)])
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
+def test_ledger_records_built_bytes_identity_not_post_upload_source_state(tmp_path):
+    """pin provenance: upload 도중 source가 변해도 ledger는 배송된 bytes의 key를 기록한다.
 
-    # drain이 ack 직전 ledger 기록에 실패/유실된 crash 상태를 시뮬레이션한다.
-    default_cursor_db_path(spool).unlink()
-
-    healed = _reconcile(home, spool)
-
-    # row는 shipped도 inflight도 아니므로 다시 계획되지만, deterministic window는
-    # acked copy와 충돌한다. selection digest 동치로 delivery 증명이 확인되므로
-    # reconcile이 key를 입양해 ledger가 수렴한다.
-    assert healed["acked_delivery_adopted_count"] == 1
-    assert len(_cursor_rows(spool)["keys"]) == 1
-
-    settled = _reconcile(home, spool)
-    assert settled["captures_enqueued"] == 0
-    assert settled["rows_scanned"] == 1
-    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
-
-
-def test_drain_ledger_write_failure_is_healed_by_acked_collision_adoption(tmp_path, monkeypatch):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(home, [_row("user", "synthetic ledger failure", "uid-ledger-fail", timestamp=10)])
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-
-    # crash ordering의 faithful simulation: ingress ack는 모두 성공했지만 cursor ledger
-    # 기록 직전에 drain이 실패하는 중간 상태다. spool ack는 일어나므로 request는 acked에 있다.
-    from dendrite.hermes_cursor import HermesIncrementalCursorStore
-
-    def _failing_record(self, profile, session_id_hash, key_rowids, *, now):
-        raise OSError("synthetic ledger write failure")
-
-    monkeypatch.setattr(HermesIncrementalCursorStore, "record_window_delivery", _failing_record)
-    report, ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert report["incremental_ledger_failed_count"] == 1
-    monkeypatch.undo()
-
-    # delivery 자체는 일어났지만 ledger가 비어 있으므로 scan은 row를 다시 본다.
-    assert _cursor_rows(spool)["keys"] == []
-    healed = _reconcile(home, spool)
-
-    # deterministic window digest가 acked copy와 충돌하고, digest 동치가 delivery 증명이므로
-    # scan-time key를 입양한다. 재POST는 일어나지 않는다.
-    assert healed["acked_delivery_adopted_count"] == 1
-    assert len(_cursor_rows(spool)["keys"]) == 1
-
-    settled = _reconcile(home, spool)
-    assert settled["captures_enqueued"] == 0
-    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
-
-
-def test_rewrite_during_multipart_post_records_shipped_bytes_identity(tmp_path):
-    """blocking ordering 재현: upload 도중 rewrite가 일어나도 ledger는 배송된 bytes의 key를 기록한다."""
+    mutation 자체는 정상 세계 위협 모델 밖이다(upstream 정상 경로에 content rewrite는
+    없다). 이 테스트의 고정 대상은 ordering invariant뿐이다 — ledger가 post-upload
+    live source 재독이 아니라 build 시점 exact rows의 key를 기록한다는 것. mutation
+    이후 rewritten content의 재capture 여부는 bounded detection residual risk다.
+    """
     home = tmp_path / "hermes-home"
     spool = tmp_path / "spool"
     db = _default_store(home, [_row("user", "synthetic version A", "uid-version-a", timestamp=10)])
@@ -394,7 +622,7 @@ def test_rewrite_during_multipart_post_records_shipped_bytes_identity(tmp_path):
 
     class _MutatingIngress(_RecordingIngress):
         def enqueue_document(self, **kwargs):
-            # POST가 진행되는 도중 upstream이 같은 rowid를 A→B로 rewrite한다.
+            # POST가 진행되는 도중 source가 변하는 최악의 ordering을 재현한다.
             conn = sqlite3.connect(db)
             conn.execute(
                 "UPDATE messages SET content = ?, display_identity = ? WHERE rowid = 1",
@@ -420,22 +648,7 @@ def test_rewrite_during_multipart_post_records_shipped_bytes_identity(tmp_path):
     keys = _cursor_rows(spool)["keys"]
     assert len(keys) == 1
     expected_key_a = "display:" + hashlib.sha256(original_identity).hexdigest()
-    rewritten_key_b = "display:" + hashlib.sha256(rewritten_identity).hexdigest()
     assert keys[0]["message_key"] == expected_key_a
-
-    # 다음 scan은 B를 미배송 content로 보고 정확히 한 번 capture한다.
-    _age_store(db)
-    followup = _reconcile(home, spool)
-    assert followup["captures_enqueued"] == 1
-    second_report, second_ingress = _drain(spool)
-    assert second_report["status"] == "queued"
-    assert "synthetic version B" in second_ingress.calls[0]["packed"].body
-    ledger_keys = {row["message_key"] for row in _cursor_rows(spool)["keys"]}
-    assert rewritten_key_b in ledger_keys
-
-    # 수렴: 둘 다 delivered이므로 추가 capture는 없다.
-    converged = _reconcile(home, spool)
-    assert converged["captures_enqueued"] == 0
 
 
 def test_crash_after_ledger_commit_before_spool_ack_converges_without_loss(tmp_path):
@@ -485,130 +698,6 @@ def test_crash_after_ledger_commit_before_spool_ack_converges_without_loss(tmp_p
     settled = _reconcile(home, spool)
     assert settled["captures_enqueued"] == 0
     assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
-
-
-def test_partial_inplace_repair_is_detected_by_positional_rotation(tmp_path):
-    """sample의 일부만 바꾸는 partial repair도 any-mismatch 검증이 잡는다."""
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [
-            _row("user", f"synthetic repair base {index}", f"uid-repair-{index}", timestamp=index * 10)
-            for index in range(1, 9)
-        ],
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-
-    # in-place repair가 sample의 일부(8개 중 2개)만 alien content로 바꾼다.
-    # 과반 규칙이라면 놓치지만 any-mismatch 편향에서는 단 하나라도 reset이다.
-    conn = sqlite3.connect(db)
-    for victim in (2, 5):
-        conn.execute(
-            "UPDATE messages SET content = ?, display_identity = ? WHERE rowid = ?",
-            (f"synthetic alien repaired {victim}", hashlib.sha256(f"alien-{victim}".encode()).digest(), victim),
-        )
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-    assert report["generation_reset_count"] == 1
-    # alien row는 미배송 content이므로 capture되고, surviving row는 stable key로 dedupe된다.
-    drain_report, ingress = _drain(spool)
-    assert drain_report["status"] == "queued"
-    body = ingress.calls[0]["packed"].body
-    assert "synthetic alien repaired" in body
-    converged = _reconcile(home, spool)
-    assert converged["generation_reset_count"] == 0
-    assert converged["captures_enqueued"] == 0
-
-
-def test_positional_evidence_reestablished_after_reset_detects_second_repair(tmp_path):
-    """exact-content restore 후에도 full scan이 positional evidence를 새 generation에
-    재확립하므로, 그 이후의 in-place repair도 다시 검출된다. delivery ledger와 분리된
-    증거가 없으면 reset 후 surviving row는 dedupe만 되고 무방비로 남는다."""
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    original_rows = [
-        _row("user", f"synthetic evidence row {index}", f"uid-evidence-{index}", timestamp=index * 10)
-        for index in range(1, 6)
-    ]
-    db = _default_store(home, original_rows)
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-
-    # exact-content restore: file을 교체하지만 내용은 동일하다. reset 검출 후
-    # surviving row는 stable key dedupe로 재배송되지 않는다.
-    replacement = tmp_path / "replacement.db"
-    _write_hermes_store(replacement, original_rows)
-    os.replace(replacement, db)
-    _age_store(db)
-    reset = _reconcile(home, spool)
-    assert reset["generation_reset_count"] == 1
-    assert reset["captures_enqueued"] == 0  # stable key dedupe
-
-    # 이 시점에서 surviving row의 positional evidence는 새 generation에 재확립됐어야 한다.
-    # scan이 shipped로 분류하는 즉시 확립되므로 delivery 재발생은 필요없다.
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE messages SET content = ?, display_identity = ? WHERE rowid = 3",
-        ("synthetic second repair alien", hashlib.sha256(b"second-repair").digest()),
-    )
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    second = _reconcile(home, spool)
-    assert second["generation_reset_count"] == 1
-    # alien content는 미배송이므로 capture되고 수렴한다.
-    drain_report, ingress = _drain(spool)
-    assert drain_report["status"] == "queued"
-    assert "synthetic second repair alien" in ingress.calls[0]["packed"].body
-
-
-def test_old_schema_inplace_reimport_uses_length_signal_and_documents_residual(tmp_path):
-    """old schema의 in-place reimport: content length가 바뀌면 positional length 신호가
-    검출한다. length 보존 rewrite는 local metadata로 검출 불가 — bounded detection."""
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [
-            _row("user", "synthetic short", "ignored-a", timestamp=10),
-            _row("user", "synthetic also short", "ignored-b", timestamp=20),
-        ],
-        include_message_uid=False,
-        include_display_identity=False,
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-    inode_before = db.stat().st_ino
-
-    # inode를 유지한 채 다른 길이의 내용으로 reimport한다.
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE messages SET content = ? WHERE rowid = 1",
-        ("synthetic much longer replacement content that differs in length",),
-    )
-    conn.commit()
-    conn.close()
-    assert db.stat().st_ino == inode_before
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-    # physical key는 content 검출력이 없지만 length 변화는 잡는다.
-    assert report["generation_reset_count"] == 1
 
 
 def test_parked_oversized_row_unparks_when_cap_raised(tmp_path):
@@ -699,59 +788,6 @@ def test_same_logical_window_retry_collapses_to_same_request_id(tmp_path):
 # ---------------------------------------------------------------------------
 # terminal failure recovery
 # ---------------------------------------------------------------------------
-
-
-def test_quarantined_window_does_not_lose_coverage_and_later_rows_progress(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [
-            _row("user", "synthetic poison row", "uid-poison", timestamp=10),
-        ],
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-
-    # cap을 극단적으로 낮춰 drain이 terminal quarantine하도록 만든다.
-    report, ingress = _drain(spool, max_transcript_bytes=16)
-    assert report["status"] == "quarantined"
-    assert ingress.calls == []
-
-    # cursor는 전혀 앞으로 가지 않았으므로 scan coverage에 row가 그대로 남는다.
-    cursor = _cursor_rows(spool)
-    assert cursor["keys"] == []
-    assert cursor["sessions"][0]["cursor_rowid"] == 0
-
-    # 새 row가 오면 scan은 둘을 하나의 reshape window로 묶는다. 이 shape은 아직
-    # quarantine에 없으므로 enqueue된다. row가 사라지지 않고 pipeline이 계속 움직인다.
-    conn = sqlite3.connect(db)
-    _insert_fixture_message(conn, SESSION_ID, _row("user", "synthetic later row", "uid-later", timestamp=20))
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    followup = _reconcile(home, spool)
-    assert followup["captures_enqueued"] == 1
-    window = _pending_requests(spool)[0]["capture_window"]
-    assert window["row_count"] == 2
-
-
-def test_quarantine_collision_is_loud_and_does_not_block_other_sessions(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(home, [_row("user", "synthetic stuck", "uid-stuck", timestamp=10)])
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool, max_transcript_bytes=16)
-    assert report["status"] == "quarantined"
-
-    # 상태가 전혀 변하지 않았으므로 scan은 동일 window를 재생산하고 quarantine과 충돌한다.
-    # collision은 세션이 stuck이라는 지속 신호다. error가 report에 남고 exit 코드와 연결된다.
-    stuck = _reconcile(home, spool)
-    assert stuck["quarantine_collision_count"] == 1
-    assert "capture_preexisting_quarantine" in stuck["error_counts"]
-    assert stuck["status"] == "degraded"
 
 
 def test_oversized_single_row_is_scan_excluded_but_stays_in_coverage(tmp_path):
@@ -846,49 +882,6 @@ def test_compaction_clone_with_same_display_identity_is_not_reshipped(tmp_path):
     assert "synthetic carried tail" not in body
 
 
-def test_rewrite_race_preserves_append_only_history_through_display_identity(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(home, [_row("user", "synthetic original prompt", "uid-rw", timestamp=10)])
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-
-    # scan/enqueue 후 drain 전에 active row가 같은 rowid에서 rewrite된다.
-    # upstream trigger와 같이 display_identity도 새 content 기준으로 바뀐다고 가정한다.
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE messages SET content = ?, display_identity = ? WHERE session_id = ? AND active = 1",
-        (
-            "synthetic rewritten prompt",
-            hashlib.sha256(b"uid-rw-rewritten").digest(),
-            SESSION_ID,
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-    report, ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert "synthetic rewritten prompt" in ingress.calls[0]["packed"].body
-
-    # upstream replace/archive 계열은 pre-rewrite twin을 새 rowid로 남길 수 있다.
-    # display-first key에서는 twin의 original identity가 shipped key와 다르므로 twin도 capture된다.
-    conn = sqlite3.connect(db)
-    _insert_fixture_message(
-        conn,
-        SESSION_ID,
-        _row("user", "synthetic original prompt", "uid-rw", timestamp=10, active=0),
-    )
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    followup = _reconcile(home, spool)
-    assert followup["captures_enqueued"] == 1
-    _report, second_ingress = _drain(spool)
-    assert "synthetic original prompt" in second_ingress.calls[0]["packed"].body
-
-
 def test_rows_below_cursor_are_not_rescanned(tmp_path):
     home = tmp_path / "hermes-home"
     spool = tmp_path / "spool"
@@ -907,43 +900,6 @@ def test_rows_below_cursor_are_not_rescanned(tmp_path):
     # 핵심 invariant다.
     assert report["captures_enqueued"] == 0
     assert report["rows_scanned"] == 0
-    assert _pending_requests(spool) == []
-
-
-def test_settled_row_rewrite_is_captured_once_then_converges(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(home, [_row("user", "synthetic before rewrite", "uid-rewrite", timestamp=10)])
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    settle = _reconcile(home, spool)
-    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
-
-    # cursor 아래 row의 in-place rewrite다. display-first 체계에서 rewritten content는
-    # 미배송 content이므로 정확히 한 번 capture되는 것이 정상이다. 작은 store에서는
-    # boundary spot-check mismatch가 generation reset으로도 이어질 수 있는데, 어느
-    # 경로든 결과는 같다: rewritten content 1회 capture 후 수렴. amplification이 아니라
-    # 실제 rewrite 활동량에 비례하는 bounded 비용이다.
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE messages SET content = ?, display_identity = ? WHERE session_id = ? AND active = 1",
-        ("synthetic after rewrite", hashlib.sha256(b"rewritten-identity").digest(), SESSION_ID),
-    )
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-    assert report["captures_enqueued"] == 1
-    drain_report, ingress = _drain(spool)
-    assert drain_report["status"] == "queued"
-    assert "synthetic after rewrite" in ingress.calls[0]["packed"].body
-
-    # 수렴: 같은 상태를 다시 scan해도 추가 capture가 없다.
-    converged = _reconcile(home, spool)
-    assert converged["captures_enqueued"] == 0
     assert _pending_requests(spool) == []
 
 
@@ -1027,55 +983,6 @@ def test_generation_reset_detected_when_restore_recreates_file_with_equal_max(tm
     assert request["capture_window"]["row_count"] == 1
 
 
-def test_generation_reset_detected_by_spot_check_when_file_rewritten_in_place(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [
-            _row("user", "synthetic boundary one", "uid-boundary-one", timestamp=10),
-            _row("user", "synthetic boundary two", "uid-boundary-two", timestamp=20),
-        ],
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    # steady-state settle scan이 shipped row의 positional evidence를 확립한다.
-    # evidence는 delivery ledger와 분리된 위치 기억으로, 이 scan 한 번이 검출 기반을 세운다.
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-    inode_before = db.stat().st_ino
-
-    # logical import가 inode를 유지한 채 같은 file에 다른 내용을 쓰는 경우다.
-    # file identity로는 검출할 수 없으므로 positional evidence rotation이 잡아야 한다.
-    conn = sqlite3.connect(db)
-    conn.execute("DELETE FROM messages")
-    conn.execute("DELETE FROM sessions")
-    conn.commit()
-    conn.close()
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "INSERT INTO sessions (id, started_at, ended_at, message_count, cwd, git_repo_root, last_activity_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (SESSION_ID, 1.0, None, 2, None, None, 30.0),
-    )
-    _insert_fixture_message(conn, SESSION_ID, _row("user", "synthetic alien one", "uid-alien-one", timestamp=10))
-    _insert_fixture_message(conn, SESSION_ID, _row("user", "synthetic alien two", "uid-alien-two", timestamp=20))
-    conn.commit()
-    conn.close()
-    assert db.stat().st_ino == inode_before
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-
-    assert report["generation_reset_count"] == 1
-    state = _cursor_rows(spool)["sessions"][0]
-    assert state["storage_generation"] == 2
-    # alien row는 새 content라 stable key도 다르므로 둘 다 capture된다.
-    request = _pending_requests(spool)[0]
-    assert request["capture_window"]["row_count"] == 2
-
-
 def test_generation_reset_does_not_repeat_after_convergence(tmp_path):
     home = tmp_path / "hermes-home"
     spool = tmp_path / "spool"
@@ -1108,63 +1015,16 @@ def test_generation_reset_does_not_repeat_after_convergence(tmp_path):
     drain_report, _ingress = _drain(spool)
     assert drain_report["status"] == "queued"
 
-    # 수렴 후에는 reset이 반복되지 않는다. stale gen1 key는 dedupe memory로만 남고
-    # spot-check의 위치 기대는 현재 generation key만 따르기 때문이다. 이것이 없으면
-    # 매 run cursor가 0으로 돌아가 content length를 읽는 full-store scan이 반복되어
-    # 이 PR이 없앤 read amplification이 부작동으로 부활한다.
+    # 수렴 후에는 reset이 반복되지 않는다. structural detection은 commit된 file
+    # identity/rowid와 현재를 비교하므로, reset commit이 durable하면 같은 이벤트를
+    # 두 번 검출하지 않는다. 반복 reset은 매번 full-store scan을 유발하므로 이 PR이
+    # 없앤 read amplification이 부작동으로 부활하는 경로다.
     second = _reconcile(home, spool)
     assert second["generation_reset_count"] == 0
     assert second["captures_enqueued"] == 0
     third = _reconcile(home, spool)
     assert third["generation_reset_count"] == 0
     assert third["rows_scanned"] == 0
-
-
-def test_single_row_rewrite_below_cursor_triggers_reset_but_converges(tmp_path):
-    """any-mismatch 편향의 정Pinned 행동: noise와 repair를 local key로 구분할 수 없으므로
-    settled row의 rewrite는 reset을 유발하지만, 비용은 rewritten content 1회 capture와
-    bounded rescan뿐이고 반복되지 않는다."""
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [
-            _row("user", f"synthetic stable {index}", f"uid-stable-{index}", timestamp=index * 10)
-            for index in range(1, 7)
-        ],
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    # settle scan이 positional evidence를 확립한다.
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE messages SET content = ?, display_identity = ? WHERE rowid = 1",
-        ("synthetic noise rewrite", hashlib.sha256(b"noise").digest()),
-    )
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-
-    # 과반이 아니라 단일 mismatch도 reset이다. quiet false-negative를 막기 위한
-    # loss-방지 편향이며, rewritten content는 미배송이므로 capture 자체는 의미상 정확하다.
-    assert report["generation_reset_count"] == 1
-    assert report["captures_enqueued"] == 1
-    drain_report, ingress = _drain(spool)
-    assert drain_report["status"] == "queued"
-    assert "synthetic noise rewrite" in ingress.calls[0]["packed"].body
-
-    # 수렴: reset이 반복되지 않는다. 새 evidence가 현재 store 기준으로 다시 세워졌기 때문이다.
-    second = _reconcile(home, spool)
-    assert second["generation_reset_count"] == 0
-    assert second["captures_enqueued"] == 0
-    third = _reconcile(home, spool)
-    assert third["generation_reset_count"] == 0
 
 
 def test_old_schema_generation_reset_recaptures_physical_rows_fail_closed(tmp_path):
@@ -1503,37 +1363,6 @@ def test_schema_without_stable_identity_falls_back_to_physical_row_keys(tmp_path
     assert report["captures_enqueued"] == 1
     request = _pending_requests(spool)[0]
     assert request["capture_window"]["row_count"] == 1
-
-
-def test_message_uid_compatibility_key_used_when_display_identity_missing(tmp_path):
-    home = tmp_path / "hermes-home"
-    spool = tmp_path / "spool"
-    db = _default_store(
-        home,
-        [_row("user", "synthetic uid compatibility", "uid-compatible", timestamp=10)],
-        include_message_uid=True,
-        include_display_identity=False,
-    )
-    _age_store(db)
-    assert _reconcile(home, spool)["captures_enqueued"] == 1
-    report, _ingress = _drain(spool)
-    assert report["status"] == "queued"
-    assert _reconcile(home, spool)["captures_enqueued"] == 0
-    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 1
-
-    # compression clone처럼 같은 logical content가 fresh rowid로 다시 나타난다.
-    conn = sqlite3.connect(db)
-    _insert_fixture_message(conn, SESSION_ID, _row("user", "synthetic uid compatibility", "uid-compatible", timestamp=10))
-    conn.commit()
-    conn.close()
-    _age_store(db)
-
-    report = _reconcile(home, spool)
-
-    # uid-compat key가 shipped ledger에 있으므로 clone은 recapture되지 않고,
-    # content가 durably delivered됐으므로 cursor는 clone 위도 정당하게 넘는다.
-    assert report["captures_enqueued"] == 0
-    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 2
 
 
 def test_skip_rowids_overflow_degrades_by_segment_split_not_reconcile_error(tmp_path):

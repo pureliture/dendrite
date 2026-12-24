@@ -157,10 +157,9 @@ uv run python -m dendrite hermes-session-reconcile \
   본문은 기존과 동일하게 drain 시점 read-only adapter가 redaction 후 읽는다.
 - **cursor DB는 durable delivery ledger다.** reconcile은 window를 enqueue만 하고 shipped
   key를 쓰지 않는다. key는 drain이 그 window의 마지막 chunk에 대한 ingress ack를 받은
-  시점에만 기록된다. 따라서 cursor가 지나간 row는 항상 server가 durable하게 확인한 row다.
-  terminal delivery failure(quarantine)가 발생해도 cursor는 앞으로 가지 않으므로 다음
-  scan이 같은 row를 자연스럽게 다시 본다. loss가 아니라 bounded duplication 방향으로만
-  실패한다.
+  시점에만 기록되고, drain은 ledger 기록 없이 절대 ack하지 않는다. 기록이 실패하면
+  ack 없이 retry 경로로 보내 checkpoint resume으로 수렴한다(rePOST 없음). 따라서
+  acked인데 ledger가 없는 상태는 구조적으로 발생하지 않는다.
 - cursor watermark 자체는 reconcile scan이 소유한다. scan은 rowid 순서에서 연속으로
   durably shipped인 row까지만 cursor를 전진하고, established cursor 뒤만 scan한다.
   store mtime/size는 request identity에 들어가지 않으므로 같은 논리 window를 재실행해도
@@ -168,81 +167,59 @@ uv run python -m dendrite hermes-session-reconcile \
 - capture window는 기본 최대 4MiB 추정치로 나뉘고 한 run은 기본 최대 25개 window만 만든다.
   단, 한 row가 cap보다 크면 그 row 하나로 이루어진 초과 segment가 만들어질 수 있다
   (single-row exception). 최종 방어선은 drain의 per-capture transcript cap(기본 32MiB)이다.
-- **in-flight window는 scan에서 제외한다.** pending/processing에 있는 window의 rowid
-  범위(같은 storage generation 한정)는 재계획하지 않는다. 미배송 window를 다음 run이
-  다시 만들면 byte cap 안에서 window가 재형성(reshape)되어 같은 row의 중복 window가
-  누적될 수 있기 때문이다. delivery가 끝나면 key dedupe가 이어 받는다.
-- drain crash로 ack 후 ledger 기록이 유실돼도 수렴한다. 다음 scan은 key가 없는 row를
-  다시 계획하지만 deterministic window digest가 동일하므로 enqueue는 acked copy와
-  충돌하고, selection digest 동치가 곧 delivery 증명이므로 reconcile이 key를 입양한다
-  (`acked_delivery_adopted_count`). 재POST는 일어나지 않는다.
-- quarantine된 window와 동일 shape가 다시 만들어지면 loud collision이다
-  (`quarantine_collision_count`, report status는 degraded). poison row는 사라지지 않고
-  scan coverage에 남으며, 뒤의 새 row는 계속 capture된다. operator는 cap 조정 후
-  quarantine을 requeue하거나, 영구 제외를 원하면 row 자체를 정리한다.
+- **spool coverage는 scan에서 제외한다.** pending/processing/quarantine/acked에 있는
+  window의 rowid 범위(같은 storage generation 한정)는 재계획하지 않는다. 미배송 window의
+  reshape 중복뿐 아니라 dead-letter나 cursor 유실 상태에서 같은 window를 매 run
+  재생성하는 amplification을 구조적으로 막는다. acked row는 delivery가 확인된 row이므로
+  제외해도 loss가 아니며, acked entry가 retention/operator 정리로 사라지면 signature가
+  바뀌어 자연스럽게 재capture되고 server-side idempotency가 중복을 흡수한다. acked인데
+  ledger가 없는 충돌은 scan-time key 추정으로 입양하지 않고 count만 남긴다
+  (`acked_collision_count`) — 배송되지 않은 key를 shipped로 잘못 확정하는 것보다
+  bounded duplication이 낫다는 실패 방향 원칙이다.
+- **위협 모델**: loss-free 보장은 정상 세계에 한정된다 — append-only 성장,
+  compression의 flag-flip(`active=0, compacted=?`, content 불변), clone INSERT(새
+  rowid, byte-exact copy). 이 범위에서는 cursor-at-ack + pinned identity만으로
+  구조적으로 정확하며 detection machinery가 필요없다. upstream 정상 경로에는
+  content in-place rewrite가 존재하지 않는다(admin/_recovery 계열 운영자 수동 도구뿐).
+- storage generation 검출은 구조적 신호 두 가지다: store file identity(inode/birthtime)
+  교체와 `MAX(rowid)` 후퇴. 둘 다 metadata 비교라 비용이 0에 수렴하며, export/import,
+  restore, rebuild 같은 교체형 이벤트를 잡는다. reset은 scan보다 먼저 하나의 durable
+  transaction으로 commit되므로 scan failure/crash가 reset 결정을 지우지 못한다.
+- **bounded detection residual risk**: file identity와 rowid 순서를 모두 보존하는
+  in-place content mutation은 client-side에서 원리상 검출할 수 없다. admin/recovery 급
+  mutation은 감지되는 경우 loud full-rescan(generation reset)으로 충분하며, 감지 못하는
+  잔여 영역은 upstream이 durable store generation token을 제공해야만 닫힌다. client-side
+  추측 검출 machinery(위치 증거 rotation 등)는 상태 기계 복잡성이 crash-ordering 결함을
+  더 많이 생산하므로 채택하지 않는다.
+- reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived stable key는
+  generation을 넘어 유지해 dedupe가 계속 동작하지만, physical fallback은 generation 간
+  안정성이 없어 폐기하고 다시 capture한다(loss 방지 우선). parked 증거는
+  generation-scoped라 reset 시 이전 generation 것은 정리된다.
+- logical message key는 `display_identity` → physical rowid fallback 순이다.
+  `display_identity`는 upstream이 content에서 유도하는 digest라 compression clone이
+  byte-exact하게 복사하는 이상 clone dedupe의 primary key다. drain 시점에도
+  `capture_window.skip_rowids`에 의해 clone 본문을 다시 읽지 않는다. identity 값
+  자체도 cursor state에는 다시 해시해 저장한다. `message_uid`는 의도적으로 쓰지
+  않는다 — uid는 content identity가 아니라 message identity라서 같은 uid 아래
+  content가 바뀌는 비정상 mutation에서 rewritten 본문을 가린다. uid만 있는 schema는
+  rowid fallback으로 degrade한다(중복은 감수, loss는 회피).
 - 단일 row 추정치가 transcript cap을 넘으면 어떤 window로도 drain을 통과할 수 없으므로
   scan 시점에 계획에서 제외한다. 이때 silent skip이 아니라 **명시적 parked(tombstone)
   상태**로 cursor DB에 기록하고 cursor는 그 지점을 지나간다. 그래야 뒤쪽이 모두
   delivered돼도 scan이 settle하고 amplification이 없다. reconcile은 매 run tombstone을
-  재평가한다: cap이 올라가거나 row가 rewrite돼 통과 가능해지면 targeted single-row
-  window로 capture를 재개하고, row가 사라지거나 같은 content가 다른 경로로 delivered
-  됐으면 tombstone을 거둔다. delivery가 끝날 때까지는 tombstone이 유지된다.
-  `parked_rows_count`/`unparked_rows_count`로 보고되며 interleaved oversized row는
-  window 범위에 끼면 skip_rowids에 기록해 drain이 본문을 읽지 않게 한다. skip set이
+  현재 identity 기준으로 재평가한다: cap이 올라가 통과 가능해지면 targeted single-row
+  window로 capture를 재개하고, 현재 content가 delivered됐으면 tombstone을 거둔다
+  (`unparked_rows_count`). row 자체가 사라진 경우는 delivery 없는 abandonment이므로
+  별도 count(`parked_rows_missing_count`)로 보고해 유실 은닉과 구분한다. 추정치는
+  scan과 정확히 같은 `content + role + 128`식을 쓴다. interleaved oversized row는
+  window 범위에 끼면 skip_rowids에 기록해 drain이 본문을 읽지 않게 하고, skip set이
   20,000을 넘는 compression churn에서는 window를 거기서 닫아 분할할 뿐 reconcile
   전체가 죽지 않는다.
-- **scan backoff**: 입력(store max rowid, shipped key 통계, in-flight coverage, cap
-  설정)이 정적이면 상세 metadata scan을 geometric하게 드문다(최대 16 run 간격).
-  drain 장기 중단으로 미배송 hole이 생겨도 매 run hole부터 tail을 재scan하지 않는다.
-  새 row append, delivery 완료, in-flight 변화, cap 변경은 모두 signature를 바꾸므로
-  scan이 즉시 재개된다. positional verification과 tombstone 재평가는 상세 scan과
-  무관하게 매 run 실행한다(둘 다 소수 point read만 쓴다).
-- logical key는 `display_identity`(현재 upstream Hermes schema) → `message_uid`(미래/호환
-  schema) → physical rowid fallback 순이다. `display_identity`는 upstream이 content에서
-  유도하는 digest라서 generation을 넘은 false collision이 원천적으로 불가능하고,
-  compression clone은 이 값을 byte-exact하게 복사하므로 clone dedupe의 primary key다.
-  drain 시점에도 `capture_window.skip_rowids`에 의해 clone 본문을 다시 읽지 않는다.
-  identity 값 자체도 cursor state에는 다시 해시해 저장한다.
-- rewrite 의미론: active row가 scan coverage 안에서 같은 rowid로 in-place rewrite되면
-  display identity가 바뀌므로 미배송 content로 보고 정확히 한 번 capture한다. upstream의
-  replace/archive 계열이 pre-rewrite twin을 새 rowid로 남기면 twin도 별도 identity로
-  capture되어 append-only history가 보존된다. 반대로 cursor가 지나간 row는 scan이 다시
-  읽지 않으므로(cursor-bounded first-seen), settled row의 뒤늦은 rewrite는 보이지 않는다.
-  이것은 scan 비용 상한을 위한 의도된 trade-off다.
-- storage generation 검출은 세 신호다: store file identity(inode/birthtime) 교체,
-  `MAX(rowid)` 후퇴, 그리고 **positional evidence rotation 검증**이다. positional
-  evidence는 delivery ledger와 분리된 개념으로, scan이 shipped/parked로 분류한 row의
-  (rowid, key, content byte length) 위치 기억이다. cursor가 지나간 row는 다시 scan하지
-  않으므로 이 기억이 유일한 변화 감지 수단이며, reset 후 full scan 한 번이면 surviving
-  row의 새 위치 증거가 새 generation에 다시 세워진다. 매 run 최대 32건씩 rotation으로
-  검증해 비용은 store 크기와 무관하게 bounded다.
-- mismatch 판정은 **any-mismatch**다. in-place rewrite noise와 partial repair를 local
-  key만으로 구분할 수 없고, false positive는 dedupe가 흡수하는 bounded 비용(재scan +
-  rewritten content 1회 capture)인 반면 false negative는 영구 loss이므로 편향은 loss
-  방지에 둔다. settled row의 rewrite는 reset을 유발하지만 rewritten content가 정확히
-  한 번 capture되고 수렴하며 amplification이 아니다.
-- physical `rowid:` fallback key는 content 검출력이 없으므로 positional verification은
-  content byte length를 비교한다. **bounded detection residual risk**: length를 보존하는
-  in-place rewrite와, evidence가 아직 확립되지 않은 row의 교체는 검출할 수 없다. 현재
-  upstream schema는 `display_identity`를 가지므로 이 residual은 legacy/hypothetical
-  schema에 한정된다. upstream이 durable store generation token을 제공하면 이 추측
-  검출 전체를 대체할 수 있다.
-- reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived key는 generation을
-  넘어 유지해 dedupe가 계속 동작하지만, physical fallback은 generation 간 안정성이 없어
-  폐기하고 다시 capture한다(loss 방지 우선). positional/parked 증거는 generation-scoped라
-  reset 시 이전 generation 것은 정리된다.
-- disjoint incremental window는 full snapshot이 아니므로 서로 supersede하지 않는다. 최신
-  window delivery가 이전 window를 ack 처리해 transcript hole을 만들지 않는다. incremental
-  chunk id는 request retry id가 아니라 window 선택 digest와 redacted source hash 기준으로
-  content-addressed다.
-- cursor DB는 `<spool>/state/hermes-incremental-cursor.sqlite3`에 저장되고 raw session id,
-  raw store path, 본문은 저장하지 않는다(hash와 rowid/key만 저장). 파일은 `0600`, 상위 state
-  디렉터리는 `0700`이다.
-- pending/processing/outbox backlog와 이 run의 예약 추정치를 합산하는 pending-bytes circuit
-  breaker가 기본 256MiB다. 열리면 새 capture를 멈추고 `circuit_open`을 보고하며 CLI exit은
-  3이다(0이 아니다). capture 정지 상태이므로 운영 monitoring이 반드시 봐야 할 신호다.
-  drain은 별도 per-capture transcript cap(기본 32MiB)을 exact redacted bytes와 resume
-  path에도 적용한다.
+- **scan backoff**: 입력(store max rowid, shipped key 통계, spool coverage, cap 설정)이
+  정적이면 상세 metadata scan을 geometric하게 드문다(최대 16 run 간격). drain 장기
+  중단이나 dead-letter hole이 생겨도 매 run hole부터 tail을 재scan하지 않는다. 새 row
+  append, delivery 완료, spool 상태 변화, cap 변경은 모두 signature를 바꾸므로 scan이
+  즉시 재개된다. tombstone 재평가는 상세 scan과 무관하게 매 run 실행한다(point query만 쓴다).
 
 #### compression 두 경로와 session 경계
 
@@ -273,7 +250,9 @@ hole은 만들지 않는 방향이다.
 - `--adopt-current`는 operator가 과거 history loss를 명시적으로 수용할 때만 쓰는 opt-in이다.
   현재 row를 shipped로 채택하고 backfill을 생략한다.
 - cursor DB를 삭제하면 다음 run은 delivery evidence가 없으므로 역시 full backfill로
-  시작한다. 이미 acked인 동일 window와의 collision 입양 경로가 수렴을 돕는다.
+  시작한다. acked window는 scan coverage로 제외되므로 amplification 없이 유지되고,
+  acked entry가 정리되면 재capture가 진행돼 ledger가 정상 경로로 재건된다. scan-time
+  key 추정 입양은 배송 증명이 아니므로 하지 않는다.
 - **chunk-id namespace 주의**: incremental chunk는 `provider:session:window:<digest>...`
   namespace, legacy full-snapshot chunk는 `session:request_id...` namespace다. 같은
   본문이어도 chunk id가 다르므로 neurons ledger의 `ON CONFLICT(chunk_id)` upsert는
