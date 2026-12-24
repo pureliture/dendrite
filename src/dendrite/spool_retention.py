@@ -12,11 +12,11 @@ import math
 import os
 import stat
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
+from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DRAIN_LOCK_FILENAME, DrainLock
 from .spool import _fsync_dir
 
 RETENTION_SCHEMA_VERSION = "dendrite_spool_retention_result.v1"
@@ -160,6 +160,9 @@ def _protected_capture_filenames(root: Path) -> tuple[set[str], bool]:
     The scan intentionally includes unknown/manual sibling states as well as
     the four managed states. Keeping a snapshot when uncertain is safer than
     deleting the only immutable delivery residue for a restorable capture.
+    Symlinked state directories are followed here: collecting more evidence is
+    the conservative direction, and any scan failure marks the scan incomplete
+    so snapshot deletion fails closed.
     """
     protected: set[str] = set()
     complete = True
@@ -174,22 +177,72 @@ def _protected_capture_filenames(root: Path) -> tuple[set[str], bool]:
     for _name, child_path in child_rows:
         child = Path(child_path)
         try:
-            child_stat = _stat_nofollow(child)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            complete = False
-            continue
-        if not stat.S_ISDIR(child_stat.st_mode):
-            continue
-        try:
             with os.scandir(child) as state_entries:
                 for entry in state_entries:
                     if entry.name.endswith(".json"):
                         protected.add(entry.name)
+        except NotADirectoryError:
+            continue
+        except FileNotFoundError:
+            continue
         except OSError:
             complete = False
     return protected, complete
+
+
+def _contained_resolved_dir(resolved_root: Path, *parts: str) -> tuple[Path | None, bool]:
+    """Resolve ``resolved_root/parts`` fully and verify it stays inside the root.
+
+    ``Path.resolve()`` follows every intermediate symlink, so a symlinked
+    ``outbox`` (or any other component) that escapes the resolved spool root is
+    detected here instead of after deletion has happened elsewhere. Resolution
+    failures (loops, permissions) are unsafe as well: callers treat unsafe
+    directories as scan errors and suppress destructive action.
+    """
+    try:
+        resolved = resolved_root.joinpath(*parts).resolve()
+    except (OSError, RuntimeError):
+        return None, False
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        return None, False
+    return resolved, True
+
+
+def _state_dirs_contain_filename(resolved_root: Path, filename: str) -> bool:
+    """Conservative unlink-time probe: True when present or evidence is unavailable.
+
+    The initial state scan is a non-atomic snapshot of several directories, so
+    a concurrent ``processing -> pending``/``acked`` transition can in principle
+    be missed. Re-probing the live filesystem immediately before unlink shrinks
+    that window to the guard-to-unlink interval. Any doubt (unreadable state
+    dir, vanished root) returns True so deletion is suppressed.
+    """
+    try:
+        with os.scandir(resolved_root) as root_entries:
+            child_paths = [Path(entry.path) for entry in root_entries]
+    except OSError:
+        return True
+
+    for child in child_paths:
+        try:
+            child_stat = os.stat(child)  # follow symlinks: evidence may live behind one
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if not stat.S_ISDIR(child_stat.st_mode):
+            continue
+        try:
+            os.lstat(child / filename)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            continue
+        except OSError:
+            return True
+        else:
+            return True
+    return False
 
 
 def _entry_timestamp(entry_stat: os.stat_result) -> float:
@@ -258,6 +311,8 @@ def _reap_candidates(
     candidates: list[tuple[Path, os.stat_result]],
     *,
     attempt_budget: int,
+    containment_root: Path | None = None,
+    pre_unlink_guard: Callable[[Path], bool] | None = None,
 ) -> dict:
     counts = _empty_reap_counts()
     mutated_directories: set[Path] = set()
@@ -266,6 +321,22 @@ def _reap_candidates(
             counts["deferred_count"] += 1
             continue
         counts["attempted_count"] += 1
+        if containment_root is not None:
+            # Candidates were scanned under fully resolved directories. If any
+            # parent component has since been swapped for a symlink, resolution
+            # no longer reproduces the scan-time parent: treat it as a race and
+            # skip rather than unlink through a changed intermediate path.
+            try:
+                parent_now = path.parent.resolve()
+            except (OSError, RuntimeError):
+                counts["race_skipped_count"] += 1
+                continue
+            if parent_now != path.parent:
+                counts["race_skipped_count"] += 1
+                continue
+        if pre_unlink_guard is not None and not pre_unlink_guard(path):
+            counts["race_skipped_count"] += 1
+            continue
         try:
             current = _stat_nofollow(path)
         except FileNotFoundError:
@@ -307,8 +378,6 @@ def reap_spool_terminal_residue(
     """
     policy = policy or SpoolRetentionPolicy()
     root_path = Path(root)
-    if root_path.is_symlink():
-        raise ValueError("spool root must not be a symlink")
     if now is None:
         now_value = time.time()
     else:
@@ -318,24 +387,67 @@ def reap_spool_terminal_residue(
 
     report = _empty_report(policy, status="ok")
 
-    protected_filenames, state_scan_complete = _protected_capture_filenames(root_path)
-    snapshot_entries, snapshot_scan_ok = _scan_json_files(root_path / "outbox" / "snapshots")
-    acked_entries, acked_scan_ok = _scan_json_files(root_path / "acked")
+    # The spool root itself may legitimately be a relocation symlink (the
+    # production spool lives on a secondary volume this way). Resolve it once
+    # and treat the resolved directory as the containment boundary: deletion
+    # may only ever happen underneath it, never through intermediate symlinks
+    # that escape it.
+    try:
+        resolved_root = root_path.resolve()
+    except (OSError, RuntimeError):
+        report["status"] = "degraded"
+        report["reap_error_count"] = 1
+        report["error_class"] = "root_unresolvable"
+        return report
 
-    acked_candidates, age_count, count_count = _select_acked_candidates(
-        acked_entries, policy=policy, now=now_value
-    )
-    snapshot_candidates, linked_count, young_count = _select_orphan_snapshot_candidates(
-        snapshot_entries,
-        protected_filenames=protected_filenames,
-        state_scan_complete=state_scan_complete,
-        policy=policy,
-        now=now_value,
-    )
+    acked_dir, acked_contained = _contained_resolved_dir(resolved_root, "acked")
+    snapshots_dir, snapshots_contained = _contained_resolved_dir(resolved_root, "outbox", "snapshots")
 
-    snapshot_reap = _reap_candidates(snapshot_candidates, attempt_budget=policy.max_reap_items)
+    protected_filenames, state_scan_complete = _protected_capture_filenames(resolved_root)
+    if snapshots_contained and snapshots_dir is not None:
+        snapshot_entries, snapshot_scan_ok = _scan_json_files(snapshots_dir)
+    else:
+        snapshot_entries, snapshot_scan_ok = [], False
+    if acked_contained and acked_dir is not None:
+        acked_entries, acked_scan_ok = _scan_json_files(acked_dir)
+    else:
+        acked_entries, acked_scan_ok = [], False
+
+    # A scan that is not fully safe suppresses destructive action for that
+    # residue class entirely: partial directory evidence must never select
+    # deletion candidates.
+    if acked_scan_ok:
+        acked_candidates, age_count, count_count = _select_acked_candidates(
+            acked_entries, policy=policy, now=now_value
+        )
+    else:
+        acked_candidates, age_count, count_count = [], 0, 0
+    if snapshot_scan_ok:
+        snapshot_candidates, linked_count, young_count = _select_orphan_snapshot_candidates(
+            snapshot_entries,
+            protected_filenames=protected_filenames,
+            state_scan_complete=state_scan_complete,
+            policy=policy,
+            now=now_value,
+        )
+    else:
+        snapshot_candidates, linked_count, young_count = [], 0, 0
+
+    def snapshot_guard(path: Path) -> bool:
+        return not _state_dirs_contain_filename(resolved_root, path.name)
+
+    snapshot_reap = _reap_candidates(
+        snapshot_candidates,
+        attempt_budget=policy.max_reap_items,
+        containment_root=resolved_root,
+        pre_unlink_guard=snapshot_guard,
+    )
     remaining_budget = max(policy.max_reap_items - snapshot_reap["attempted_count"], 0)
-    acked_reap = _reap_candidates(acked_candidates, attempt_budget=remaining_budget)
+    acked_reap = _reap_candidates(
+        acked_candidates,
+        attempt_budget=remaining_budget,
+        containment_root=resolved_root,
+    )
 
     acked_scan_error = 0 if acked_scan_ok else 1
     snapshot_scan_error = (0 if snapshot_scan_ok else 1) + (0 if state_scan_complete else 1)
@@ -374,6 +486,42 @@ def reap_spool_terminal_residue(
     return report
 
 
+def _pid_alive(pid: int) -> bool:
+    """Conservative liveness probe: any doubt means "alive"."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _lock_metadata_names_live_pid(root: Path) -> bool:
+    """True only on positive evidence: valid lock metadata naming a live pid.
+
+    Drain lease renewal (#76) keeps an active drain's lease fresh, so a lock
+    whose metadata is TTL-expired while its holder pid is still alive most
+    likely belongs to a hung-but-resumable drain. A new drain may legitimately
+    reclaim such a lock, but destructive retention must not: deletion can wait
+    for the next tick, while an active multipart delivery cannot be undone.
+    Unreadable or corrupt metadata returns False and normal acquire semantics
+    (including stale reclaim) decide instead.
+    """
+    try:
+        raw = (root / DRAIN_LOCK_FILENAME).read_bytes()
+    except OSError:
+        return False
+    meta = DrainLock._parse_metadata(raw)
+    if meta is None:
+        return False
+    return _pid_alive(int(meta["pid"]))
+
+
 def reap_spool_terminal_residue_with_lock(
     root: Path | str,
     *,
@@ -385,6 +533,11 @@ def reap_spool_terminal_residue_with_lock(
     policy = policy or SpoolRetentionPolicy()
     try:
         lock = DrainLock(root, ttl_seconds=lock_ttl_seconds)
+        if _lock_metadata_names_live_pid(lock.root):
+            report = _empty_report(policy, status="already_running")
+            report["stale_lock_recovered"] = False
+            report["stale_lock_reason"] = ""
+            return report
         lock_result = lock.acquire()
     except (OSError, ValueError):
         report = _empty_report(policy, status="degraded")
