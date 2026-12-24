@@ -50,8 +50,14 @@ def build_drain_documents(
         estimated = capture_window.get("estimated_transcript_bytes")
         if isinstance(estimated, int) and estimated > max_transcript_bytes:
             raise ValueError("transcript_bytes_exceeded")
+    adapter = adapter_for(str(request["provider"]))
+    capture_key_rowids = None
     with redact_progress_events(progress_callback):
-        redacted_source = adapter_for(str(request["provider"])).read_redacted_transcript(request)
+        identity_reader = getattr(adapter, "read_redacted_transcript_with_identity", None)
+        if callable(identity_reader):
+            redacted_source, capture_key_rowids = identity_reader(request)
+        else:  # pragma: no cover - 모든 registry adapter가 base implementation을 상속한다
+            redacted_source = adapter.read_redacted_transcript(request)
     source_bytes = len(redacted_source.encode("utf-8"))
     if max_transcript_bytes is not None and source_bytes > max_transcript_bytes:
         raise ValueError("transcript_bytes_exceeded")
@@ -92,6 +98,20 @@ def build_drain_documents(
         documents.append(packed)
         if progress_callback is not None:
             progress_callback()
+    if capture_key_rowids and documents:
+        # shipped identity는 snapshot build에 사용된 exact rows에서만 온다.
+        # 첫 document의 metadata에 한 번만 실으면 outbox snapshot이 immutable하게
+        # 운반하고, resume path에서도 같은 값을 복원한다.
+        metadata = dict(documents[0].metadata)
+        metadata["capture_key_rowids"] = [[key, int(rowid)] for key, rowid in capture_key_rowids]
+        first = documents[0]
+        documents[0] = PackedTranscriptDocument(
+            kind=first.kind,
+            title=first.title,
+            body=first.body,
+            metadata=metadata,
+            filename=first.filename,
+        )
     return documents
 
 

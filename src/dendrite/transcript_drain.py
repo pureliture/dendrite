@@ -16,7 +16,6 @@ from time import monotonic
 from .capture_spool import TranscriptCaptureSpool
 from .hermes_cursor import HermesIncrementalCursorStore, default_cursor_db_path
 from .source_adapters.common import source_path as _source_path
-from .source_adapters.hermes import read_hermes_window_key_rowids
 from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
 from .providers.normalize import validate_capture_request
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS, evaluate_stale_spool_warning
@@ -512,7 +511,7 @@ def _drain_transcript_spool_once(
                     progress_callback()
                 last_status = str(enqueue.get("status") or "queued") if isinstance(enqueue, dict) else "queued"
             if next_part == len(documents):
-                if _record_incremental_delivery_if_applicable(capture_spool, request):
+                if _record_incremental_delivery_if_applicable(capture_spool, request, documents):
                     incremental_ledger_failed += 1
                 capture_spool.ack(claimed)
                 queued += 1
@@ -590,12 +589,16 @@ def _drain_transcript_spool_once(
     }
 
 
-def _record_incremental_delivery_if_applicable(capture_spool: TranscriptCaptureSpool, request: dict) -> bool:
+def _record_incremental_delivery_if_applicable(
+    capture_spool: TranscriptCaptureSpool, request: dict, documents: list[PackedTranscriptDocument]
+) -> bool:
     """hermes incremental window의 durable delivery를 cursor ledger에 기록한다. 실패하면 True.
 
-    기록은 spool ack보다 먼저 시도한다. 기록 실패가 delivery를 되돌리지는 않는다.
-    다음 reconcile이 acked 상태의 동일 deterministic request를 만나면 selection
-    digest 동치로 key를 입양하므로 ledger는 결국 수렴한다.
+    기록은 spool ack보다 먼저 시도한다. key는 upload 완료 후 live source를 다시 읽은
+    값이 아니라, snapshot build에 사용된 exact rows에서 계산돼 document metadata에
+    고정(pin)된 값이어야 한다. mutable source에서는 post-upload 재독이 배송된 bytes의
+    identity를 증명하지 못한다. pin이 없는 legacy snapshot은 기록하지 않고 실패로
+    보고한다 — acked-collision 입양 경로가 digest 동치로 수렴시킨다.
     """
     if str(request.get("provider") or "") != "hermes":
         return False
@@ -608,14 +611,22 @@ def _record_incremental_delivery_if_applicable(capture_spool: TranscriptCaptureS
         # identity가 없는 ledger 기록은 scan key와 절대 일치하지 않으므로 쓰지 않는다.
         # acked-collision 입양 경로도 request의 identity로 찾으므로 결국 복구된다.
         return True
+    pinned = None
+    if documents:
+        metadata = documents[0].metadata if isinstance(documents[0].metadata, dict) else {}
+        pinned = metadata.get("capture_key_rowids")
+    if not isinstance(pinned, list) or not pinned:
+        return True
     try:
-        locator = request.get("source_locator") or {}
-        handle = _source_path(locator.get("runtime_handle"))
-        key_rowids = read_hermes_window_key_rowids(handle, str(request.get("session_id") or ""), window)
-        try:
-            generation = int(window.get("storage_generation") or 0)
-        except (TypeError, ValueError):
-            return True
+        key_rowids = [(str(key), int(rowid)) for key, rowid in pinned]
+        generation = int(window.get("storage_generation") or 0)
+        expected_count = int(window.get("row_count") or 0)
+    except (TypeError, ValueError):
+        return True
+    if len(key_rowids) != expected_count:
+        # pin과 window selection이 어긋나면 조용히 잘못된 증거를 쓰는 것보다 실패가 낫다.
+        return True
+    try:
         store = HermesIncrementalCursorStore(default_cursor_db_path(capture_spool.root), create=True)
         try:
             store.record_window_delivery(

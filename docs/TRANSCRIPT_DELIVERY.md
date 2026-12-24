@@ -108,8 +108,16 @@ reconcile은 enqueue 시점에 key를 쓰지 않으므로, ledger에 있는 key�
 durable하게 확인한 row만 가리킨다. ledger 기록이 실패해도 delivery를 되돌리지는 않는다
 (`incremental_ledger_failed_count`로 보고). 다음 reconcile이 acked 상태의 동일
 deterministic window를 만나면 selection digest 동치를 delivery 증명으로 key를 입양해
-ledger가 수렴한다. 기록 시점의 key는 window와 같은 rowid 범위·skip set을 metadata만
-다시 읽어 계산하며, drain이 실제 배송한 본문과 같은 scan-selection을 따른다.
+ledger가 수렴한다.
+
+key는 upload 완료 후 live source를 다시 읽은 값이 **아니라**, snapshot build에 사용된
+exact rows에서 계산돼 첫 document metadata에 고정(pin)된 값이다. mutable source에서
+upload 도중 row가 rewrite되면 post-upload 재독은 배송된 bytes가 아니라 그 시점의 현재
+내용을 보게 되어 미배송 key를 shipped로 잘못 기록한다. pin은 snapshot과 함께 immutable
+하게 이동하고 resume path에서도 복원되므로, ledger는 "무엇이 배송됐는가"를 구성적으로
+증명한다. pin과 window의 row_count가 어긋나거나 pin이 없는 legacy snapshot이면 기록하지
+않고 실패로 보고한다 — 조용한 부정합보다 명시적 실패가 낫고, acked-collision 입양이
+수렴을 돕는다.
 
 ## 로컬 terminal residue retention
 

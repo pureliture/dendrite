@@ -17,7 +17,7 @@ from pathlib import Path
 
 CURSOR_DB_FILENAME = "hermes-incremental-cursor.sqlite3"
 CURSOR_LOCK_FILENAME = "hermes-incremental-cursor.lock"
-CURSOR_USER_VERSION = 3
+CURSOR_USER_VERSION = 4
 
 
 def default_cursor_db_path(spool_root: Path | str) -> Path:
@@ -109,6 +109,10 @@ class HermesIncrementalCursorStore:
                 "migration_action TEXT NOT NULL DEFAULT '', "
                 "store_inode INTEGER NOT NULL DEFAULT 0, "
                 "store_birthtime REAL NOT NULL DEFAULT 0, "
+                "scan_idle_count INTEGER NOT NULL DEFAULT 0, "
+                "scan_skip_remaining INTEGER NOT NULL DEFAULT 0, "
+                "scan_signature TEXT NOT NULL DEFAULT '', "
+                "positional_verify_rowid INTEGER NOT NULL DEFAULT 0, "
                 "updated_at TEXT NOT NULL, "
                 "PRIMARY KEY (profile, session_id_hash))"
             )
@@ -121,6 +125,29 @@ class HermesIncrementalCursorStore:
                 "first_seen_at TEXT NOT NULL, "
                 "generation INTEGER NOT NULL DEFAULT 0, "
                 "PRIMARY KEY (profile, session_id_hash, message_key))"
+            )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS positional_samples ("
+                "profile TEXT NOT NULL, "
+                "session_id_hash TEXT NOT NULL, "
+                "generation INTEGER NOT NULL, "
+                "rowid INTEGER NOT NULL, "
+                "message_key TEXT NOT NULL, "
+                "content_bytes INTEGER NOT NULL DEFAULT 0, "
+                "observed_at TEXT NOT NULL, "
+                "PRIMARY KEY (profile, session_id_hash, generation, rowid))"
+            )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS parked_rows ("
+                "profile TEXT NOT NULL, "
+                "session_id_hash TEXT NOT NULL, "
+                "generation INTEGER NOT NULL, "
+                "rowid INTEGER NOT NULL, "
+                "message_key TEXT NOT NULL, "
+                "estimated_bytes INTEGER NOT NULL, "
+                "error_class TEXT NOT NULL, "
+                "parked_at TEXT NOT NULL, "
+                "PRIMARY KEY (profile, session_id_hash, generation, rowid))"
             )
             self._migrate_sessions_columns()
             self._migrate_shipped_columns()
@@ -136,6 +163,10 @@ class HermesIncrementalCursorStore:
         for name, ddl in (
             ("store_inode", "ALTER TABLE sessions ADD COLUMN store_inode INTEGER NOT NULL DEFAULT 0"),
             ("store_birthtime", "ALTER TABLE sessions ADD COLUMN store_birthtime REAL NOT NULL DEFAULT 0"),
+            ("scan_idle_count", "ALTER TABLE sessions ADD COLUMN scan_idle_count INTEGER NOT NULL DEFAULT 0"),
+            ("scan_skip_remaining", "ALTER TABLE sessions ADD COLUMN scan_skip_remaining INTEGER NOT NULL DEFAULT 0"),
+            ("scan_signature", "ALTER TABLE sessions ADD COLUMN scan_signature TEXT NOT NULL DEFAULT ''"),
+            ("positional_verify_rowid", "ALTER TABLE sessions ADD COLUMN positional_verify_rowid INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 self.conn.execute(ddl)
@@ -153,12 +184,133 @@ class HermesIncrementalCursorStore:
                 "ALTER TABLE shipped_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
             )
 
+    def record_positional_evidence(
+        self,
+        profile: str,
+        session_id_hash: str,
+        rows: list[tuple[int, str, int]],
+        *,
+        generation: int,
+        now: str,
+    ) -> None:
+        """scan이 shipped로 분류한 row의 위치 증거를 기록한다. (rowid, key, content_bytes)
+
+        positional evidence는 delivery ledger와 분리된 개념이다. cursor가 지나가 다시는
+        scan하지 않을 row가 현재 store에서 어떤 모습이었는지에 대한 기억이며, reset 후
+        full scan 한 번이면 surviving row의 새 위치 증거가 새 generation에 다시 세워진다.
+        """
+        if not rows:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO positional_samples "
+                "(profile, session_id_hash, generation, rowid, message_key, content_bytes, observed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile, session_id_hash, generation, rowid) DO UPDATE SET "
+                "message_key = excluded.message_key, content_bytes = excluded.content_bytes, "
+                "observed_at = excluded.observed_at",
+                [
+                    (profile, session_id_hash, int(generation), int(rowid), key, int(content_bytes), now)
+                    for rowid, key, content_bytes in rows
+                ],
+            )
+
+    def positional_samples_page(
+        self,
+        profile: str,
+        session_id_hash: str,
+        *,
+        generation: int,
+        after_rowid: int = 0,
+        limit: int = 32,
+    ) -> list[tuple[int, str, int]]:
+        """verification rotation용으로 rowid 순 (rowid, key, content_bytes)를 페이지로 돌려준다."""
+        rows = self.conn.execute(
+            "SELECT rowid, message_key, content_bytes FROM positional_samples "
+            "WHERE profile = ? AND session_id_hash = ? AND generation = ? AND rowid > ? "
+            "ORDER BY rowid LIMIT ?",
+            (profile, session_id_hash, int(generation), int(after_rowid), int(limit)),
+        ).fetchall()
+        return [(int(row["rowid"]), str(row["message_key"]), int(row["content_bytes"])) for row in rows]
+
+    def drop_positional_generations_before(self, profile: str, session_id_hash: str, *, generation: int) -> None:
+        """reset 확정 시 이전 generation의 위치 증거를 정리한다. 교체된 store의 기억은 무의미하다."""
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM positional_samples "
+                "WHERE profile = ? AND session_id_hash = ? AND generation < ?",
+                (profile, session_id_hash, int(generation)),
+            )
+
+    def park_row(
+        self,
+        profile: str,
+        session_id_hash: str,
+        *,
+        generation: int,
+        rowid: int,
+        message_key: str,
+        estimated_bytes: int,
+        error_class: str,
+        now: str,
+    ) -> None:
+        """cap 초과로 scan에서 제외된 row를 명시적 parked 상태로 기록한다. silent skip이 아니다."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO parked_rows "
+                "(profile, session_id_hash, generation, rowid, message_key, estimated_bytes, error_class, parked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile, session_id_hash, generation, rowid) DO UPDATE SET "
+                "message_key = excluded.message_key, estimated_bytes = excluded.estimated_bytes, "
+                "error_class = excluded.error_class",
+                (profile, session_id_hash, int(generation), int(rowid), message_key, int(estimated_bytes), error_class, now),
+            )
+
+    def parked_rows(self, profile: str, session_id_hash: str, *, generation: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM parked_rows WHERE profile = ? AND session_id_hash = ? AND generation = ? ORDER BY rowid",
+            (profile, session_id_hash, int(generation)),
+        ).fetchall()
+        return [{key: row[key] for key in row.keys()} for row in rows]
+
+    def unpark_row(self, profile: str, session_id_hash: str, *, generation: int, rowid: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM parked_rows "
+                "WHERE profile = ? AND session_id_hash = ? AND generation = ? AND rowid = ?",
+                (profile, session_id_hash, int(generation), int(rowid)),
+            )
+
+    def parked_count(self, profile: str, session_id_hash: str, *, generation: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS count FROM parked_rows "
+            "WHERE profile = ? AND session_id_hash = ? AND generation = ?",
+            (profile, session_id_hash, int(generation)),
+        ).fetchone()
+        return int(row["count"] or 0)
+
+    def drop_parked_generations_before(self, profile: str, session_id_hash: str, *, generation: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM parked_rows WHERE profile = ? AND session_id_hash = ? AND generation < ?",
+                (profile, session_id_hash, int(generation)),
+            )
+
+    def shipped_stats(self, profile: str, session_id_hash: str) -> tuple[int, int]:
+        """scan backoff signature용 (key count, max first_rowid)."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS count, COALESCE(MAX(first_rowid), 0) AS max_rowid "
+            "FROM shipped_messages WHERE profile = ? AND session_id_hash = ?",
+            (profile, session_id_hash),
+        ).fetchone()
+        return int(row["count"] or 0), int(row["max_rowid"] or 0)
+
     def _validate_existing_schema(self) -> None:
         tables = {
             str(row["name"])
             for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        if not {"sessions", "shipped_messages"}.issubset(tables):
+        if not {"sessions", "shipped_messages", "positional_samples", "parked_rows"}.issubset(tables):
             raise ValueError("cursor_state_unreadable")
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if int(version or 0) > CURSOR_USER_VERSION:
@@ -179,31 +331,6 @@ class HermesIncrementalCursorStore:
             (profile, session_id_hash),
         ).fetchall()
         return {str(row["message_key"]) for row in rows}
-
-    def shipped_key_samples(
-        self,
-        profile: str,
-        session_id_hash: str,
-        *,
-        generation: int,
-        limit: int = 8,
-    ) -> list[tuple[int, str]]:
-        """spot-check용으로 rowid 범위에 고르게 퍼진 (first_rowid, key) sample을 고른다.
-
-        현재 generation의 key만 본다. 이전 generation key는 content dedupe memory로는
-        유효하지만, 그 rowid 위치 기대는 이미 교체된 store에 대한 것이라 mismatch가
-        나는 것이 정상이다. 그것까지 sample에 섞으면 reset이 매 run 반복된다.
-        """
-        rows = self.conn.execute(
-            "SELECT first_rowid, message_key FROM shipped_messages "
-            "WHERE profile = ? AND session_id_hash = ? AND generation = ? ORDER BY first_rowid",
-            (profile, session_id_hash, int(generation)),
-        ).fetchall()
-        pairs = [(int(row["first_rowid"]), str(row["message_key"])) for row in rows]
-        if len(pairs) <= limit:
-            return pairs
-        step = len(pairs) / limit
-        return [pairs[int(index * step)] for index in range(limit)]
 
     def record_window_delivery(
         self,
@@ -277,6 +404,10 @@ class HermesIncrementalCursorStore:
         now: str,
         store_inode: int = 0,
         store_birthtime: float = 0.0,
+        scan_idle_count: int = 0,
+        scan_skip_remaining: int = 0,
+        scan_signature: str = "",
+        positional_verify_rowid: int | None = None,
     ) -> None:
         with self.conn:
             self._upsert_cursor(
@@ -288,6 +419,10 @@ class HermesIncrementalCursorStore:
                 now=now,
                 store_inode=store_inode,
                 store_birthtime=store_birthtime,
+                scan_idle_count=scan_idle_count,
+                scan_skip_remaining=scan_skip_remaining,
+                scan_signature=scan_signature,
+                positional_verify_rowid=positional_verify_rowid,
             )
 
     def _upsert_cursor(
@@ -301,12 +436,17 @@ class HermesIncrementalCursorStore:
         now: str,
         store_inode: int,
         store_birthtime: float,
+        scan_idle_count: int = 0,
+        scan_skip_remaining: int = 0,
+        scan_signature: str = "",
+        positional_verify_rowid: int | None = None,
     ) -> None:
         self.conn.execute(
             "INSERT INTO sessions "
             "(profile, session_id_hash, cursor_rowid, storage_generation, migration_action, "
-            "store_inode, store_birthtime, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "store_inode, store_birthtime, scan_idle_count, scan_skip_remaining, scan_signature, "
+            "positional_verify_rowid, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(profile, session_id_hash) DO UPDATE SET "
             "cursor_rowid = CASE "
             "WHEN sessions.storage_generation = excluded.storage_generation "
@@ -320,6 +460,11 @@ class HermesIncrementalCursorStore:
             "ELSE sessions.store_inode END, "
             "store_birthtime = CASE WHEN excluded.store_birthtime != 0 THEN excluded.store_birthtime "
             "ELSE sessions.store_birthtime END, "
+            "scan_idle_count = excluded.scan_idle_count, "
+            "scan_skip_remaining = excluded.scan_skip_remaining, "
+            "scan_signature = CASE WHEN excluded.scan_signature != '' THEN excluded.scan_signature "
+            "ELSE sessions.scan_signature END, "
+            "positional_verify_rowid = excluded.positional_verify_rowid, "
             "updated_at = excluded.updated_at",
             (
                 profile,
@@ -329,6 +474,10 @@ class HermesIncrementalCursorStore:
                 migration_action,
                 int(store_inode),
                 float(store_birthtime),
+                int(scan_idle_count),
+                int(scan_skip_remaining),
+                scan_signature,
+                int(positional_verify_rowid or 0),
                 now,
             ),
         )

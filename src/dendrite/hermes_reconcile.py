@@ -47,7 +47,6 @@ DEFAULT_MAX_CAPTURES = 25
 DEFAULT_MAX_RANGE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
-SPOT_CHECK_SAMPLE_COUNT = 8
 _METADATA_BATCH_ROWS = 500
 
 
@@ -81,6 +80,8 @@ class SegmentPlanResult:
     duplicate_rows: int
     inflight_rows: int
     oversized_rows: int
+    oversized_row_details: list[tuple[int, str, int]]
+    positional_rows: list[tuple[int, str, int]]
     highest_scanned_rowid: int
     advanced_cursor_rowid: int
 
@@ -162,6 +163,9 @@ def reconcile_hermes_sessions(
         "oversized_rows_skipped": 0,
         "acked_delivery_adopted_count": 0,
         "quarantine_collision_count": 0,
+        "parked_rows_count": 0,
+        "unparked_rows_count": 0,
+        "scan_backoff_skipped_count": 0,
         "pending_backlog_bytes": int(backlog["pending_backlog_bytes"]),
         "pending_backlog_disk_bytes": int(backlog["pending_backlog_disk_bytes"]),
         "pending_backlog_estimated_bytes": int(backlog["pending_backlog_estimated_bytes"]),
@@ -238,6 +242,9 @@ def reconcile_hermes_sessions(
                         "oversized_rows_skipped",
                         "acked_delivery_adopted_count",
                         "quarantine_collision_count",
+                        "parked_rows_count",
+                        "unparked_rows_count",
+                        "scan_backoff_skipped_count",
                     ):
                         report[key] += int(outcome.get(key) or 0)
                     if outcome.get("circuit_open"):
@@ -257,6 +264,195 @@ def reconcile_hermes_sessions(
         report["status"] = "degraded"
     report["finished_at"] = utc_now_iso()
     return report
+
+
+def _scan_signature(
+    scan: "HermesSessionScan",
+    *,
+    generation: int,
+    key_count: int,
+    max_shipped_rowid: int,
+    session_inflight: list[tuple[int, int]],
+    max_range_bytes: int,
+    max_transcript_bytes: int | None,
+) -> str:
+    inflight_digest = hashlib.sha256(
+        ";".join(f"{start}-{end}" for start, end in sorted(session_inflight)).encode("utf-8")
+    ).hexdigest()[:16]
+    raw = (
+        f"{generation}:{scan.max_rowid}:{key_count}:{max_shipped_rowid}:"
+        f"{inflight_digest}:{int(max_range_bytes)}:{int(max_transcript_bytes or 0)}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _enqueue_segment_capture(
+    scan: "HermesSessionScan",
+    segment: CaptureSegmentPlan,
+    *,
+    generation: int,
+    spool: TranscriptCaptureSpool | None,
+    spool_root: Path,
+    cursor_store: HermesIncrementalCursorStore,
+    pending_budget: PendingCaptureBudget,
+    dry_run: bool,
+    now_iso: str,
+    outcome: dict,
+) -> None:
+    """하나의 segment를 window로 만들어 enqueue한다. tombstone 재시도와 공유하는 경로."""
+    if not pending_budget.try_reserve(segment.estimated_transcript_bytes):
+        outcome["circuit_open"] = True
+        return
+    window = build_hermes_capture_window(
+        storage_generation=generation,
+        rowid_start=segment.start_rowid,
+        rowid_end=segment.end_rowid,
+        skip_rowids=segment.skip_rowids,
+        row_count=segment.row_count,
+        estimated_transcript_bytes=segment.estimated_transcript_bytes,
+        selection_digest=selection_digest_for_keys(segment.message_keys),
+    )
+    payload = _capture_payload_for_scan(scan, window, now_iso=now_iso)
+    try:
+        request = normalize_provider_capture_request(
+            "hermes",
+            payload,
+            project="",
+            session_project_state_path=default_hermes_session_project_state_path(spool_root),
+        )
+    except (OSError, ValueError):
+        outcome["error_class"] = outcome["error_class"] or "capture_normalize_failed"
+        return
+    outcome["capture_bytes_estimated"] += int(segment.estimated_transcript_bytes)
+    if dry_run:
+        outcome["captures_would_enqueue"] += 1
+        return
+    if spool is None:  # pragma: no cover - non-dry-run은 항상 spool을 만든다
+        outcome["error_class"] = outcome["error_class"] or "delivery_state_unavailable"
+        return
+    try:
+        enqueue_path = spool.enqueue(request)
+    except (OSError, ValueError):
+        outcome["error_class"] = outcome["error_class"] or "delivery_state_unavailable"
+        return
+    location = enqueue_path.parent.name
+    if location == "quarantine":
+        # 동일 deterministic request가 quarantine에 있다는 것은 이 window가
+        # terminal failure로 dead-letter됐다는 뜻이다. cursor가 앞으로 가지 않으므로
+        # row는 사라지지 않지만, 같은 shape의 재시도는 계속 충돌한다. 나머지
+        # segment는 계속 진행해 poison row 뒤의 새 row는 capture를 멈추지 않는다.
+        outcome["quarantine_collision_count"] += 1
+        outcome["error_class"] = outcome["error_class"] or "capture_preexisting_quarantine"
+        return
+    if location == "acked":
+        # 동일 request id = 동일 selection digest = 동일 key selection이다.
+        # digest 동치는 scan1과 scan2 사이 mutation이 없었다는 뜻이므로 scan-time key가
+        # pinned delivery key와 같다. drain crash 등으로 ledger 기록이 유실됐어도
+        # acked라는 delivery 증명이 있으므로 key를 여기서 입양해 scan이 수렴한다.
+        cursor_store.record_window_delivery(
+            scan.profile,
+            scan.session_id_hash,
+            list(zip(segment.message_keys, segment.message_rowids, strict=True)),
+            generation=generation,
+            now=now_iso,
+        )
+        outcome["acked_delivery_adopted_count"] += 1
+        return
+    outcome["captures_enqueued"] += 1
+
+
+def _evaluate_parked_rows(
+    scan: "HermesSessionScan",
+    *,
+    cursor_store: HermesIncrementalCursorStore,
+    generation: int,
+    shipped_keys: set[str],
+    session_inflight: list[tuple[int, int]],
+    max_transcript_bytes: int | None,
+    remaining_captures: int,
+    spool: TranscriptCaptureSpool | None,
+    spool_root: Path,
+    pending_budget: PendingCaptureBudget,
+    dry_run: bool,
+    now_iso: str,
+    outcome: dict,
+) -> None:
+    """parked(tombstone) row의 lifecycle을 관리한다.
+
+    oversized row는 명시적 parked 상태로 cursor가 지나간다. 매 run 재평가해 cap이
+    올라가면 targeted window로 capture를 재개하고, row가 사라지거나 content가 다른
+    경로로 delivered됐으면 tombstone을 거둔다. 이것은 silent skip이 아니라 운영
+    가시성이 있는 명시적 제외다.
+    """
+    parked = cursor_store.parked_rows(scan.profile, scan.session_id_hash, generation=generation)
+    if not parked:
+        return
+    try:
+        conn = readonly_wal_connection(scan.store_path)
+    except ValueError:
+        return
+    try:
+        conn.row_factory = sqlite3.Row
+        for entry in parked:
+            rowid = int(entry["rowid"])
+            key = str(entry["message_key"])
+            if key in shipped_keys:
+                # 같은 content가 다른 rowid/경로로 delivered됐다. tombstone은 거둔다.
+                if not dry_run:
+                    cursor_store.unpark_row(scan.profile, scan.session_id_hash, generation=generation, rowid=rowid)
+                outcome["unparked_rows_count"] += 1
+                continue
+            try:
+                identity = read_message_identity_at_rowid(conn, scan.session_id, rowid)
+            except (OSError, sqlite3.Error, ValueError):
+                continue
+            if identity is None:
+                # row 자체가 사라졌다. capture 대상이 아니므로 tombstone을 거둔다.
+                if not dry_run:
+                    cursor_store.unpark_row(scan.profile, scan.session_id_hash, generation=generation, rowid=rowid)
+                outcome["unparked_rows_count"] += 1
+                continue
+            current_key, content_bytes = identity
+            estimated = max(1, content_bytes + 128)
+            if max_transcript_bytes is not None and estimated > int(max_transcript_bytes):
+                continue
+            if remaining_captures <= 0:
+                continue
+            if any(start <= rowid <= end for start, end in session_inflight):
+                continue
+            # cap 상향(또는 row rewrite)으로 이제 통과 가능하다. 현재 metadata로
+            # single-row targeted window를 만든다. delivery가 끝나 key가 ledger에
+            # 들어올 때까지 tombstone은 유지한다.
+            segment = CaptureSegmentPlan(
+                start_rowid=rowid,
+                end_rowid=rowid,
+                row_count=1,
+                estimated_transcript_bytes=estimated,
+                skip_rowids=[],
+                message_keys=[current_key],
+                message_rowids=[rowid],
+            )
+            before = int(outcome["captures_enqueued"]) + int(outcome["captures_would_enqueue"])
+            _enqueue_segment_capture(
+                scan,
+                segment,
+                generation=generation,
+                spool=spool,
+                spool_root=spool_root,
+                cursor_store=cursor_store,
+                pending_budget=pending_budget,
+                dry_run=dry_run,
+                now_iso=now_iso,
+                outcome=outcome,
+            )
+            after = int(outcome["captures_enqueued"]) + int(outcome["captures_would_enqueue"])
+            if after > before:
+                remaining_captures -= 1
+    finally:
+        conn.close()
+    outcome["parked_rows_count"] += cursor_store.parked_count(
+        scan.profile, scan.session_id_hash, generation=generation
+    )
 
 
 def _reconcile_session(
@@ -288,6 +484,9 @@ def _reconcile_session(
         "oversized_rows_skipped": 0,
         "acked_delivery_adopted_count": 0,
         "quarantine_collision_count": 0,
+        "parked_rows_count": 0,
+        "unparked_rows_count": 0,
+        "scan_backoff_skipped_count": 0,
         "circuit_open": False,
         "error_class": "",
     }
@@ -298,6 +497,9 @@ def _reconcile_session(
     generation = int(state.get("storage_generation") or 1) if state else 1
     cursor_rowid = int(state.get("cursor_rowid") or 0) if state else 0
     migration_action = str(state.get("migration_action") or "") if state else ""
+    scan_idle_count = int(state.get("scan_idle_count") or 0) if state else 0
+    scan_skip_remaining = int(state.get("scan_skip_remaining") or 0) if state else 0
+    verify_rowid = int(state.get("positional_verify_rowid") or 0) if state else 0
     try:
         store_inode, store_birthtime = store_file_identity(scan.store_path)
     except OSError:
@@ -315,16 +517,38 @@ def _reconcile_session(
             store_inode=store_inode,
             store_birthtime=store_birthtime,
         )
+    # positional evidence rotation은 scan 상세 여부와 무관하게 매 run 돌린다.
+    # 32건 point read는 store 크기와 무관하게 bounded다.
+    if state and not reset_reason:
+        positional_reason, verify_rowid, _checked = verify_positional_evidence(
+            scan,
+            state,
+            cursor_store=cursor_store,
+            generation=generation,
+            verify_after_rowid=verify_rowid,
+        )
+        if positional_reason:
+            reset_reason = positional_reason
     if reset_reason:
         # AUTOINCREMENT rowid는 같은 store generation 안에서 후퇴하지 않는다.
-        # 후퇴·file 교체·boundary key 불일치는 export/import·repair·교체를 뜻하므로
-        # cursor만 새 generation으로 되돌린다. content-derived stable key(display/uid)는
+        # 후퇴·file 교체·positional 증거 불일치는 export/import·repair·교체·rewrite를
+        # 뜻하므로 cursor만 새 generation으로 되돌린다. content-derived stable key는
         # generation을 넘어 유지하고, physical rowid fallback은 폐기한다.
         generation += 1
         generation_reset = True
         cursor_rowid = 0
         migration_action = f"generation_reset:{reset_reason}"
         outcome["generation_reset_count"] += 1
+        scan_idle_count = 0
+        scan_skip_remaining = 0
+        verify_rowid = 0
+        if not dry_run:
+            cursor_store.drop_positional_generations_before(
+                scan.profile, scan.session_id_hash, generation=generation
+            )
+            cursor_store.drop_parked_generations_before(
+                scan.profile, scan.session_id_hash, generation=generation
+            )
 
     if state is None:
         if adopt_current:
@@ -342,10 +566,6 @@ def _reconcile_session(
         outcome["migration_backfill_count"] += 1
         migration_action = "backfill_migration"
 
-    if scan.max_rowid <= cursor_rowid:
-        return outcome
-    outcome["sessions_due"] = 1
-
     existing_keys = cursor_store.shipped_keys(scan.profile, scan.session_id_hash)
     if generation_reset:
         existing_keys = {key for key in existing_keys if key.startswith(stable_key_prefixes())}
@@ -354,31 +574,94 @@ def _reconcile_session(
         for start, end, window_generation in inflight_coverage.get((scan.profile, scan.session_id_hash), [])
         if int(window_generation) == generation
     ]
-    try:
-        with closing(readonly_wal_connection(scan.store_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            plan = plan_capture_segments(
-                conn,
-                scan.session_id,
-                after_rowid=cursor_rowid,
-                shipped_keys=existing_keys,
-                inflight_intervals=session_inflight,
-                max_range_bytes=max_range_bytes,
-                max_segments=max_captures,
-                max_rowid=scan.max_rowid,
-                max_transcript_bytes=max_transcript_bytes,
+    key_count, max_shipped_rowid = cursor_store.shipped_stats(scan.profile, scan.session_id_hash)
+    signature = _scan_signature(
+        scan,
+        generation=generation,
+        key_count=key_count,
+        max_shipped_rowid=max_shipped_rowid,
+        session_inflight=session_inflight,
+        max_range_bytes=max_range_bytes,
+        max_transcript_bytes=max_transcript_bytes,
+    )
+
+    # scan backoff: 입력이 정적이면 상세 metadata scan을 geometric하게 드물게 돌린다.
+    # drain 장기 중단으로 hole이 생겨도 매 run hole부터 tail을 재scan하지 않는다.
+    # 새 row(max_rowid), delivery(key 통계), in-flight 변화, cap 변경은 모두 signature를
+    # 바꾸므로 즉시 scan이 재개된다. reset 직후에는 항상 scan한다.
+    stored_signature = str(state.get("scan_signature") or "") if state else ""
+    scan_skipped = False
+    plan = None
+    if (
+        state
+        and not generation_reset
+        and scan_skip_remaining > 0
+        and stored_signature
+        and stored_signature == signature
+    ):
+        scan_skipped = True
+        scan_skip_remaining -= 1
+        outcome["scan_backoff_skipped_count"] = 1
+    elif scan.max_rowid > cursor_rowid:
+        outcome["sessions_due"] = 1
+        try:
+            with closing(readonly_wal_connection(scan.store_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                plan = plan_capture_segments(
+                    conn,
+                    scan.session_id,
+                    after_rowid=cursor_rowid,
+                    shipped_keys=existing_keys,
+                    inflight_intervals=session_inflight,
+                    max_range_bytes=max_range_bytes,
+                    max_segments=max_captures,
+                    max_rowid=scan.max_rowid,
+                    max_transcript_bytes=max_transcript_bytes,
+                )
+        except (OSError, sqlite3.Error, ValueError):
+            outcome["error_class"] = "source_unreadable"
+            return outcome
+
+        outcome["rows_scanned"] = plan.rows_scanned
+        outcome["duplicate_rows_skipped"] = plan.duplicate_rows
+        outcome["inflight_rows_skipped"] = plan.inflight_rows
+        outcome["oversized_rows_skipped"] = plan.oversized_rows
+        if plan.oversized_rows:
+            outcome["error_class"] = outcome["error_class"] or "transcript_bytes_exceeded"
+        if plan.rows_scanned > 0 and not plan.segments and plan.advanced_cursor_rowid <= cursor_rowid:
+            # 진전이 없는 정적 scan이었다. geometric backoff로 다음 상세 scan을 늦춘다.
+            scan_idle_count += 1
+            scan_skip_remaining = min(2 ** scan_idle_count, 16) - 1
+        else:
+            scan_idle_count = 0
+            scan_skip_remaining = 0
+    elif scan.max_rowid <= cursor_rowid:
+        # settled 상태다. 상세 scan 비용이 아예 없으므로 backoff 카운터만 정리한다.
+        scan_idle_count = 0
+        scan_skip_remaining = 0
+
+    if not dry_run and plan is not None:
+        if plan.positional_rows:
+            cursor_store.record_positional_evidence(
+                scan.profile,
+                scan.session_id_hash,
+                plan.positional_rows,
+                generation=generation,
+                now=now_iso,
             )
-    except (OSError, sqlite3.Error, ValueError):
-        outcome["error_class"] = "source_unreadable"
-        return outcome
+        for rowid, key, cost in plan.oversized_row_details:
+            cursor_store.park_row(
+                scan.profile,
+                scan.session_id_hash,
+                generation=generation,
+                rowid=rowid,
+                message_key=key,
+                estimated_bytes=cost,
+                error_class="transcript_bytes_exceeded",
+                now=now_iso,
+            )
 
-    outcome["rows_scanned"] = plan.rows_scanned
-    outcome["duplicate_rows_skipped"] = plan.duplicate_rows
-    outcome["inflight_rows_skipped"] = plan.inflight_rows
-    outcome["oversized_rows_skipped"] = plan.oversized_rows
-    if plan.oversized_rows:
-        outcome["error_class"] = outcome["error_class"] or "transcript_bytes_exceeded"
-
+    advanced_cursor = plan.advanced_cursor_rowid if plan is not None else cursor_rowid
     if not dry_run:
         # session row는 scan 때마다 갱신한다. cursor는 generation 안에서 MAX upsert로만
         # 움직여 후퇴하지 않고, file identity/generation은 delivery와 무관하게 최신을
@@ -386,75 +669,62 @@ def _reconcile_session(
         cursor_store.mark_cursor(
             scan.profile,
             scan.session_id_hash,
-            cursor_rowid=plan.advanced_cursor_rowid,
+            cursor_rowid=advanced_cursor,
             generation=generation,
             migration_action=migration_action,
             now=now_iso,
             store_inode=store_inode,
             store_birthtime=store_birthtime,
+            scan_idle_count=scan_idle_count,
+            scan_skip_remaining=scan_skip_remaining,
+            scan_signature=signature,
+            positional_verify_rowid=verify_rowid,
         )
-    if max_captures <= 0 and plan.segments:
-        return outcome
 
-    for segment in plan.segments:
-        if not pending_budget.try_reserve(segment.estimated_transcript_bytes):
-            outcome["circuit_open"] = True
-            break
-        window = build_hermes_capture_window(
-            storage_generation=generation,
-            rowid_start=segment.start_rowid,
-            rowid_end=segment.end_rowid,
-            skip_rowids=segment.skip_rowids,
-            row_count=segment.row_count,
-            estimated_transcript_bytes=segment.estimated_transcript_bytes,
-            selection_digest=selection_digest_for_keys(segment.message_keys),
-        )
-        payload = _capture_payload_for_scan(scan, window, now_iso=now_iso)
-        try:
-            request = normalize_provider_capture_request(
-                "hermes",
-                payload,
-                project="",
-                session_project_state_path=default_hermes_session_project_state_path(spool_root),
-            )
-        except (OSError, ValueError):
-            outcome["error_class"] = "capture_normalize_failed"
-            break
-        outcome["capture_bytes_estimated"] += int(segment.estimated_transcript_bytes)
-        if dry_run:
-            outcome["captures_would_enqueue"] += 1
-            continue
-        if spool is None:  # pragma: no cover - non-dry-run은 항상 spool을 만든다
-            outcome["error_class"] = "delivery_state_unavailable"
-            break
-        try:
-            enqueue_path = spool.enqueue(request)
-        except (OSError, ValueError):
-            outcome["error_class"] = "delivery_state_unavailable"
-            break
-        location = enqueue_path.parent.name
-        if location == "quarantine":
-            # 동일 deterministic request가 quarantine에 있다는 것은 이 window가
-            # terminal failure로 dead-letter됐다는 뜻이다. cursor가 앞으로 가지 않으므로
-            # row는 사라지지 않지만, 같은 shape의 재시도는 계속 충돌한다. 나머지
-            # segment는 계속 진행해 poison row 뒤의 새 row는 capture를 멈추지 않는다.
-            outcome["quarantine_collision_count"] += 1
-            outcome["error_class"] = outcome["error_class"] or "capture_preexisting_quarantine"
-            continue
-        if location == "acked":
-            # 동일 request id = 동일 selection digest = 동일 key selection이다.
-            # drain crash 등으로 ledger 기록이 유실됐어도 acked라는 delivery 증명이
-            # 있으므로 key를 여기서 입양해 scan이 수렴한다.
-            cursor_store.record_window_delivery(
-                scan.profile,
-                scan.session_id_hash,
-                list(zip(segment.message_keys, segment.message_rowids, strict=True)),
+    captures_used = 0
+    if plan is not None:
+        for segment in plan.segments:
+            if captures_used >= max_captures:
+                break
+            before = int(outcome["captures_enqueued"]) + int(outcome["captures_would_enqueue"])
+            _enqueue_segment_capture(
+                scan,
+                segment,
                 generation=generation,
-                now=now_iso,
+                spool=spool,
+                spool_root=spool_root,
+                cursor_store=cursor_store,
+                pending_budget=pending_budget,
+                dry_run=dry_run,
+                now_iso=now_iso,
+                outcome=outcome,
             )
-            outcome["acked_delivery_adopted_count"] += 1
-            continue
-        outcome["captures_enqueued"] += 1
+            after = int(outcome["captures_enqueued"]) + int(outcome["captures_would_enqueue"])
+            if after > before:
+                captures_used += 1
+            if outcome.get("circuit_open") or outcome.get("error_class") in {
+                "capture_normalize_failed",
+                "delivery_state_unavailable",
+            }:
+                break
+
+    # tombstone 재평가는 상세 scan과 무관하게 매 run 실행한다. point query만 쓴다.
+    if True:
+        _evaluate_parked_rows(
+            scan,
+            cursor_store=cursor_store,
+            generation=generation,
+            shipped_keys=existing_keys,
+            session_inflight=session_inflight,
+            max_transcript_bytes=max_transcript_bytes,
+            remaining_captures=max(0, max_captures - captures_used),
+            spool=spool,
+            spool_root=spool_root,
+            pending_budget=pending_budget,
+            dry_run=dry_run,
+            now_iso=now_iso,
+            outcome=outcome,
+        )
     return outcome
 
 
@@ -521,10 +791,10 @@ def detect_store_generation_reset(
 ) -> str:
     """generation reset 사유를 돌려준다. 없으면 빈 문자열.
 
-    `MAX(rowid)` 후퇴 하나에만 의존하면 restore 후 append로 max가 회복되거나
-    낮은 rowid만 복원되는 repair 경로를 놓친다. 그래서 file identity 교체와
-    boundary key spot-check을 함께 본다. stable key가 content-derived라는 점 때문에
-    false positive은 rescan 비용만 내고, false negative만이 실제 collision 위험이다.
+    file identity 교체와 `MAX(rowid)` 후퇴는 여기서 본다. positional evidence
+    rotation 검증은 verify_positional_evidence가 담당하고, 호출부에서 둘을 합친다.
+    stable key가 content-derived라는 점 때문에 false positive은 rescan 비용만 내고,
+    false negative만이 실제 collision 위험이다.
     """
     stored_inode = int(state.get("store_inode") or 0)
     stored_birthtime = float(state.get("store_birthtime") or 0.0)
@@ -534,46 +804,79 @@ def detect_store_generation_reset(
         return "store_file_replaced"
     if scan.max_rowid < cursor_rowid:
         return "rowid_regression"
-    samples = cursor_store.shipped_key_samples(
-        scan.profile,
-        scan.session_id_hash,
-        generation=int(state.get("storage_generation") or 1),
-        limit=SPOT_CHECK_SAMPLE_COUNT,
-    )
-    if not samples:
-        return ""
-    try:
-        with closing(readonly_wal_connection(scan.store_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            checked = mismatched = 0
-            for rowid, expected_key in samples:
-                key = read_message_key_at_rowid(conn, scan.session_id, rowid)
-                checked += 1
-                if key != expected_key:
-                    mismatched += 1
-    except (OSError, sqlite3.Error, ValueError):
-        return ""
-    # in-place rewrite는 active row의 display_identity를 바꿀 수 있으므로 한두 개의
-    # 불일치는 rewrite noise일 수 있다. 과반수 불일치나 row 소실만 rebuild로 본다.
-    if checked and mismatched > checked // 2:
-        return "boundary_key_mismatch"
     return ""
 
 
-def read_message_key_at_rowid(conn: sqlite3.Connection, session_id: str, rowid: int) -> str | None:
+def read_message_identity_at_rowid(conn: sqlite3.Connection, session_id: str, rowid: int) -> tuple[str, int] | None:
+    """한 rowid의 (logical key, content byte length)를 읽는다. row가 없으면 None.
+
+    physical rowid fallback key는 content 검출력이 없으므로 length가 유일한 신호다.
+    length 보존 in-place rewrite는 local metadata만으로 검출할 수 없고, 그 영역은
+    bounded detection residual risk로 문서화한다.
+    """
     columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(messages)")}
     if "session_id" not in columns:
         raise ValueError("source_unreadable")
     uid_sql = "message_uid" if "message_uid" in columns else "NULL"
     display_sql = "display_identity" if "display_identity" in columns else "NULL"
+    length_sql = "length(CAST(coalesce(content, '') AS BLOB))" if "content" in columns else "0"
     row = conn.execute(
-        f"SELECT rowid AS rowid, {uid_sql} AS message_uid, {display_sql} AS display_identity "
+        f"SELECT rowid AS rowid, {uid_sql} AS message_uid, {display_sql} AS display_identity, "
+        f"{length_sql} AS content_bytes "
         "FROM messages WHERE session_id = ? AND rowid = ?",
         (session_id, int(rowid)),
     ).fetchone()
     if row is None:
         return None
-    return logical_message_key(row)
+    return logical_message_key(row), int(row["content_bytes"] or 0)
+
+
+def verify_positional_evidence(
+    scan: "HermesSessionScan",
+    state: dict,
+    *,
+    cursor_store: HermesIncrementalCursorStore,
+    generation: int,
+    verify_after_rowid: int,
+    batch_size: int = 32,
+) -> tuple[str, int, int]:
+    """positional evidence를 rotation으로 검증한다. (reset 사유, 다음 rotation rowid, 검증 수).
+
+    evidence는 scan이 shipped/parked로 분류한 row의 위치 기억으로, delivery ledger와
+    분리되어 reset 후에도 full scan 한 번이면 다시 세워진다. mismatch 판정은
+    any-mismatch다: in-place rewrite noise와 partial repair를 local key만으로 구분할
+    수 없고, false positive는 dedupe가 흡수하는 bounded 비용인 반면 false negative는
+    영구 loss이므로 편향은 loss 방지 쪽에 둔다.
+    """
+    samples = cursor_store.positional_samples_page(
+        scan.profile,
+        scan.session_id_hash,
+        generation=generation,
+        after_rowid=verify_after_rowid,
+        limit=batch_size,
+    )
+    if not samples:
+        # rotation 끝에 도달했다. 다음 run은 처음부터 다시 검증한다.
+        return "", 0, 0
+    next_rowid = int(samples[-1][0])
+    checked = 0
+    try:
+        with closing(readonly_wal_connection(scan.store_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            for rowid, expected_key, expected_bytes in samples:
+                identity = read_message_identity_at_rowid(conn, scan.session_id, rowid)
+                checked += 1
+                if identity is None:
+                    return "positional_row_missing", next_rowid, checked
+                key, content_bytes = identity
+                if key != expected_key:
+                    return "positional_key_mismatch", next_rowid, checked
+                if expected_key.startswith("rowid:") and content_bytes != expected_bytes:
+                    # physical fallback은 key가 위치만 말하므로 length가 유일한 content 신호다.
+                    return "positional_key_mismatch", next_rowid, checked
+    except (OSError, sqlite3.Error, ValueError):
+        return "", next_rowid, checked
+    return "", next_rowid, checked
 
 
 def scan_inflight_capture_windows(spool_root: Path | str) -> dict[tuple[str, str], list[tuple[int, int, int]]]:
@@ -804,6 +1107,8 @@ def plan_capture_segments(
     segments: list[CaptureSegmentPlan] = []
     current: CaptureSegmentPlan | None = None
     rows_scanned = duplicate_rows = inflight_rows = oversized_rows = 0
+    oversized_row_details: list[tuple[int, str, int]] = []
+    positional_rows: list[tuple[int, str, int]] = []
     highest = int(after_rowid)
     cursor_advance = int(after_rowid)
     blocked = False
@@ -821,12 +1126,25 @@ def plan_capture_segments(
             highest = rowid
             rows_scanned += 1
             key = logical_message_key(row)
+            cost = max(1, int(row["estimated_bytes"] or 0))
+            is_oversized = max_transcript_bytes is not None and cost > int(max_transcript_bytes)
             if not blocked:
                 if key in shipped_keys:
                     # drain이 durable delivery를 기록한 row만 cursor를 넘긴다.
+                    # 이 row는 cursor가 지나가면 다시 scan하지 않으므로, 현재 위치와
+                    # content의 positional evidence를 여기서 확립한다. delivery와 분리된
+                    # 이 기억이 reset 후 repair/replace 검출의 기반이다.
                     cursor_advance = rowid
+                    positional_rows.append((rowid, key, cost))
                     continue
-                blocked = True
+                if is_oversized:
+                    # cap을 영구히 통과할 수 없는 row는 명시적 parked(tombstone)로 기록되고
+                    # cursor는 그 지점을 지나간다. silent skip이 아니다. reconcile이 매 run
+                    # cap 상향/row 소실/대체 delivery를 재평가해 tombstone lifecycle을 관리한다.
+                    cursor_advance = rowid
+                    positional_rows.append((rowid, key, cost))
+                else:
+                    blocked = True
             if key in seen_keys:
                 duplicate_rows += 1
                 if current is not None:
@@ -849,12 +1167,10 @@ def plan_capture_segments(
                 seen_keys.add(key)
                 continue
             seen_keys.add(key)
-            cost = max(1, int(row["estimated_bytes"] or 0))
-            if max_transcript_bytes is not None and cost > int(max_transcript_bytes):
+            if is_oversized:
                 oversized_rows += 1
-                # oversized row가 뒤 window 범위 안에 섞이면 drain이 본문을 읽어 버리므로
-                # 열린 segment가 있으면 skip으로 기록해 읽기에서 제외한다. cursor는 shipped가
-                # 아니므로 이 row를 넘지 못해 scan coverage는 유지된다.
+                oversized_row_details.append((rowid, key, cost))
+                # 뒤 window 범위 안에 섞이면 drain이 본문을 읽지 않도록 skip에도 기록한다.
                 if current is not None:
                     if len(current.skip_rowids) >= MAX_SKIP_ROWIDS:
                         close_current()
@@ -880,6 +1196,8 @@ def plan_capture_segments(
         duplicate_rows=duplicate_rows,
         inflight_rows=inflight_rows,
         oversized_rows=oversized_rows,
+        oversized_row_details=oversized_row_details,
+        positional_rows=positional_rows,
         highest_scanned_rowid=highest,
         advanced_cursor_rowid=cursor_advance,
     )

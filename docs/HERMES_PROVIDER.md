@@ -181,11 +181,22 @@ uv run python -m dendrite hermes-session-reconcile \
   scan coverage에 남으며, 뒤의 새 row는 계속 capture된다. operator는 cap 조정 후
   quarantine을 requeue하거나, 영구 제외를 원하면 row 자체를 정리한다.
 - 단일 row 추정치가 transcript cap을 넘으면 어떤 window로도 drain을 통과할 수 없으므로
-  scan 시점에 계획에서 제외한다(`oversized_rows_skipped`, 매 run 보고되는 loud parking).
-  quarantine 재생성 누적을 막는 bounded degradation이며, row는 scan coverage에 남아
-  cap을 올리면 자연스럽게 capture가 재개된다. interleaved oversized row는 window 범위에
-  끼면 skip_rowids에 기록해 drain이 본문을 읽지 않게 한다. skip set이 20,000을 넘는
-  compression churn에서는 window를 거기서 닫아 분할할 뿐 reconcile 전체가 죽지 않는다.
+  scan 시점에 계획에서 제외한다. 이때 silent skip이 아니라 **명시적 parked(tombstone)
+  상태**로 cursor DB에 기록하고 cursor는 그 지점을 지나간다. 그래야 뒤쪽이 모두
+  delivered돼도 scan이 settle하고 amplification이 없다. reconcile은 매 run tombstone을
+  재평가한다: cap이 올라가거나 row가 rewrite돼 통과 가능해지면 targeted single-row
+  window로 capture를 재개하고, row가 사라지거나 같은 content가 다른 경로로 delivered
+  됐으면 tombstone을 거둔다. delivery가 끝날 때까지는 tombstone이 유지된다.
+  `parked_rows_count`/`unparked_rows_count`로 보고되며 interleaved oversized row는
+  window 범위에 끼면 skip_rowids에 기록해 drain이 본문을 읽지 않게 한다. skip set이
+  20,000을 넘는 compression churn에서는 window를 거기서 닫아 분할할 뿐 reconcile
+  전체가 죽지 않는다.
+- **scan backoff**: 입력(store max rowid, shipped key 통계, in-flight coverage, cap
+  설정)이 정적이면 상세 metadata scan을 geometric하게 드문다(최대 16 run 간격).
+  drain 장기 중단으로 미배송 hole이 생겨도 매 run hole부터 tail을 재scan하지 않는다.
+  새 row append, delivery 완료, in-flight 변화, cap 변경은 모두 signature를 바꾸므로
+  scan이 즉시 재개된다. positional verification과 tombstone 재평가는 상세 scan과
+  무관하게 매 run 실행한다(둘 다 소수 point read만 쓴다).
 - logical key는 `display_identity`(현재 upstream Hermes schema) → `message_uid`(미래/호환
   schema) → physical rowid fallback 순이다. `display_identity`는 upstream이 content에서
   유도하는 digest라서 generation을 넘은 false collision이 원천적으로 불가능하고,
@@ -198,17 +209,28 @@ uv run python -m dendrite hermes-session-reconcile \
   capture되어 append-only history가 보존된다. 반대로 cursor가 지나간 row는 scan이 다시
   읽지 않으므로(cursor-bounded first-seen), settled row의 뒤늦은 rewrite는 보이지 않는다.
   이것은 scan 비용 상한을 위한 의도된 trade-off다.
-- storage generation 검출은 세 가지다: store file identity(inode/birthtime) 교체,
-  `MAX(rowid)` 후퇴, shipped boundary key의 spot-check(최대 8개 샘플 과반 불일치).
-  restore 후 append로 max가 회복되거나 inode를 유지한 채 in-place rebuild돼도 검출된다.
-  reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived key는 generation을
-  넘어 유지해 dedupe가 계속 동작하지만, 둘 다 없는 구 schema의 physical row fallback은
-  generation 간 안정성이 없으므로 중복을 감수하고 다시 capture한다(loss 방지 우선).
-  spot-check의 false positive는 bounded rescan 비용만 내지만 false negative는 영구 loss라서
-  민감도를 loss 방지 쪽에 둔다. 단 spot-check의 rowid 위치 기대는 현재 generation에서
-  기록된 key만 따른다. stale generation key는 dedupe memory로는 유효하지만 위치 기대는
-  교체된 store에 대한 것이므로, 그것까지 섞으면 대형→소형 restore에서 reset이 매 run
-  반복되고 full-store scan amplification이 부활한다.
+- storage generation 검출은 세 신호다: store file identity(inode/birthtime) 교체,
+  `MAX(rowid)` 후퇴, 그리고 **positional evidence rotation 검증**이다. positional
+  evidence는 delivery ledger와 분리된 개념으로, scan이 shipped/parked로 분류한 row의
+  (rowid, key, content byte length) 위치 기억이다. cursor가 지나간 row는 다시 scan하지
+  않으므로 이 기억이 유일한 변화 감지 수단이며, reset 후 full scan 한 번이면 surviving
+  row의 새 위치 증거가 새 generation에 다시 세워진다. 매 run 최대 32건씩 rotation으로
+  검증해 비용은 store 크기와 무관하게 bounded다.
+- mismatch 판정은 **any-mismatch**다. in-place rewrite noise와 partial repair를 local
+  key만으로 구분할 수 없고, false positive는 dedupe가 흡수하는 bounded 비용(재scan +
+  rewritten content 1회 capture)인 반면 false negative는 영구 loss이므로 편향은 loss
+  방지에 둔다. settled row의 rewrite는 reset을 유발하지만 rewritten content가 정확히
+  한 번 capture되고 수렴하며 amplification이 아니다.
+- physical `rowid:` fallback key는 content 검출력이 없으므로 positional verification은
+  content byte length를 비교한다. **bounded detection residual risk**: length를 보존하는
+  in-place rewrite와, evidence가 아직 확립되지 않은 row의 교체는 검출할 수 없다. 현재
+  upstream schema는 `display_identity`를 가지므로 이 residual은 legacy/hypothetical
+  schema에 한정된다. upstream이 durable store generation token을 제공하면 이 추측
+  검출 전체를 대체할 수 있다.
+- reset 시 generation을 올리고 cursor만 0으로 되돌린다. content-derived key는 generation을
+  넘어 유지해 dedupe가 계속 동작하지만, physical fallback은 generation 간 안정성이 없어
+  폐기하고 다시 capture한다(loss 방지 우선). positional/parked 증거는 generation-scoped라
+  reset 시 이전 generation 것은 정리된다.
 - disjoint incremental window는 full snapshot이 아니므로 서로 supersede하지 않는다. 최신
   window delivery가 이전 window를 ack 처리해 transcript hole을 만들지 않는다. incremental
   chunk id는 request retry id가 아니라 window 선택 digest와 redacted source hash 기준으로
