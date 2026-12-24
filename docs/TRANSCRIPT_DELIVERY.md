@@ -81,6 +81,81 @@ drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress
 수락을 뜻하며 최종 색인 완료를 뜻하지 않는다. ack 후 해당 snapshot은 제거한다.
 ack와 snapshot 제거 사이에서 프로세스가 죽으면 snapshot 파일이 남을 수 있다.
 
+## 로컬 terminal residue retention
+
+`dendrite transcript-drain`은 delivery tick을 마친 뒤 같은 CLI 실행 안에서 각 spool의
+로컬 terminal residue만 보수적으로 회수한다. 이것은 server/brain 저장소 lifecycle을
+대신하는 것이 아니라, Mac thin-client의 로컬 spool/outbox 적체를 bounded로 유지하는
+client 책임이다. server 측 보존·삭제 권위는 계속 `neurons`에 있다.
+
+기본 동작은 켜져 있으며 `--no-spool-retention`으로 끌 수 있다. 세부 상한은
+`transcript-drain` flag로만 설정한다(새 환경변수 설정은 없다):
+
+- `--spool-retention-acked-max-age-seconds`(기본 7일): `acked/` terminal 파일의
+  최대 terminal-state 나이. 나이 계산은 파일 내용을 읽지 않고 metadata 시각만 사용한다.
+- `--spool-retention-acked-max-items`(기본 10,000): spool당 유지할 최대 acked 수.
+  age와 count는 모두 적용되므로, cap 초과 시 가장 오래된 terminal 항목부터 제거한다.
+- `--spool-retention-orphan-snapshot-min-age-seconds`(기본 24시간): snapshot이
+  orphan으로 판명돼도 이 나이가 지나기 전에는 지우지 않는다.
+- `--spool-retention-max-items`(기본 200): 한 spool의 한 tick에서 수행하는 residue
+  mutation 시도 상한. orphan snapshot을 먼저 처리하고 남은 예산으로 acked를 처리한다.
+
+orphan snapshot 판정은 파일 내용을 읽지 않고 `<request_id>.json` 파일명만 비교한다.
+해당 이름이 `pending/`, `processing/`, `quarantine/`, `acked/`뿐 아니라
+`retired/`, `stuck-manual/`, `quarantine-dead/` 같은 수동/확장 sibling state 디렉터리를
+포함한 어떤 spool state-like 디렉터리에 있으면 보존한다. 상태 열거가 불완전하면
+그 run에서는 snapshot을 지우지 않는다. `pending/`, `processing/`, `quarantine/`의
+pre-delivery 데이터는 retention 대상이 아니며 절대 삭제하지 않는다.
+
+retention은 delivery hot path를 수정하지 않고 drain CLI 종료 경계에서 실행되며, 각
+spool의 기존 `.transcript-drain.lock`을 다시 획득한다. 이미 drain이 실행 중이면
+retention은 `already_running`으로 건너뛰고 다음 tick을 기다린다. 반대로 retention이
+락을 잡은 동안에는 새 drain이 건너뛰므로 두 작업은 같은 spool에서 겹치지 않는다.
+출력은 aggregate count와 controlled status만 포함하며 raw file content, raw path,
+request id 같은 raw identifier를 포함하지 않는다.
+
+### 삭제 안전 경계
+
+파괴적 삭제 경계는 다음과 같이 fail-closed로 설계돼 있다.
+
+- **symlink 일괄 거부**: retention은 symlinked spool root를 거부한다. 이는
+  `JsonFileSpool`/`DrainLock`이 강제하는 repo invariant와 같은 정책이며, retention만
+  예외적으로 symlink를 따라가는 반쪽 지원은 하지 않는다. 거부는 silent skip이 아니라
+  `degraded` status와 `symlinked_spool_root` error class로 drain 출력에 표시돼
+  운영자가 감지할 수 있다. 볼륨 이사(relocation)가 필요하면 symlink가 아니라
+  real path를 배포 config의 spool 경로에 직접 설정한다 — symlink를 둘 이유가 없다.
+  같은 정책으로 `outbox` 같은 중간 구성요소가 symlink이면 해당 residue class의
+  scan·삭제를 전부 억제하고 `degraded`로 보고한다. in-tree symlink도 예외 없다.
+- **scan fail-closed**: scan이 불완전하거나 안전하지 않으면(읽기 실패, symlinked
+  residue directory) 그 residue class의 candidate는 비워진다. 부분 scan 증거로는
+  아무것도 지우지 않는다. sibling state 열거가 불완전하면 snapshot 삭제 전체가
+  멈춘다.
+- **lock 상호배제가 race의 해법**: state scan이 non-atomic이라는 문제는 probe
+  개선으로 닫지 않는다. retention은 drain lock을 실행 전체 기간 동안 보유하고
+  mutation 시도마다 lease를 갱신하므로(reverse TTL race 해소 — retention이 TTL보다
+  오래 걸려도 drain이 reclaim하지 못함), 유효 metadata가 live PID를 가리키는 lock은
+  TTL과 무관하게 회수하지 않는다. drain은 진행 중 lease를 갱신하고(#76) state move의
+  유일한 writer이므로, 이 상호배제가 성립하는 한 scan 도중의 state 전이 race는
+  구조적으로 소멸한다.
+- **unlink 직전 재확인은 advisory**: orphan candidate마다 unlink 직전에 live
+  filesystem을 재probe하지만, 이것은 안전의 근거가 아니라 lock 없이 state를 건드리는
+  contract 위반(수동 state surgery 등)에 대한 defense-in-depth다. evidence를 읽을
+  수 없으면 있는 것으로 간주해 삭제를 억제한다.
+
+### migrate idempotence tradeoff
+
+`JsonFileSpool.write_json_once()`는 `find_existing()`로 `pending/`, `processing/`,
+`acked/`, `quarantine/` 전체에서 같은 파일명(`<request_id>.json`)이 있으면 새 쓰기를
+건너뛴다. request id는 provider/event/locator version 등에서 deterministic하게
+계산되므로, 이 존재 확인이 `transcript-migrate` 재실행에 대한 사실상의 로컬
+idempotence 역할을 해왔다.
+
+retention이 오래된 `acked/` 파일을 지우면 이 로컬 idempotence 증거도 함께 사라진다.
+따라서 retention window가 지난 뒤 `transcript-migrate`를 같은 source에 대해 다시
+실행하면, 변경되지 않은 세션이 새 pending entry로 re-spool되고 재전송 비용이 발생할
+수 있다. 다만 request id는 서버 측 ingress의 idempotency key로도 사용되므로 최종
+저장은 중복 제거된다. 로컬 재전송 비용 자체를 없애는 것은 이 변경의 범위가 아니다.
+
 기존 보고 필드 `queued_count`는 해당 tick에서 전체 전송을 마친 capture 수를 유지한다.
 `queued_part_count`는 수락된 조각 수, `delivery_pending_count`는 POST 예산 때문에
 다음 tick으로 넘긴 capture 수다. 일부 조각만 보낸 tick은 `queued_count=0`일 수 있다.
