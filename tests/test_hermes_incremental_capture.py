@@ -519,6 +519,92 @@ def test_quarantined_window_does_not_suppress_compression_clone_healing(tmp_path
     assert third["captures_enqueued"] == 0
 
 
+def test_coverage_boundary_never_spans_and_partial_deletion_recovery_converges(tmp_path):
+    """fresh-coverage-fresh 배열에서 window가 coverage row를 가로질러 뻗지 않는다.
+
+    spanning window는 skip_rowids에도 없는 coverage row를 rowid 범위 안에 포함해,
+    drain이 범위 전체를 읽으면 selection이 pin과 어긋나 capture_window_mismatch로
+    deterministic quarantine된다. deadletter 부분 삭제(문서화된 회복 동작)가 정확히
+    이 배열을 만들므로, 결함이 있으면 회복되어야 할 row가 다시 영구 deadletter가 된다.
+    coverage 경계에서 segment를 닫으면 window는 fresh row의 연속 run이고 회복은 수렴한다.
+    """
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    rows = [
+        _row("user", "synthetic fresh before one", "uid-fb-1", timestamp=10),
+        _row("user", "synthetic fresh before two", "uid-fb-2", timestamp=20),
+        _row("user", "synthetic dead middle one", "uid-dm-1", timestamp=30),
+        _row("user", "synthetic dead middle two", "uid-dm-2", timestamp=40),
+        _row("user", "synthetic fresh after one", "uid-fa-1", timestamp=50),
+        _row("user", "synthetic fresh after two", "uid-fa-2", timestamp=60),
+    ]
+    db = _default_store(home, rows)
+    _age_store(db)
+
+    # 작은 range cap으로 window를 2-row 단위로 쪼개 세 개의 별개 entry를 만든다.
+    # row cost는 content+role+128 ≈ 157이라 pair는 ~315, triple은 ~473이다.
+    first = _reconcile(home, spool, max_range_bytes=400)
+    assert first["captures_enqueued"] == 3
+    entries = sorted((spool / "pending").glob("*.json"))
+    assert len(entries) == 3
+    windows = [json.loads(entry.read_text(encoding="utf-8"))["capture_window"] for entry in entries]
+    by_start = sorted(windows, key=lambda window: window["rowid_start"])
+
+    # 가운데 window(rows 3-4)만 terminal failure로 dead-letter시키고,
+    # 앞뒤 window entry는 operator가 정리한다 — 문서화된 부분 삭제 회복 경로.
+    middle_entry = None
+    for entry in entries:
+        window = json.loads(entry.read_text(encoding="utf-8"))["capture_window"]
+        if window["rowid_start"] == by_start[1]["rowid_start"]:
+            middle_entry = entry
+        else:
+            entry.unlink()
+    assert middle_entry is not None
+    (spool / "quarantine").mkdir(parents=True, exist_ok=True)
+    middle_entry.rename(spool / "quarantine" / middle_entry.name)
+
+    # rows 1-2 fresh → rows 3-4 deadletter coverage → rows 5-6 fresh 배열.
+    # spanning이면 한 window가 row 1부터 6까지 뻗어 drain에서 mismatch가 된다.
+    second = _reconcile(home, spool)
+    planned = _pending_requests(spool)
+    assert len(planned) == 2
+    planned_windows = sorted((req["capture_window"] for req in planned), key=lambda window: window["rowid_start"])
+    before_window, after_window = planned_windows
+    assert before_window["rowid_start"] == 1
+    assert before_window["rowid_end"] == 2
+    assert after_window["rowid_start"] == 5
+    assert after_window["rowid_end"] == 6
+    assert second["deadletter_rows_skipped"] == 2
+
+    # 회복되어야 할 row가 mismatch로 다시 죽지 않고 실제로 배송된다.
+    drain_report, ingress = _drain(spool)
+    assert drain_report["status"] == "queued"
+    # 새 mismatch quarantine이 생기지 않는다 — 원래 middle entry 1개뿐이다.
+    assert len(list((spool / "quarantine").glob("*.json"))) == 1
+
+    # cursor 전진은 scan이 소유한다 — delivery 후 scan이 rows 1-2를 넘고 row 3의
+    # deadletter hole에 멈춘다. rows 5-6의 key도 ledger에 기록돼 있다.
+    settle = _reconcile(home, spool)
+    cursor_rows = _cursor_rows(spool)
+    assert cursor_rows["sessions"][0]["cursor_rowid"] == 2
+    assert len(cursor_rows["keys"]) == 4
+    assert settle["deadletter_rows_skipped"] == 2
+
+    # 나머지 deadletter entry까지 정리하면 전체 회복이 수렴한다.
+    for leftover in (spool / "quarantine").glob("*.json"):
+        leftover.unlink()
+    third = _reconcile(home, spool)
+    assert third["captures_enqueued"] >= 1
+    middle_window = _pending_requests(spool)[0]["capture_window"]
+    assert middle_window["rowid_start"] == 3
+    assert middle_window["rowid_end"] == 4
+    final_drain, _final_ingress = _drain(spool)
+    assert final_drain["status"] == "queued"
+    final_scan = _reconcile(home, spool)
+    assert _cursor_rows(spool)["sessions"][0]["cursor_rowid"] == 6
+    assert final_scan["captures_enqueued"] == 0
+
+
 def test_inflight_coverage_still_suppresses_clone_duplicates(tmp_path):
     """pending/processing coverage는 delivery 진행 중이라는 전제가 성립하므로 clone 억제를 유지한다.
 

@@ -163,8 +163,6 @@ def reconcile_hermes_sessions(
         "inflight_rows_skipped": 0,
         "deadletter_rows_skipped": 0,
         "acked_coverage_rows_skipped": 0,
-        "deadletter_rows_skipped": 0,
-        "acked_coverage_rows_skipped": 0,
         "oversized_rows_skipped": 0,
         "acked_collision_count": 0,
         "parked_rows_missing_count": 0,
@@ -484,6 +482,8 @@ def _reconcile_session(
         "rows_scanned": 0,
         "duplicate_rows_skipped": 0,
         "inflight_rows_skipped": 0,
+        "deadletter_rows_skipped": 0,
+        "acked_coverage_rows_skipped": 0,
         "oversized_rows_skipped": 0,
         "acked_collision_count": 0,
         "quarantine_collision_count": 0,
@@ -1117,6 +1117,14 @@ def plan_capture_segments(
                 and intervals[interval_index][0] <= rowid <= intervals[interval_index][1]
             ):
                 interval_kind = intervals[interval_index][2]
+                # coverage row는 어떤 window 범위에도 끼면 안 된다. 여기서 segment를
+                # 닫지 않으면 fresh-coverage-fresh 배열에서 window의 rowid 범위가
+                # coverage row를 가로질러 뻗는다. skip_rowids에도 없으므로 drain이
+                # 범위 내 전체를 읽어 selection이 pin과 어긋나 capture_window_mismatch로
+                # deterministic quarantine된다 — deadletter 부분 삭제나 acked retention
+                # 정리 같은 문서화된 회복 경로가 정확히 이 배열을 만든다. 경계에서 닫으면
+                # window는 항상 fresh row의 연속 run이다.
+                close_current()
                 if interval_kind == "inflight":
                     inflight_rows += 1
                     # in-flight original이 곧 delivered된다는 optimistic 전제로만 clone
