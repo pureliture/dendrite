@@ -12,9 +12,11 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..capture_window import capture_window_version_digest, validate_hermes_capture_window
 from ..hermes_profiles import (
     hermes_agent_id,
     hermes_profile_from_payload,
+    hermes_profile_ops_project,
     hermes_session_hash_seed,
     slug_hermes_profile,
 )
@@ -287,12 +289,11 @@ def resolve_hermes_project_with_provenance(
 
     if is_valid_explicit_project_fallback("hermes", fallback, profile=profile):
         return scoped_or_canonical_project(fallback, fallback_provenance)
-    unresolved_provenance = (
-        PROJECT_PROVENANCE_MIGRATION_FALLBACK
-        if fallback_provenance == PROJECT_PROVENANCE_MIGRATION_FALLBACK
-        else PROJECT_PROVENANCE_UNKNOWN_FALLBACK
-    )
-    return unresolved_hermes_project(session_id_hash), unresolved_provenance
+    # Hermes profile 자체는 closed-vocabulary agent_ops evidence다. cwd가 없는
+    # session을 세션별 unresolved hash로 흩뿌리기보다 profile 운영 맥락에 안정적으로
+    # 모은다. 이 fallback은 sticky store에 기록하지 않으므로 이후 실제 workspace
+    # evidence가 나타나면 그 project가 첫 workspace-backed sticky record가 된다.
+    return hermes_profile_ops_project(profile), PROJECT_PROVENANCE_PROVIDER_METADATA
 
 
 def scoped_or_canonical_project(raw_path: str, provenance: str) -> tuple[str, str]:
@@ -452,11 +453,20 @@ def normalize_provider_capture_request(
             locator=locator,
         )
     agent_id = hermes_agent_id(hermes_profile) if provider == "hermes" else f"{provider}-transcript-capture"
+    capture_window = None
+    if "capture_window" in payload:
+        if provider != "hermes":
+            raise ValueError("capture_window is supported only for hermes")
+        capture_window = validate_hermes_capture_window(payload["capture_window"])
     locator_hash = sha256(locator) if locator else ""
-    locator_version_hash = (
-        sha256(f"devin-stop:{devin_prompt_id}") if provider == "devin"
-        else source_locator_version_hash(locator)
-    )
+    if provider == "devin":
+        locator_version_hash = sha256(f"devin-stop:{devin_prompt_id}")
+    elif capture_window is not None:
+        # 증분 window는 sqlite mtime:size가 아니라 선택 자체를 version으로 쓴다.
+        # 그래서 같은 rowid 논리 범위의 재시도는 같은 request id로 collapse된다.
+        locator_version_hash = capture_window_version_digest(capture_window)
+    else:
+        locator_version_hash = source_locator_version_hash(locator)
     source_status = "source_unproven" if provider in SOURCE_UNPROVEN_PROVIDERS else "source_locator_private_spool_only"
     event_type = capture_event_type(provider, payload)
     identity = ":".join([
@@ -481,7 +491,7 @@ def normalize_provider_capture_request(
         request_extra = {"hermes_profile": hermes_profile, "agent_id": agent_id}
         public_summary.update(request_extra)
 
-    return {
+    request = {
         "schema_version": CAPTURE_SCHEMA_VERSION,
         "request_id": request_id,
         "provider": provider,
@@ -511,6 +521,9 @@ def normalize_provider_capture_request(
         "content_policy": "locator_only",
         "public_summary": public_summary,
     }
+    if capture_window is not None:
+        request["capture_window"] = capture_window
+    return request
 
 
 def resolve_provider_source_locator(provider: str, payload: dict) -> str:
@@ -647,6 +660,10 @@ def validate_capture_request(request: dict) -> dict:
     runtime_handle = source_locator.get("runtime_handle")
     if isinstance(runtime_handle, str) and runtime_handle:
         validate_locator_value(runtime_handle)
+    if "capture_window" in request:
+        if request["provider"] != "hermes":
+            raise ValueError("capture_window is supported only for hermes")
+        validate_hermes_capture_window(request["capture_window"])
     assert_public_surfaces_are_redacted(request)
     return request
 

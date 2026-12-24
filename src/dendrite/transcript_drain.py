@@ -7,6 +7,7 @@ failures are quarantined.
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -29,6 +30,19 @@ DRAIN_SCHEMA_VERSION = "dendrite_transcript_drain_result.v1"
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
 MAX_DELIVERY_ATTEMPTS = 8
 _DEFAULT_MAX_PARTS_PER_TICK = 300
+DEFAULT_MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+TRANSCRIPT_MAX_BYTES_ENV = "DENDRITE_TRANSCRIPT_MAX_BYTES"
+
+
+def default_max_transcript_bytes() -> int:
+    raw = os.environ.get(TRANSCRIPT_MAX_BYTES_ENV)
+    if raw is None:
+        return DEFAULT_MAX_TRANSCRIPT_BYTES
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_TRANSCRIPT_BYTES
+    return value if value > 0 else DEFAULT_MAX_TRANSCRIPT_BYTES
 
 
 @dataclass(frozen=True)
@@ -76,6 +90,10 @@ def _capture_identity(request: dict) -> tuple[str, str, str, str, str] | None:
     if locator_hash:
         return (provider, profile_key, "locator", locator_hash, locator_hash)
     return None
+
+
+def _has_incremental_capture_window(request: dict) -> bool:
+    return isinstance(request.get("capture_window"), dict)
 
 
 def _capture_progress(request: dict) -> tuple[str, int]:
@@ -162,7 +180,10 @@ def _supersede_older_pending(
 ) -> tuple[int, int]:
     identity = _capture_identity(delivered_request)
     delivered_at = _capture_observed_timestamp(delivered_request)
-    if identity is None or delivered_at is None:
+    if identity is None or delivered_at is None or _has_incremental_capture_window(delivered_request):
+        # full snapshot은 최신본이 이전 pending을 대체하지만, 증분 rowid window는
+        # 서로 겹치지 않는 history 조각이다. 최신 조각 delivery가 이전 조각을
+        # supersede하면 영구적인 transcript hole이 생기므로 절대 대체하지 않는다.
         return (0, 0)
     superseded = failures = 0
     try:
@@ -172,6 +193,8 @@ def _supersede_older_pending(
     for path in pending_paths:
         candidate = _pending_delivery_candidate(path)
         if candidate.request is None or candidate.identity != identity:
+            continue
+        if _has_incremental_capture_window(candidate.request):
             continue
         candidate_at = _capture_observed_timestamp(candidate.request)
         if candidate_at is None or candidate_at >= delivered_at:
@@ -207,17 +230,35 @@ __all__ = [
 ]
 
 
-def build_drain_document(request: dict, *, progress_callback=None) -> PackedTranscriptDocument:
-    documents = build_drain_documents(request, progress_callback=progress_callback)
+def build_drain_document(
+    request: dict,
+    *,
+    progress_callback=None,
+    max_transcript_bytes: int | None = None,
+) -> PackedTranscriptDocument:
+    documents = build_drain_documents(
+        request,
+        progress_callback=progress_callback,
+        max_transcript_bytes=max_transcript_bytes,
+    )
     if len(documents) != 1:
         raise ValueError("transcript_requires_multiple_parts")
     return documents[0]
 
 
-def build_drain_documents(request: dict, *, progress_callback=None) -> list[PackedTranscriptDocument]:
+def build_drain_documents(
+    request: dict,
+    *,
+    progress_callback=None,
+    max_transcript_bytes: int | None = None,
+) -> list[PackedTranscriptDocument]:
     from .drain_builder import build_drain_documents as _build
 
-    return _build(request, progress_callback=progress_callback)
+    return _build(
+        request,
+        progress_callback=progress_callback,
+        max_transcript_bytes=max_transcript_bytes,
+    )
 
 
 def _evaluate_warning_safe(root: Path, threshold_seconds: float) -> dict:
@@ -273,11 +314,16 @@ def drain_transcript_spool_once(
     requeue_recoverable_quarantine: bool = False,
     lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
     stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
+    max_transcript_bytes: int | None = None,
 ) -> dict:
+    if max_transcript_bytes is None:
+        max_transcript_bytes = default_max_transcript_bytes()
+
     def empty_report(**updates):
         report = _drain_transcript_spool_once(
             capture_spool=capture_spool, ingress=ingress, target_profile=target_profile,
             max_items=0, max_parts_per_tick=max_parts_per_tick,
+            max_transcript_bytes=max_transcript_bytes,
         )
         report["recovered_processing_count"] = 0
         report["stale_lock_recovered"] = False
@@ -316,6 +362,7 @@ def drain_transcript_spool_once(
             max_items=max_items, max_parts_per_tick=max_parts_per_tick,
             requeue_recoverable_quarantine=requeue_recoverable_quarantine,
             progress_callback=progress_callback,
+            max_transcript_bytes=max_transcript_bytes,
         )
         # Teardown race mitigation: if new pending items arrived before release and
         # budget remains, run one follow-up pass within remaining limits.
@@ -335,6 +382,7 @@ def drain_transcript_spool_once(
                     max_parts_per_tick=remaining_parts,
                     requeue_recoverable_quarantine=False,
                     progress_callback=progress_callback,
+                    max_transcript_bytes=max_transcript_bytes,
                 )
                 for key in (
                     "attempted_count",
@@ -402,6 +450,7 @@ def _drain_transcript_spool_once(
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
     progress_callback=None,
+    max_transcript_bytes: int | None = None,
 ) -> dict:
     requeued = 0
     if requeue_recoverable_quarantine:
@@ -424,8 +473,15 @@ def _drain_transcript_spool_once(
         attempted += 1
         try:
             request = validate_capture_request(json.loads(claimed.read_text(encoding="utf-8")))
+            delivery_request = dict(request)
+            if max_transcript_bytes is not None:
+                delivery_request["_dendrite_max_transcript_bytes"] = int(max_transcript_bytes)
             outbox, snapshot_hash, documents, next_part, transport_source, created_snapshot = _prepare_delivery(
-                capture_spool, claimed, request, target_profile, progress_callback=progress_callback
+                capture_spool,
+                claimed,
+                delivery_request,
+                target_profile,
+                progress_callback=progress_callback,
             )
             if created_snapshot:
                 snapshot_created += 1
@@ -536,6 +592,18 @@ def _checkpoint_delivery(
         raise RuntimeError("delivery_state_unavailable") from exc
 
 
+def _documents_transcript_bytes(documents: list[PackedTranscriptDocument]) -> int:
+    if not documents:
+        return 0
+    metadata = documents[0].metadata if isinstance(documents[0].metadata, dict) else {}
+    snapshot_bytes = metadata.get("capture_snapshot_bytes")
+    if isinstance(snapshot_bytes, int) and not isinstance(snapshot_bytes, bool) and snapshot_bytes >= 0:
+        return snapshot_bytes
+    # monkeypatched/legacy document builders에는 source byte metadata가 없을 수 있다.
+    # 그 경우도 fail-closed로 유지하기 위해 실제 snapshot에 기록될 body bytes를 본다.
+    return sum(len(document.body.encode("utf-8")) for document in documents)
+
+
 def _prepare_delivery(
     capture_spool: TranscriptCaptureSpool,
     claimed: Path,
@@ -543,7 +611,12 @@ def _prepare_delivery(
     target_profile: str,
     *,
     progress_callback=None,
+    max_transcript_bytes: int | None = None,
 ) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int, dict[str, str], bool]:
+    if max_transcript_bytes is None:
+        configured = request.get("_dendrite_max_transcript_bytes")
+        if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
+            max_transcript_bytes = configured
     try:
         outbox = TranscriptOutbox(capture_spool.root / "outbox")
         snapshot = outbox.load(str(request["request_id"]))
@@ -552,7 +625,16 @@ def _prepare_delivery(
         if snapshot is None:
             if progress is not None:
                 raise ValueError("delivery_snapshot_missing")
+            if max_transcript_bytes is not None:
+                window = request.get("capture_window") if isinstance(request.get("capture_window"), dict) else None
+                estimated = window.get("estimated_transcript_bytes") if isinstance(window, dict) else None
+                if isinstance(estimated, int) and estimated > max_transcript_bytes:
+                    raise ValueError("transcript_bytes_exceeded")
+            # build_drain_documents는 오래된 test/runtime monkeypatch surface이므로
+            # 새 keyword 없이 호출하고, circuit breaker는 snapshot write 직전에 적용한다.
             documents = build_drain_documents(request, progress_callback=progress_callback)
+            if max_transcript_bytes is not None and _documents_transcript_bytes(documents) > max_transcript_bytes:
+                raise ValueError("transcript_bytes_exceeded")
             snapshot = outbox.create(
                 str(request["request_id"]),
                 target_profile=target_profile,
@@ -569,6 +651,11 @@ def _prepare_delivery(
         documents = [PackedTranscriptDocument(**part) for part in snapshot["documents"]]
         if snapshot.get("schema_version") != LEGACY_SNAPSHOT_SCHEMA_VERSION:
             _validate_snapshot_source(transport_source, request, documents)
+        # Resume path도 같은 circuit breaker를 적용한다. 이전 버전이나 더 큰
+        # configured cap으로 이미 만들어진 snapshot이더라도, 현재 cap을 넘는
+        # transcript를 계속 POST하지 않고 quarantine한다.
+        if max_transcript_bytes is not None and _documents_transcript_bytes(documents) > max_transcript_bytes:
+            raise ValueError("transcript_bytes_exceeded")
         next_part = 0
         if progress is not None:
             if not isinstance(progress, dict) or progress.get("snapshot_hash") != snapshot["snapshot_hash"]:
@@ -627,6 +714,7 @@ def drain_transcript_spools_once(
     requeue_recoverable_quarantine: bool = False,
     lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
     stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
+    max_transcript_bytes: int | None = None,
 ) -> dict:
     """Drain multiple independent spools sequentially under one item/part budget.
 
@@ -660,6 +748,7 @@ def drain_transcript_spools_once(
             requeue_recoverable_quarantine=requeue_recoverable_quarantine,
             lock_ttl_seconds=lock_ttl_seconds,
             stale_warning_seconds=stale_warning_seconds,
+            max_transcript_bytes=max_transcript_bytes,
         )
         attempted = int(report.get("attempted_count") or 0)
         parts = int(report.get("queued_part_count") or 0)

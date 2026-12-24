@@ -9,6 +9,7 @@ from pathlib import Path
 from .capture import capture_event
 from .capture_spool import TranscriptCaptureSpool, count_pending_and_processing
 from .drain_trigger import spawn_detached_drain
+from .hermes_reconcile import default_legacy_checkpoint_path, reconcile_hermes_sessions
 from .providers.normalize import has_workspace_path, normalize_provider_capture_request
 from .session_project_state import default_hermes_session_project_state_path
 from .spool_health import evaluate_stale_spool_warning
@@ -166,6 +167,57 @@ def capture_from_stdin(args) -> int:
             }
         )
         return 0 if args.non_fatal else 1
+
+
+def hermes_session_reconcile(args) -> int:
+    non_fatal = bool(getattr(args, "non_fatal", False))
+    try:
+        legacy_checkpoint = str(getattr(args, "legacy_checkpoint", "") or "").strip()
+        report = reconcile_hermes_sessions(
+            spool_root=args.spool,
+            hermes_home=str(getattr(args, "hermes_home", "") or "").strip() or None,
+            profiles=list(getattr(args, "hermes_profile", []) or []),
+            legacy_checkpoint_path=legacy_checkpoint or default_legacy_checkpoint_path(),
+            migration_mode=args.migration_mode,
+            debounce_seconds=args.debounce_seconds,
+            max_captures=args.max_captures,
+            max_range_bytes=args.max_range_bytes,
+            max_pending_bytes=args.max_pending_bytes,
+            max_transcript_bytes=args.max_transcript_bytes,
+            dry_run=bool(args.dry_run),
+        )
+        ingress_url = (getattr(args, "ingress_url", "") or os.environ.get("DENDRITE_INGRESS_URL", "")).strip()
+        drain_triggered = False
+        if (
+            not args.dry_run
+            and not getattr(args, "no_drain", False)
+            and ingress_url
+            and int(report.get("captures_enqueued") or 0) > 0
+        ):
+            drain_triggered = spawn_detached_drain(
+                capture_spool=args.spool,
+                ingress_url=ingress_url,
+                extra_spool_dirs=tuple(getattr(args, "extra_spool_dir", ()) or ()),
+                target_profile=getattr(args, "target_profile", "index-transcript-memory"),
+                max_items=getattr(args, "drain_max_items", 20),
+                timeout_seconds=getattr(args, "drain_timeout_seconds", 10.0),
+                max_transcript_bytes=getattr(args, "max_transcript_bytes", None),
+            )
+        report["drain_triggered"] = drain_triggered
+        print_json(report)
+        if report.get("status") in {"ok", "circuit_open"}:
+            return 0
+        return 0 if non_fatal else 1
+    except Exception as exc:
+        print_json(
+            {
+                "schema_version": "dendrite_hermes_session_reconcile_result.v1",
+                "status": "reconcile_error",
+                "error_class": exc.__class__.__name__,
+                "drain_triggered": False,
+            }
+        )
+        return 0 if non_fatal else 1
 
 
 def transcript_migrate(args) -> int:

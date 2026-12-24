@@ -20,7 +20,7 @@ def classify_error(exc: Exception) -> str:
                    "delivery_progress_invalid", "delivery_target_mismatch"):
         if marker in message:
             return marker
-    for marker in ("source_unreadable", "source_unproven", "source_policy_blocked", "source_parse_failed"):
+    for marker in ("source_unreadable", "source_unproven", "source_policy_blocked", "source_parse_failed", "transcript_bytes_exceeded", "capture_window_mismatch"):
         if marker in message:
             return marker
     if "ingress enqueue" in message:

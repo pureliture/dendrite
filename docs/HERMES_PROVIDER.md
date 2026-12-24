@@ -61,8 +61,11 @@ project 라벨은 payload workspace/cwd 또는 worktree에서 먼저 결정한�
 workspace-backed capture는 spool 내부 private state에 세션 정본 project로 고정되고,
 이후 workspace가 없거나 profile home/provider storage에서 capture돼도 같은 세션에는 그
 정본을 재사용한다. workspace 근거와 정본이 모두 없으면 `hermes`/profile명을 project로
-기록하지 않고 `unresolved-hermes-<hash8>`로 격리한다. `--project`는 operator가 명시적으로
-유효한 프로젝트를 override할 때만 쓰고 provider/profile 자체명은 fallback으로 쓰지 않는다.
+기록하지 않는 대신 closed-vocabulary agent operations 라벨을 사용한다. default profile은
+`ops-hermes`, named profile `<profile>`은 `ops-<profile>`이다. 이 fallback은 sticky state에
+기록하지 않으므로 이후 실제 workspace evidence가 나타나면 그 project가 첫 workspace-backed
+sticky record가 된다. `--project`는 operator가 명시적으로 유효한 프로젝트를 override할 때만
+쓰고 provider/profile 자체명은 fallback으로 쓰지 않는다.
 
 named profile hook 예시:
 
@@ -123,6 +126,107 @@ uv run python -m dendrite transcript-drain --once \
   더 긴 `conversation_chunk`가 기존 것과 겹친다(현재 `supersedes=""`). 실제 neurons로 라이브
   전송하기 전에 neurons 측 overlap/supersede 해석 규칙(latest-wins/supersede 등)을 먼저 정해야
   중복 누적을 막는다. dendrite는 client half까지만 책임진다.
+
+### 2d) cursor/incremental reconcile (live 세션의 기본 capture 경로)
+
+`hermes-session-reconcile`은 hook이 놓친 성장분이나 장수 live 세션을 다시 보낼 때
+전체 `state.db`를 반복해 읽지 않도록 만든 canonical reconciler다. 기존 operational
+스크립트는 dendrite repo 밖의 untracked 배포물이었으므로, 새 배포에서는 이 command를
+canonical source로 사용하고 기존 주기 작업을 같은 schedule 자리에 교체한다.
+
+```bash
+# 먼저 카운트만 확인한다. cursor/spool 파일을 만들지 않는다.
+uv run python -m dendrite hermes-session-reconcile \
+  --spool "$HOME/.local/state/dendrite/capture-spool" \
+  --dry-run --no-drain
+
+# 실제 capture enqueue + approved ingress가 있으면 detached one-shot drain.
+uv run python -m dendrite hermes-session-reconcile \
+  --spool "$HOME/.local/state/dendrite/capture-spool" \
+  --ingress-url "http://<approved-ingress-host>:18080"
+
+# 특정 profile만 스모크.
+uv run python -m dendrite hermes-session-reconcile \
+  --spool "$HOME/.local/state/dendrite/capture-spool" \
+  --hermes-profile metis --dry-run
+```
+
+동작 의미는 다음과 같다.
+
+- scan은 본문을 읽지 않고 rowid, byte length 추정치, stable identity 메타데이터만 읽는다.
+  본문은 기존과 동일하게 drain 시점 read-only adapter가 redaction 후 읽는다.
+- cursor는 monotonic `MAX(rowid)`다. established cursor가 있으면 그 뒤의 row만 scan한다.
+  store mtime/size는 request identity에 들어가지 않으므로 같은 논리 window를 재실행해도
+  같은 request id가 되어 spool write-once dedupe가 동작한다.
+- capture window는 기본 최대 4MiB 추정치로 나뉘고 한 run은 기본 최대 25개 window만 만든다.
+  다음 run은 commit된 cursor 뒤에서 이어진다.
+- logical key는 `message_uid`(미래/호환 schema) → `display_identity`(현재 upstream Hermes
+  schema) → physical rowid fallback 순으로 결정한다. 현재 upstream은 compression clone에
+  `display_identity` BLOB를 byte-exact하게 복사하므로, active row soft-archive 후 새 rowid로
+  append된 clone은 shipped key로 제외된다. drain 시점에도 `capture_window.skip_rowids`에 의해
+  clone 본문을 다시 읽지 않는다. identity 값 자체도 cursor state에는 다시 해시해 저장한다.
+- active row가 같은 rowid에서 in-place rewrite돼도 재capture하지 않는다. 이는 live context를
+  매번 해시하는 비용을 피하기 위한 append-only first-seen 결정이다. 반대로 replacement가 새
+  rowid를 받으면 scan에 보이고, stable identity가 같으면 logical dedupe, 새 identity면 새
+  window로 capture된다.
+- store의 `MAX(rowid)`가 cursor보다 후퇴하면 export/import·repair·교체로 보고 storage
+  generation을 올리고 cursor만 0으로 되돌린다. `message_uid`/`display_identity` key는
+  generation을 넘어 유지하지만, 둘 다 없는 구 schema의 physical row fallback은 generation 간
+  안정성이 없으므로 중복을 감수하고 다시 capture한다(loss 방지 우선).
+- disjoint incremental window는 full snapshot이 아니므로 서로 supersede하지 않는다. 최신
+  window delivery가 이전 window를 ack 처리해 transcript hole을 만들지 않는다. incremental
+  chunk id는 request retry id가 아니라 window 선택 digest와 redacted source hash 기준으로
+  content-addressed다.
+- cursor DB는 `<spool>/state/hermes-incremental-cursor.sqlite3`에 저장되고 raw session id,
+  raw store path, 본문은 저장하지 않는다(hash와 rowid/key만 저장). 파일은 `0600`, 상위 state
+  디렉터리는 `0700`이다.
+- pending/processing/outbox backlog와 이 run의 예약 추정치를 합산하는 pending-bytes circuit
+  breaker가 기본 256MiB다. 열리면 새 capture를 멈추고 `circuit_open`을 보고하지만 보호적
+  중단이므로 CLI exit은 0이다. drain은 별도 per-capture transcript cap(기본 32MiB)을 exact
+  redacted bytes와 resume path에도 적용한다.
+
+#### compression 두 경로와 session 경계
+
+upstream Hermes compression에는 두 경로가 있다.
+
+1. **in-place compaction(`archive_and_compact`, 현재 기본)**: 같은 session 안에서 active
+   row를 soft-archive하고 summary와 tail clone을 새 rowid로 append한다. clone은 payload
+   column을 byte-exact하게 복사하므로 `display_identity`가 같고, 위 logical dedupe가
+   재전송을 막는다. 이 경로가 이 설계의 primary compression 대상이다.
+2. **child-session rotation(`publish_compression_child`)**: parent session을
+   `end_reason='compression'`으로 닫고 tail clone을 **새 session id**에 넣는다. cursor와
+   dedupe state는 session-scoped이므로 child는 새 capture session으로 취급되고, 첫 window에
+   clone된 tail이 다시 포함된다. 이 중복은 의도된 보수적 선택이다: server의 session 조립은
+   `session_id_hash` 단위이므로, lineage 연결 없이 cross-session dedupe를 하면 child
+   session의 tail context가 통째로 빠질 수 있다. clone은 active tail만이므로 중복 크기는
+   작게 bounded된다. lineage-aware dedupe(parent session id를 따라가는 논리 session 병합)가
+   필요하면 neurons의 cross-session 조립 규칙과 함께 별도 설계로 다룬다.
+
+#### migration/interop
+
+기본 `--migration-mode hybrid`는 legacy checkpoint와의 호환을 다음 규칙으로 처리한다.
+legacy checkpoint는 dendrite repo 밖 untracked operational reconciler가 쓰던 JSON으로,
+기본 경로는 `~/Library/Application Support/AgentKnowledge/hermes-session-reconciler.json`이고
+`--legacy-checkpoint`로 바꿀 수 있다. 형식은 profile 이름 아래 session별 `messages` count와
+`ended` flag를 가진다.
+
+1. legacy checkpoint의 message count와 현재 active `message_count`가 정확히 같고 compacted/
+   summary compression witness가 없으면 기존 history를 이미 보냈다고 보고 현재 rowid/uid를
+   baseline으로 채택한다. 이후 성장분만 incremental capture한다.
+2. count가 증가·감소했거나 compression witness가 있으면 checkpoint에는 rowid가 없어 안전한
+   경계를 계산할 수 없으므로 one-time full backfill을 새 cursor 체계로 enqueue한다.
+3. checkpoint가 없거나 읽을 수 없으면 같은 이유로 one-time full backfill이다.
+4. `--migration-mode full-capture`는 checkpoint를 무시하고 항상 현재 store를 1회 백필한다.
+   `--migration-mode adopt-current`는 기존 history를 보내지 않고 현재 시점만 채택하므로
+   operator가 과거 history loss를 명시적으로 수용할 때만 사용한다.
+5. cursor DB를 삭제하면 다음 run은 새 baseline이 없으므로 위 migration 규칙을 다시 적용한다.
+   legacy checkpoint 파일은 읽기만 하고 갱신하지 않는다.
+
+hybrid adoption은 중복 전송을 줄이기 위한 최적화이고, backfill은 data-loss avoidance를
+우선한 보수적 선택이다. 이 전환기에 legacy full snapshot과 incremental window가 server에서
+겹칠 수 있다. 현재 neurons worker ledger는 `transcript_chunks`를 `ON CONFLICT(chunk_id)`
+upsert로 저장하므로 같은 content-addressed chunk는 collapse되지만, 실제 배포 runtime이 그
+버전인지는 roll-out 전에 확인해야 한다.
 
 ### 3) hook plan (non-mutating, deferred)
 

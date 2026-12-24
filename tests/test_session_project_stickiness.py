@@ -105,7 +105,7 @@ def test_hermes_profile_cwd_classifies_agent_ops_not_self_label(tmp_path, fallba
 
 
 @pytest.mark.parametrize("fallback", ["", "hermes", "metis"])
-def test_hermes_workspace_less_new_session_never_uses_provider_or_profile_label(tmp_path, fallback):
+def test_hermes_workspace_less_new_session_uses_profile_scoped_agent_ops_label(tmp_path, fallback):
     db = _make_store(tmp_path / "state.db")
     state_path = tmp_path / "spool" / "state" / "hermes-session-projects.json"
 
@@ -116,10 +116,10 @@ def test_hermes_workspace_less_new_session_never_uses_provider_or_profile_label(
         session_project_state_path=state_path,
     )
 
-    assert request["project"].startswith("unresolved-hermes-")
-    assert request["project_scope_kind"] == "unscoped"
+    assert request["project"] == "ops-metis"
+    assert request["project_scope_kind"] == "agent_ops"
     assert request["project"] not in {"hermes", "metis"}
-    assert request["project_provenance"] == "unknown_fallback"
+    assert request["project_provenance"] == "provider_metadata"
     assert request["public_summary"]["project"] == request["project"]
 
 
@@ -153,15 +153,16 @@ def test_cli_hermes_capture_uses_spool_scoped_sticky_state(tmp_path, monkeypatch
     assert SESSION_ID not in state_path.read_text(encoding="utf-8")
 
 
-def test_hermes_migration_self_fallback_becomes_unresolved_with_migration_provenance(tmp_path):
+def test_hermes_migration_self_fallback_becomes_profile_scoped_agent_ops_label(tmp_path):
     db = _make_store(tmp_path / "state.db")
 
     request = build_hermes_migration_request(db, SESSION_ID, project="hermes", profile="metis")
 
-    assert request["project"].startswith("unresolved-hermes-")
+    assert request["project"] == "ops-metis"
     assert request["project"] != "hermes"
-    assert request["project_provenance"] == "migration_fallback"
-    assert request["public_summary"]["project_provenance"] == "migration_fallback"
+    assert request["project_scope_kind"] == "agent_ops"
+    assert request["project_provenance"] == "provider_metadata"
+    assert request["public_summary"]["project_provenance"] == "provider_metadata"
 
 
 def test_migration_empty_or_provider_fallback_becomes_unresolved_for_jsonl_provider(tmp_path):
