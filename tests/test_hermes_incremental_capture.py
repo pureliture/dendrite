@@ -528,6 +528,52 @@ def test_partial_inplace_repair_is_detected_by_positional_rotation(tmp_path):
     assert converged["captures_enqueued"] == 0
 
 
+def test_positional_evidence_reestablished_after_reset_detects_second_repair(tmp_path):
+    """exact-content restore 후에도 full scan이 positional evidence를 새 generation에
+    재확립하므로, 그 이후의 in-place repair도 다시 검출된다. delivery ledger와 분리된
+    증거가 없으면 reset 후 surviving row는 dedupe만 되고 무방비로 남는다."""
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    original_rows = [
+        _row("user", f"synthetic evidence row {index}", f"uid-evidence-{index}", timestamp=index * 10)
+        for index in range(1, 6)
+    ]
+    db = _default_store(home, original_rows)
+    _age_store(db)
+    assert _reconcile(home, spool)["captures_enqueued"] == 1
+    report, _ingress = _drain(spool)
+    assert report["status"] == "queued"
+    assert _reconcile(home, spool)["captures_enqueued"] == 0
+
+    # exact-content restore: file을 교체하지만 내용은 동일하다. reset 검출 후
+    # surviving row는 stable key dedupe로 재배송되지 않는다.
+    replacement = tmp_path / "replacement.db"
+    _write_hermes_store(replacement, original_rows)
+    os.replace(replacement, db)
+    _age_store(db)
+    reset = _reconcile(home, spool)
+    assert reset["generation_reset_count"] == 1
+    assert reset["captures_enqueued"] == 0  # stable key dedupe
+
+    # 이 시점에서 surviving row의 positional evidence는 새 generation에 재확립됐어야 한다.
+    # scan이 shipped로 분류하는 즉시 확립되므로 delivery 재발생은 필요없다.
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE messages SET content = ?, display_identity = ? WHERE rowid = 3",
+        ("synthetic second repair alien", hashlib.sha256(b"second-repair").digest()),
+    )
+    conn.commit()
+    conn.close()
+    _age_store(db)
+
+    second = _reconcile(home, spool)
+    assert second["generation_reset_count"] == 1
+    # alien content는 미배송이므로 capture되고 수렴한다.
+    drain_report, ingress = _drain(spool)
+    assert drain_report["status"] == "queued"
+    assert "synthetic second repair alien" in ingress.calls[0]["packed"].body
+
+
 def test_old_schema_inplace_reimport_uses_length_signal_and_documents_residual(tmp_path):
     """old schema의 in-place reimport: content length가 바뀌면 positional length 신호가
     검출한다. length 보존 rewrite는 local metadata로 검출 불가 — bounded detection."""
