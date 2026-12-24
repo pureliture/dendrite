@@ -139,7 +139,7 @@ def _pending_delivery_candidate(path: Path) -> _PendingDeliveryCandidate:
     )
 
 
-def _delivery_claim_choice(candidates: list[_PendingDeliveryCandidate]) -> _PendingDeliveryCandidate:
+def _delivery_claim_choices(candidates: list[_PendingDeliveryCandidate]) -> list[_PendingDeliveryCandidate]:
     choices: list[tuple[float, str, _PendingDeliveryCandidate]] = []
     groups: dict[tuple[str, str, str, str, str], list[_PendingDeliveryCandidate]] = {}
     for candidate in candidates:
@@ -161,7 +161,12 @@ def _delivery_claim_choice(candidates: list[_PendingDeliveryCandidate]) -> _Pend
             representative = max(group, key=lambda candidate: candidate.recency)
         oldest_in_group = min(candidate.mtime for candidate in group)
         choices.append((oldest_in_group, representative.path.name, representative))
-    return min(choices, key=lambda choice: (choice[0], choice[1]))[2]
+    return [
+        candidate
+        for _group_order, _path_name, candidate in sorted(
+            choices, key=lambda choice: (choice[0], choice[1])
+        )
+    ]
 
 
 def _retry_deferred(request: dict | None, now: float) -> bool:
@@ -182,20 +187,20 @@ def _claim_delivery_candidate(capture_spool: TranscriptCaptureSpool) -> Path:
         if not pending:
             raise FileNotFoundError("no pending transcript capture requests")
         now = time()
-        candidates = [
-            candidate
-            for candidate in (_pending_delivery_candidate(path) for path in pending)
-            if not _retry_deferred(candidate.request, now)
-        ]
-        if not candidates:
-            # 매 후보가 아직 due가 아닌 time-deferred retry다. 대기는 실패가
+        candidates = [_pending_delivery_candidate(path) for path in pending]
+        # deferred 판정은 중복 그룹 대표 선택 뒤에 적용한다. 대표가 아직 due가
+        # 아니면 그룹 전체를 건너뛰어 older member가 newest-first를 우회하지 않게 한다.
+        for choice in _delivery_claim_choices(candidates):
+            if _retry_deferred(choice.request, now):
+                continue
+            try:
+                return capture_spool.claim(choice.path)
+            except FileNotFoundError:
+                break
+        else:
+            # 매 그룹의 대표가 아직 due가 아닌 time-deferred retry다. 대기는 실패가
             # 아니므로 drain은 idle로 수렴한다.
             raise FileNotFoundError("no due transcript capture requests")
-        choice = _delivery_claim_choice(candidates)
-        try:
-            return capture_spool.claim(choice.path)
-        except FileNotFoundError:
-            continue
 
 
 def _supersede_older_pending(
