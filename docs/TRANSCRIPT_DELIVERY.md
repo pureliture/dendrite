@@ -35,6 +35,8 @@ tick의 `processing/` 항목을 `pending/`으로 회수하고 저장된 snapshot
 종료 경계 직전 `pending/` 재확인으로 teardown race를 완화한다. 실행 중인 유효 프로세스가
 있으면 새 consumer는 `already_running`으로 건너뛰고, 죽은 PID나 TTL 초과 hang 락만
 `.transcript-drain.reclaim.lock` 이중 확인 후 원자 교체(`os.replace`)로 안전 회수한다.
+오래 걸리는 비식별화·분할·조각 POST에서 진행이 관측될 때는 잠금 메타데이터를 갱신해
+정상 실행 중인 drain이 TTL만 오래됐다는 이유만으로 회수되지 않게 한다.
 정상 해제 시에는 락 파일을 `unlink()`하지 않고 `0`바이트로 truncate한다.
 
 손상된 JSON이나 비-UTF8 파일이 `pending/`에 유입되어 파싱·검증에 실패하더라도
@@ -51,11 +53,24 @@ tick의 `processing/` 항목을 `pending/`으로 회수하고 저장된 snapshot
 고정한다. 디렉터리 권한은 `0700`, 파일은 `0600`이다. provider hook은 여전히
 locator-only capture request만 만든다. 본문은 drain이 만든 별도 outbox에만 저장한다.
 
-한 tick의 `--max-items`는 capture 처리 수와 POST 시도 수를 모두 제한한다.
-예산을 다 쓰면 다음 조각 위치를 capture request에 원자적으로 기록하고 pending으로
+한 tick의 `--max-items`는 capture 처리 수를 제한하고, 별도 part 예산(기본 300)이
+POST 시도 수를 제한한다. `--timeout-seconds`는 전체 drain process lifetime이 아니라
+각 ingress HTTP 요청의 timeout이다. part 예산을 다 쓰면 다음 조각 위치를 capture request에 원자적으로 기록하고 pending으로
 돌려놓는다. 전송 중 원본이 늘어나거나 삭제돼도 해당 capture의 조각은 바뀌지 않는다.
 새 hook으로 생긴 다음 capture는 그 시점의 전체 전사를 별도 snapshot으로 만든다.
 capture 사이의 delta 전송이나 서버 측 snapshot 선택 정책은 이번 변경에 포함하지 않는다.
+
+같은 provider session이면서 같은 source locator를 가리키는 pending capture가 여러 개면
+drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress가 없으면 가장 최신 capture를 먼저 전송하고, 이미
+`delivery.next_part`가 있는 capture가 있으면 더 새로운 중복보다 그 진행 중인 전송을 먼저
+끝낸다. 진행 중인 capture가 여러 개면 더 많은 조각을 보낸 capture를 우선한다. 이렇게
+계속 커지는 세션의 새 capture가 부분 전송을 계속 뒤로 미는 starvation을 막는다.
+
+전송이 **성공적으로 끝난 뒤에만**, 그 capture보다 오래된 같은 session의 pending 중복은
+`delivery_superseded` 메타데이터와 함께 `acked`로 정리하고 해당 stale snapshot을 제거한다.
+이 superseded ack는 오래된 capture 본문을 그대로 보냈다는 뜻이 아니라, 전체 전사 capture
+의미상 최신 완료본이 그 시점 capture를 대체했다는 뜻이다. 최신 전송이 실패하거나 더
+새로운 pending capture가 있거나 source locator가 다르면 supersede하지 않는다.
 
 각 조각 수락 직후 진행 위치를 기록한다. 중간 실패는 수락되지 않은 조각부터 재시도한다.
 서버 수락 뒤 응답이나 checkpoint 기록을 잃으면 같은 본문·idempotency key로 재전송해
@@ -69,6 +84,9 @@ ack와 snapshot 제거 사이에서 프로세스가 죽으면 snapshot 파일이
 기존 보고 필드 `queued_count`는 해당 tick에서 전체 전송을 마친 capture 수를 유지한다.
 `queued_part_count`는 수락된 조각 수, `delivery_pending_count`는 POST 예산 때문에
 다음 tick으로 넘긴 capture 수다. 일부 조각만 보낸 tick은 `queued_count=0`일 수 있다.
+`delivery_snapshot_created_count`는 새 snapshot을 만든 capture 수,
+`delivery_snapshot_resumed_count`는 기존 snapshot/checkpoint를 재사용한 capture 수,
+`superseded_pending_count`는 완료된 최신 전송 뒤 정리된 오래된 pending 중복 수다.
 
 ## 적용 범위와 기존 누락
 

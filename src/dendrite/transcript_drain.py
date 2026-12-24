@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from .capture_spool import TranscriptCaptureSpool
 from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
 from .providers.normalize import validate_capture_request
@@ -20,12 +22,178 @@ from .drain_builder import PackedTranscriptDocument, queue_source
 from .drain_utils import classify_error as _classify_error
 from .drain_utils import failure_record as _failure_record
 from .drain_utils import is_recoverable_error_class as _is_recoverable_error_class
+from .drain_utils import now_iso as _now_iso
 from .drain_utils import sha256 as _sha256
 
 DRAIN_SCHEMA_VERSION = "dendrite_transcript_drain_result.v1"
 PARSER_VERSION = "dendrite-thin-transcript-drain.v2"
 MAX_DELIVERY_ATTEMPTS = 8
 _DEFAULT_MAX_PARTS_PER_TICK = 300
+
+
+@dataclass(frozen=True)
+class _PendingDeliveryCandidate:
+    path: Path
+    request: dict | None
+    mtime: float
+    identity: tuple[str, str, str, str, str] | None
+    recency: tuple[float, float, str]
+    progress_state: str
+    next_part: int
+
+
+def _capture_observed_timestamp(request: dict) -> float | None:
+    values = [request.get("observed_at")]
+    public_summary = request.get("public_summary")
+    if isinstance(public_summary, dict):
+        values.append(public_summary.get("observed_at"))
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _capture_identity(request: dict) -> tuple[str, str, str, str, str] | None:
+    provider = request.get("provider")
+    if not isinstance(provider, str) or not provider:
+        return None
+    profile = request.get("hermes_profile")
+    profile_key = profile if isinstance(profile, str) else ""
+    locator = request.get("source_locator")
+    locator_hash = ""
+    if isinstance(locator, dict) and isinstance(locator.get("locator_hash"), str):
+        locator_hash = locator["locator_hash"]
+    session_id = request.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        return (provider, profile_key, "session", session_id, locator_hash)
+    session_id_hash = request.get("session_id_hash")
+    if isinstance(session_id_hash, str) and session_id_hash:
+        return (provider, profile_key, "session_hash", session_id_hash, locator_hash)
+    if locator_hash:
+        return (provider, profile_key, "locator", locator_hash, locator_hash)
+    return None
+
+
+def _capture_progress(request: dict) -> tuple[str, int]:
+    if "delivery" not in request:
+        return ("none", 0)
+    progress = request.get("delivery")
+    if not isinstance(progress, dict):
+        return ("invalid", 0)
+    next_part = progress.get("next_part")
+    snapshot_hash = progress.get("snapshot_hash")
+    if type(next_part) is not int or next_part < 0 or not isinstance(snapshot_hash, str) or not snapshot_hash:
+        return ("invalid", 0)
+    return ("active", next_part)
+
+
+def _pending_delivery_candidate(path: Path) -> _PendingDeliveryCandidate:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError("capture request must be a JSON object")
+        validate_capture_request(request)
+    except (OSError, UnicodeDecodeError, TypeError, ValueError):
+        return _PendingDeliveryCandidate(path, None, mtime, None, (0.0, mtime, path.name), "invalid", 0)
+    observed = _capture_observed_timestamp(request)
+    recency = (observed if observed is not None else mtime, mtime, path.name)
+    progress_state, next_part = _capture_progress(request)
+    return _PendingDeliveryCandidate(
+        path,
+        request,
+        mtime,
+        _capture_identity(request),
+        recency,
+        progress_state,
+        next_part,
+    )
+
+
+def _delivery_claim_choice(candidates: list[_PendingDeliveryCandidate]) -> _PendingDeliveryCandidate:
+    choices: list[tuple[float, str, _PendingDeliveryCandidate]] = []
+    groups: dict[tuple[str, str, str, str, str], list[_PendingDeliveryCandidate]] = {}
+    for candidate in candidates:
+        if candidate.identity is None:
+            choices.append((candidate.mtime, candidate.path.name, candidate))
+        else:
+            groups.setdefault(candidate.identity, []).append(candidate)
+    for group in groups.values():
+        invalid = [candidate for candidate in group if candidate.progress_state == "invalid"]
+        active = [candidate for candidate in group if candidate.progress_state == "active"]
+        if invalid:
+            representative = min(invalid, key=lambda candidate: (candidate.mtime, candidate.path.name))
+        elif active:
+            representative = max(
+                active,
+                key=lambda candidate: (candidate.next_part, candidate.recency),
+            )
+        else:
+            representative = max(group, key=lambda candidate: candidate.recency)
+        oldest_in_group = min(candidate.mtime for candidate in group)
+        choices.append((oldest_in_group, representative.path.name, representative))
+    return min(choices, key=lambda choice: (choice[0], choice[1]))[2]
+
+
+def _claim_delivery_candidate(capture_spool: TranscriptCaptureSpool) -> Path:
+    while True:
+        pending = capture_spool.pending_files()
+        if not pending:
+            raise FileNotFoundError("no pending transcript capture requests")
+        choice = _delivery_claim_choice([_pending_delivery_candidate(path) for path in pending])
+        try:
+            return capture_spool.claim(choice.path)
+        except FileNotFoundError:
+            continue
+
+
+def _supersede_older_pending(
+    capture_spool: TranscriptCaptureSpool,
+    outbox: TranscriptOutbox,
+    delivered_request: dict,
+    snapshot_hash: str,
+) -> tuple[int, int]:
+    identity = _capture_identity(delivered_request)
+    delivered_at = _capture_observed_timestamp(delivered_request)
+    if identity is None or delivered_at is None:
+        return (0, 0)
+    superseded = failures = 0
+    try:
+        pending_paths = capture_spool.pending_files()
+    except OSError:
+        return (0, 1)
+    for path in pending_paths:
+        candidate = _pending_delivery_candidate(path)
+        if candidate.request is None or candidate.identity != identity:
+            continue
+        candidate_at = _capture_observed_timestamp(candidate.request)
+        if candidate_at is None or candidate_at >= delivered_at:
+            continue
+        request_id = str(candidate.request.get("request_id") or "")
+        record = {
+            "superseded_by_request_id": str(delivered_request["request_id"]),
+            "superseded_by_snapshot_hash": snapshot_hash,
+            "superseded_at": _now_iso(),
+        }
+        try:
+            capture_spool.ack_pending_with_fields(path, {"delivery_superseded": record})
+            if request_id:
+                try:
+                    outbox.discard(request_id)
+                except OSError:
+                    pass
+            superseded += 1
+        except (OSError, TypeError, ValueError):
+            failures += 1
+    return (superseded, failures)
+
 
 __all__ = [
     "PackedTranscriptDocument",
@@ -39,17 +207,17 @@ __all__ = [
 ]
 
 
-def build_drain_document(request: dict) -> PackedTranscriptDocument:
-    documents = build_drain_documents(request)
+def build_drain_document(request: dict, *, progress_callback=None) -> PackedTranscriptDocument:
+    documents = build_drain_documents(request, progress_callback=progress_callback)
     if len(documents) != 1:
         raise ValueError("transcript_requires_multiple_parts")
     return documents[0]
 
 
-def build_drain_documents(request: dict) -> list[PackedTranscriptDocument]:
+def build_drain_documents(request: dict, *, progress_callback=None) -> list[PackedTranscriptDocument]:
     from .drain_builder import build_drain_documents as _build
 
-    return _build(request)
+    return _build(request, progress_callback=progress_callback)
 
 
 def _evaluate_warning_safe(root: Path, threshold_seconds: float) -> dict:
@@ -57,6 +225,23 @@ def _evaluate_warning_safe(root: Path, threshold_seconds: float) -> dict:
         return evaluate_stale_spool_warning(root, threshold_seconds=threshold_seconds)
     except (OSError, ValueError):
         return {"stale_spool_warning": False, "stale_spool_count": 0, "oldest_age_seconds": 0}
+
+
+def _throttled_lock_heartbeat(lock: DrainLock, *, interval_seconds: float = 1.0):
+    last_refresh = 0.0
+
+    def heartbeat() -> None:
+        nonlocal last_refresh
+        now = monotonic()
+        if now - last_refresh < interval_seconds:
+            return
+        try:
+            lock.refresh()
+        except OSError as exc:
+            raise RuntimeError("delivery_state_unavailable") from exc
+        last_refresh = now
+
+    return heartbeat
 
 
 def _drain_status_from_counts(
@@ -125,10 +310,12 @@ def drain_transcript_spool_once(
                 stale_lock_recovered=lock_result.stale_recovered,
                 stale_lock_reason=lock_result.stale_reason,
             )
+        progress_callback = _throttled_lock_heartbeat(lock)
         report = _drain_transcript_spool_once(
             capture_spool=capture_spool, ingress=ingress, target_profile=target_profile,
             max_items=max_items, max_parts_per_tick=max_parts_per_tick,
             requeue_recoverable_quarantine=requeue_recoverable_quarantine,
+            progress_callback=progress_callback,
         )
         # Teardown race mitigation: if new pending items arrived before release and
         # budget remains, run one follow-up pass within remaining limits.
@@ -147,6 +334,7 @@ def drain_transcript_spool_once(
                     max_items=remaining_items,
                     max_parts_per_tick=remaining_parts,
                     requeue_recoverable_quarantine=False,
+                    progress_callback=progress_callback,
                 )
                 for key in (
                     "attempted_count",
@@ -154,6 +342,10 @@ def drain_transcript_spool_once(
                     "queued_part_count",
                     "post_attempt_count",
                     "delivery_pending_count",
+                    "delivery_snapshot_created_count",
+                    "delivery_snapshot_resumed_count",
+                    "superseded_pending_count",
+                    "supersede_failed_count",
                     "quarantined_count",
                     "retry_pending_count",
                 ):
@@ -209,11 +401,14 @@ def _drain_transcript_spool_once(
     target_profile: str, max_items: int = 20,
     max_parts_per_tick: int = _DEFAULT_MAX_PARTS_PER_TICK,
     requeue_recoverable_quarantine: bool = False,
+    progress_callback=None,
 ) -> dict:
     requeued = 0
     if requeue_recoverable_quarantine:
         requeued = capture_spool.requeue_recoverable_quarantine(max_items=max(max_items, 0))
     attempted = queued = queued_parts = delivery_pending = quarantined = retry_pending = post_attempts = 0
+    snapshot_created = snapshot_resumed = 0
+    superseded_pending = supersede_failed = 0
     part_budget = max(max_parts_per_tick, 0)
     network_used = False
     last_status = "idle"
@@ -223,15 +418,19 @@ def _drain_transcript_spool_once(
         if part_budget <= 0:
             break
         try:
-            claimed = capture_spool.claim_next()
+            claimed = _claim_delivery_candidate(capture_spool)
         except FileNotFoundError:
             break
         attempted += 1
         try:
             request = validate_capture_request(json.loads(claimed.read_text(encoding="utf-8")))
-            outbox, snapshot_hash, documents, next_part, transport_source = _prepare_delivery(
-                capture_spool, claimed, request, target_profile
+            outbox, snapshot_hash, documents, next_part, transport_source, created_snapshot = _prepare_delivery(
+                capture_spool, claimed, request, target_profile, progress_callback=progress_callback
             )
+            if created_snapshot:
+                snapshot_created += 1
+            else:
+                snapshot_resumed += 1
             while next_part < len(documents) and part_budget > 0:
                 packed = documents[next_part]
                 content_hash = _sha256(packed.body)
@@ -249,6 +448,8 @@ def _drain_transcript_spool_once(
                 queued_parts += 1
                 next_part += 1
                 _checkpoint_delivery(capture_spool, claimed, snapshot_hash, next_part)
+                if progress_callback is not None:
+                    progress_callback()
                 last_status = str(enqueue.get("status") or "queued") if isinstance(enqueue, dict) else "queued"
             if next_part == len(documents):
                 capture_spool.ack(claimed)
@@ -257,6 +458,11 @@ def _drain_transcript_spool_once(
                     outbox.discard(str(request["request_id"]))
                 except OSError:
                     pass
+                newly_superseded, supersede_failures = _supersede_older_pending(
+                    capture_spool, outbox, request, snapshot_hash
+                )
+                superseded_pending += newly_superseded
+                supersede_failed += supersede_failures
             else:
                 # Budget deferral is progress, not a failure: no attempt bump
                 # and no quarantine. The marker distinguishes these requests
@@ -306,6 +512,10 @@ def _drain_transcript_spool_once(
         "queued_part_count": queued_parts,
         "post_attempt_count": post_attempts,
         "delivery_pending_count": delivery_pending,
+        "delivery_snapshot_created_count": snapshot_created,
+        "delivery_snapshot_resumed_count": snapshot_resumed,
+        "superseded_pending_count": superseded_pending,
+        "supersede_failed_count": supersede_failed,
         "quarantined_count": quarantined,
         "retry_pending_count": retry_pending,
         "requeued_recoverable_count": requeued,
@@ -327,22 +537,29 @@ def _checkpoint_delivery(
 
 
 def _prepare_delivery(
-    capture_spool: TranscriptCaptureSpool, claimed: Path, request: dict, target_profile: str
-) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int, dict[str, str]]:
+    capture_spool: TranscriptCaptureSpool,
+    claimed: Path,
+    request: dict,
+    target_profile: str,
+    *,
+    progress_callback=None,
+) -> tuple[TranscriptOutbox, str, list[PackedTranscriptDocument], int, dict[str, str], bool]:
     try:
         outbox = TranscriptOutbox(capture_spool.root / "outbox")
         snapshot = outbox.load(str(request["request_id"]))
         progress = request.get("delivery")
+        created_snapshot = False
         if snapshot is None:
             if progress is not None:
                 raise ValueError("delivery_snapshot_missing")
-            documents = build_drain_documents(request)
+            documents = build_drain_documents(request, progress_callback=progress_callback)
             snapshot = outbox.create(
                 str(request["request_id"]),
                 target_profile=target_profile,
                 documents=[asdict(part) for part in documents],
                 source=_snapshot_source_if_required(request, documents),
             )
+            created_snapshot = True
         if snapshot.get("schema_version") == LEGACY_SNAPSHOT_SCHEMA_VERSION:
             transport_source = queue_source(request)
         else:
@@ -361,7 +578,7 @@ def _prepare_delivery(
                 raise ValueError("delivery_progress_invalid")
         else:
             _checkpoint_delivery(capture_spool, claimed, snapshot["snapshot_hash"], 0)
-        return outbox, snapshot["snapshot_hash"], documents, next_part, transport_source
+        return outbox, snapshot["snapshot_hash"], documents, next_part, transport_source, created_snapshot
     except OSError as exc:
         raise RuntimeError("delivery_state_unavailable") from exc
 
@@ -455,7 +672,19 @@ def drain_transcript_spools_once(
         if report.get("stale_spool_warning"):
             stale_spool_warning = True
         stale_spool_count += int(report.get("stale_spool_count") or 0)
-        for key in ("attempted_count", "queued_count", "queued_part_count", "post_attempt_count", "delivery_pending_count", "quarantined_count", "retry_pending_count"):
+        for key in (
+            "attempted_count",
+            "queued_count",
+            "queued_part_count",
+            "post_attempt_count",
+            "delivery_pending_count",
+            "delivery_snapshot_created_count",
+            "delivery_snapshot_resumed_count",
+            "superseded_pending_count",
+            "supersede_failed_count",
+            "quarantined_count",
+            "retry_pending_count",
+        ):
             totals[key] += int(report.get(key) or 0)
         if report.get("last_status") != "idle":
             last_status = str(report.get("last_status") or "")
@@ -469,6 +698,10 @@ def drain_transcript_spools_once(
             "queued_part_count": parts,
             "post_attempt_count": report.get("post_attempt_count"),
             "delivery_pending_count": report.get("delivery_pending_count"),
+            "delivery_snapshot_created_count": report.get("delivery_snapshot_created_count"),
+            "delivery_snapshot_resumed_count": report.get("delivery_snapshot_resumed_count"),
+            "superseded_pending_count": report.get("superseded_pending_count"),
+            "supersede_failed_count": report.get("supersede_failed_count"),
             "quarantined_count": report.get("quarantined_count"),
             "retry_pending_count": report.get("retry_pending_count"),
             "last_error_class": report.get("last_error_class"),
@@ -492,6 +725,10 @@ def drain_transcript_spools_once(
         "queued_part_count": totals["queued_part_count"],
         "post_attempt_count": totals["post_attempt_count"],
         "delivery_pending_count": totals["delivery_pending_count"],
+        "delivery_snapshot_created_count": totals["delivery_snapshot_created_count"],
+        "delivery_snapshot_resumed_count": totals["delivery_snapshot_resumed_count"],
+        "superseded_pending_count": totals["superseded_pending_count"],
+        "supersede_failed_count": totals["supersede_failed_count"],
         "quarantined_count": totals["quarantined_count"],
         "retry_pending_count": totals["retry_pending_count"],
         "requeued_recoverable_count": requeued_total,

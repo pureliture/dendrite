@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import fcntl
+import random
 import re
 import sqlite3
 from dataclasses import asdict
@@ -13,8 +14,9 @@ from dendrite.redaction import redact_public_ingress_text
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.providers.normalize import normalize_provider_capture_request
 from dendrite.transcript_drain import drain_transcript_spool_once
+from dendrite.drain_lock import DrainLock
 from dendrite.drain_builder import build_drain_document, build_drain_documents
-from dendrite.drain_builder import MAX_TRANSCRIPT_BODY_CHARS, adapter_for
+from dendrite.drain_builder import MAX_TRANSCRIPT_BODY_CHARS, adapter_for, split_source
 from dendrite.transcript_ingest import IngressQueueClient
 from dendrite.transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION
 
@@ -90,6 +92,84 @@ def test_parts_preserve_all_redacted_text_and_positions(tmp_path, text):
             build_drain_document(request)
     else:
         assert build_drain_document(request) == parts[0]
+
+
+def test_build_reports_progress_while_reading_and_partitioning(tmp_path):
+    source = tmp_path / "session.jsonl"
+    source.write_text("message\n" * 1000, encoding="utf-8")
+    events = []
+    parts = build_drain_documents(_request(source), progress_callback=lambda: events.append("progress"))
+    assert parts
+    assert events
+
+
+def _reference_split_source(text, budget):
+    if not text:
+        return [(0, 0)]
+    spans = []
+    start = 0
+    while start < len(text):
+        end, used = start, 0
+        while end < len(text):
+            char = text[end]
+            code = ord(char)
+            if char in ('"', "\\", "\b", "\f", "\n", "\r", "\t"):
+                cost = 2
+            elif code > 0xFFFF:
+                cost = 12
+            elif code < 32 or code >= 127:
+                cost = 6
+            else:
+                cost = 1
+            if used + cost > budget:
+                break
+            used += cost
+            end += 1
+        if end == start:
+            raise ValueError("document_part_too_large")
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline >= start + (end - start) // 2:
+                end = newline + 1
+        spans.append((start, end))
+        start = end
+    return spans
+
+
+def test_split_source_matches_char_by_char_reference_encoding():
+    rng = random.Random(20261223)
+    alphabet = ["a", "\n", '"', "\\", "\t", "\r", "\b", "\f", "한", "🙂", "\x00", "\x1f", "~", "é"]
+    for _ in range(500):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 240)))
+        budget = rng.randrange(12, 180)
+        try:
+            expected = _reference_split_source(text, budget)
+        except ValueError:
+            with pytest.raises(ValueError, match="document_part_too_large"):
+                split_source(text, budget)
+        else:
+            assert split_source(text, budget) == expected
+
+
+def test_drain_preparation_progress_renews_the_drain_lock(tmp_path, monkeypatch):
+    source = tmp_path / "session.jsonl"
+    source.write_text("message\n" * 1000, encoding="utf-8")
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_request(source))
+    refreshes = []
+    refresh = DrainLock.refresh
+
+    def spy_refresh(self):
+        refreshes.append(self.root)
+        return refresh(self)
+
+    monkeypatch.setattr(DrainLock, "refresh", spy_refresh)
+    report = drain_transcript_spool_once(
+        capture_spool=spool, ingress=RecordingIngress(), target_profile="index-transcript-memory"
+    )
+
+    assert report["queued_count"] == 1
+    assert spool.root in refreshes
 
 
 def test_redaction_happens_before_any_partition(tmp_path):
