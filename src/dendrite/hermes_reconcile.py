@@ -43,6 +43,16 @@ from .transcript_source import readonly_wal_connection
 
 RECONCILE_SCHEMA_VERSION = "dendrite_hermes_session_reconcile_result.v1"
 DEFAULT_DEBOUNCE_SECONDS = 240.0
+# debounce는 정확성 장치가 아니라 효율 장치다 — scan은 read-only WAL snapshot이라
+# hot store를 읽어도 일관되고, monotonic rowid cursor가 mid-write partial 상태를
+# 뒤따라 capture하므로 correctness는 debounce와 무관하다. debounce가 보호하는 것은
+# 진행 중인 대화를 매 run 조각내며 capture/scan하는 amplification과 window cadence다
+# (-wal/-shm companion mtime까지 보는 것이 write-in-flight 회피 의도의 증거).
+# 그러나 영구 hot store는 debounce window를 한 번도 벗어나지 못해 scan이 무기한
+# starvation되고, 이 경우 backlog는 capture되지 않는다. 연속 debounce skip이 이
+# 상한을 넘으면 효율 비용(성장 중인 transcript의 잦은 partial capture)을 감수하고
+# scan을 강행한다 — 어떤 store도 이 시간 안에는 반드시 한 번 scan된다.
+DEFAULT_STARVATION_SECONDS = 900.0
 DEFAULT_MAX_CAPTURES = 25
 DEFAULT_MAX_RANGE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024
@@ -114,6 +124,7 @@ def reconcile_hermes_sessions(
     profiles: list[str] | tuple[str, ...] | None = None,
     adopt_current: bool = False,
     debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+    starvation_seconds: float = DEFAULT_STARVATION_SECONDS,
     max_captures: int = DEFAULT_MAX_CAPTURES,
     max_range_bytes: int = DEFAULT_MAX_RANGE_BYTES,
     max_pending_bytes: int = DEFAULT_MAX_PENDING_BYTES,
@@ -124,6 +135,8 @@ def reconcile_hermes_sessions(
     """Hermes store를 한 번 scan하고 bounded incremental capture request를 enqueue한다."""
     if debounce_seconds < 0:
         raise ValueError("debounce_seconds must be non-negative")
+    if starvation_seconds < 0:
+        raise ValueError("starvation_seconds must be non-negative")
     if max_captures <= 0:
         raise ValueError("max_captures must be positive")
     if max_range_bytes <= 0:
@@ -206,9 +219,18 @@ def reconcile_hermes_sessions(
                     error_hit("source_unreadable")
                     continue
                 if debounce_seconds and now_timestamp - mtime < debounce_seconds:
-                    report["profiles_skipped_debounce"] += 1
-                    continue
+                    # 영구 hot store는 debounce를 영원히 벗어나지 못한다. skip streak이
+                    # starvation 상한을 넘으면 scan을 강행해 liveness를 보장한다.
+                    skip_since = cursor_store.profile_debounce_skip_since(store.profile)
+                    starved = skip_since is not None and now_timestamp - skip_since >= starvation_seconds
+                    if not starved:
+                        report["profiles_skipped_debounce"] += 1
+                        if not dry_run:
+                            cursor_store.record_profile_debounce_skip(store.profile, now=now_timestamp)
+                        continue
                 report["profiles_scanned"] += 1
+                if not dry_run:
+                    cursor_store.clear_profile_debounce_skip(store.profile)
                 try:
                     scans = scan_hermes_store_sessions(store)
                 except (OSError, sqlite3.Error, ValueError):
@@ -603,6 +625,13 @@ def _reconcile_session(
         try:
             with closing(readonly_wal_connection(scan.store_path)) as conn:
                 conn.row_factory = sqlite3.Row
+                # enqueue 예산(max_captures)이 0이어도 planning cap은 최소 1로 둔다.
+                # 예산 0 scan은 capture 판정 자체가 불가능한데, max_segments=0이면
+                # segment가 구조적으로 닫히지 않아 rows만 scan되고 plan.segments가
+                # 비어 idle backoff가 오발화한다. backlog가 큰 정상 운영에서는 매 run
+                # 예산이 소진되므로, 예산 소진을 근거로 한 idle-marking은 수렴을 멈춘다.
+                # cap=1이면 scan은 첫 window 경계까지만 읽고 capture-worthy 존재 여부라는
+                # 정확한 신호만 얻는다 — enqueue는 여전히 예산으로 제한된다.
                 plan = plan_capture_segments(
                     conn,
                     scan.session_id,
@@ -610,7 +639,7 @@ def _reconcile_session(
                     shipped_keys=existing_keys,
                     coverage_intervals=session_coverage,
                     max_range_bytes=max_range_bytes,
-                    max_segments=max_captures,
+                    max_segments=max(max_captures, 1),
                     max_rowid=scan.max_rowid,
                     max_transcript_bytes=max_transcript_bytes,
                 )

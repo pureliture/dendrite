@@ -152,6 +152,30 @@ def _age_store(path: Path, *, seconds: int = 900) -> None:
     os.utime(path, (old, old))
 
 
+def _append_store_session(path: Path, session_id: str, rows: list[dict]) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        active_count = sum(1 for row in rows if row.get("active", 1) == 1)
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, ended_at, message_count, cwd, git_repo_root, last_activity_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                1.0,
+                None,
+                active_count,
+                None,
+                None,
+                max((float(row["timestamp"]) for row in rows), default=1.0),
+            ),
+        )
+        for row in rows:
+            _insert_fixture_message(conn, session_id, row)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _default_store(home: Path, rows: list[dict], **kwargs) -> Path:
     return _write_hermes_store(home / "state.db", rows, **kwargs)
 
@@ -944,6 +968,40 @@ def test_scan_backoff_skips_static_sessions_and_resumes_on_change(tmp_path):
     assert resumed["scan_backoff_skipped_count"] == 0
 
 
+def test_budget_exhausted_scan_does_not_idle_mark_or_starve_sessions(tmp_path):
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(
+        home,
+        [_row("user", "synthetic budget first", "uid-budget-first", timestamp=10)],
+        session_id="budget-session-first",
+    )
+    for index in range(2):
+        _append_store_session(
+            db,
+            f"budget-session-rest-{index}",
+            [_row("user", f"synthetic budget rest {index}", f"uid-budget-rest-{index}", timestamp=10)],
+        )
+    _age_store(db)
+
+    # run 예산 1이면 첫 세션만 capture되고 나머지 둘은 예산 0으로 scan된다.
+    # 예산 소진은 capture-worthy 판정의 근거가 될 수 없으므로 idle backoff가 걸리면 안 된다.
+    first = _reconcile(home, spool, max_captures=1)
+    assert first["captures_enqueued"] == 1
+    idle_states = [
+        (row["session_id_hash"], row["scan_idle_count"], row["scan_skip_remaining"])
+        for row in _cursor_rows(spool)["sessions"]
+    ]
+    assert len(idle_states) == 3
+    assert all(idle == 0 and skip == 0 for _hash, idle, skip in idle_states), idle_states
+
+    # backoff 없이 due가 유지되므로 다음 run에서 예산이 나머지 세션으로 흐른다.
+    second = _reconcile(home, spool, max_captures=1)
+    assert second["captures_enqueued"] == 1
+    assert second["scan_backoff_skipped_count"] == 0
+    assert second["sessions_due"] >= 1
+
+
 def test_same_logical_window_retry_collapses_to_same_request_id(tmp_path):
     home = tmp_path / "hermes-home"
     spool = tmp_path / "spool"
@@ -1341,6 +1399,41 @@ def test_store_debounce_uses_wal_companion_mtime(tmp_path):
 
     assert report["profiles_scanned"] == 0
     assert report["profiles_skipped_debounce"] == 1
+
+
+def test_hot_profile_debounce_starvation_is_bounded(tmp_path):
+    home = tmp_path / "hermes-home"
+    spool = tmp_path / "spool"
+    db = _default_store(home, [_row("user", "synthetic starvation", "uid-starvation", timestamp=10)])
+
+    # 영구 hot store를 모사한다 — 매 run 직전에 write가 일어난 것처럼 mtime을 갱신한다.
+    # debounce 보호는 유지되지만, starvation 상한을 넘으면 scan이 강제로 재개돼야 한다.
+    base = 1_700_000_000.0
+
+    def _hot_run(offset: float):
+        import time as _time
+
+        now = base + offset
+        os.utime(db, (now, now))
+        return _reconcile(home, spool, debounce_seconds=240, starvation_seconds=900, now=now)
+
+    first = _hot_run(0)
+    assert first["profiles_skipped_debounce"] == 1
+    assert first["captures_enqueued"] == 0
+
+    # starvation window 안에서는 debounce가 계속 보호한다.
+    middle = _hot_run(600)
+    assert middle["profiles_skipped_debounce"] == 1
+    assert middle["captures_enqueued"] == 0
+
+    # 첫 skip 이후 starvation_seconds가 지나면 hot이어도 scan된다.
+    starved = _hot_run(901)
+    assert starved["profiles_scanned"] == 1
+    assert starved["captures_enqueued"] == 1
+
+    # scan됐으므로 skip streak은 리셋되고, 다시 debounce가 보호한다.
+    restarted = _hot_run(1000)
+    assert restarted["profiles_skipped_debounce"] == 1
 
 
 def test_large_skip_rowid_set_is_filtered_without_sql_variable_limit(tmp_path):

@@ -138,6 +138,11 @@ class HermesIncrementalCursorStore:
                 "parked_at TEXT NOT NULL, "
                 "PRIMARY KEY (profile, session_id_hash, generation, rowid))"
             )
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS profile_scan_state ("
+                "profile TEXT PRIMARY KEY, "
+                "debounce_skip_since REAL)"
+            )
             self._migrate_sessions_columns()
             self._migrate_shipped_columns()
             # positional evidence machinery는 제거됐다. dev DB에 남은 표는 버린다.
@@ -301,6 +306,36 @@ class HermesIncrementalCursorStore:
             (profile, session_id_hash),
         ).fetchall()
         return {str(row["message_key"]) for row in rows}
+
+    def profile_debounce_skip_since(self, profile: str) -> float | None:
+        row = self.conn.execute(
+            "SELECT debounce_skip_since FROM profile_scan_state WHERE profile = ?",
+            (profile,),
+        ).fetchone()
+        if row is None or row["debounce_skip_since"] is None:
+            return None
+        return float(row["debounce_skip_since"])
+
+    def record_profile_debounce_skip(self, profile: str, *, now: float) -> None:
+        # skip streak의 시작 시각만 보존한다. 연속 skip은 기존 값을 유지해야
+        # starvation 상한이 첫 skip부터 계산된다. NULL(scan으로 리셋된 상태)에서만
+        # 새 streak가 시작된다.
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO profile_scan_state (profile, debounce_skip_since) VALUES (?, ?) "
+                "ON CONFLICT(profile) DO UPDATE SET debounce_skip_since = CASE "
+                "WHEN profile_scan_state.debounce_skip_since IS NULL THEN excluded.debounce_skip_since "
+                "ELSE profile_scan_state.debounce_skip_since END",
+                (profile, float(now)),
+            )
+
+    def clear_profile_debounce_skip(self, profile: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO profile_scan_state (profile, debounce_skip_since) VALUES (?, NULL) "
+                "ON CONFLICT(profile) DO UPDATE SET debounce_skip_since = NULL",
+                (profile,),
+            )
 
     def record_window_delivery(
         self,
