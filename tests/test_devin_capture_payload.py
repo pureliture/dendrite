@@ -1056,3 +1056,204 @@ def test_devin_missing_terminal_assistant_retries_then_succeeds_after_flush(tmp_
     assert second["queued_count"] == 1
     assert len(ingress.calls) == 1
     assert "FLUSHED_FINAL_ANSWER" in ingress.calls[0]["packed"].body
+# --- incomplete-chain recovery horizon -------------------------------------
+
+
+def _pending_failure(spool) -> dict:
+    pending = list((spool.root / "pending").glob("*.json"))
+    assert len(pending) == 1
+    return json.loads(pending[0].read_text(encoding="utf-8"))
+
+
+def _rewrite_pending_not_before(spool, not_before: float) -> None:
+    pending = next((spool.root / "pending").glob("*.json"))
+    request = json.loads(pending.read_text(encoding="utf-8"))
+    request.setdefault("last_failure", {})["retry_not_before"] = not_before
+    pending.write_text(json.dumps(request), encoding="utf-8")
+
+
+def _mid_turn_chain(db: Path) -> None:
+    # Stop hook fired while the post-compaction turn is still in flight:
+    # summary + user input exist, but no terminal assistant yet.
+    _write_custom_chain(db, [
+        (0, None, _message("user", "IN_FLIGHT_USER_CONTEXT", marked=True), None),
+        (1, 0, _message("system", "COMPACTION_SUMMARY_CONTEXT"), None),
+        (2, 1, _message("assistant", "IN_FLIGHT_TOOL_WORK", tool_calls=[{"name": "exec"}]), None),
+    ], 2)
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE message_nodes SET metadata = ? WHERE session_id = ? AND node_id = 1",
+                 (json.dumps({"summarized_from": 42}), SESSION_ID))
+    conn.commit()
+    conn.close()
+
+
+def _drain_once(spool, ingress):
+    return drain_transcript_spool_once(
+        capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+    )
+
+
+def test_devin_incomplete_chain_retry_is_time_deferred_after_first_immediate_retry(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    first = _drain_once(spool, ingress)
+    assert first["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["retry_attempts"] == 1
+    assert failure["parse_failure_reason"] == "missing_terminal_assistant"
+    # The first retry stays immediate: the flush-race recovery contract is unchanged.
+    assert failure.get("retry_not_before") is not None
+    assert failure["retry_not_before"] <= time_mod.time() + 1
+
+    second = _drain_once(spool, ingress)
+    assert second["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["retry_attempts"] == 2
+    # Later retries are time-spaced: the chain-completion timescale is minutes
+    # to hours, so the horizon must not burn the budget at the drain cadence.
+    assert failure["retry_not_before"] > time_mod.time() + 5
+
+    third = _drain_once(spool, ingress)
+    assert third["status"] == "idle"
+    assert third["attempted_count"] == 0
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+
+def test_devin_deferred_retry_resumes_after_due_and_recovers_on_completion(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    _drain_once(spool, ingress)
+    _drain_once(spool, ingress)
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # Wall-clock passage: the entry stays deferred until due even across many ticks.
+    for _ in range(3):
+        tick = _drain_once(spool, ingress)
+        assert tick["status"] == "idle"
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # The session flushes its terminal answer hours later; the entry is now due.
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 3, 2, _message("assistant", "LATE_FINAL_ANSWER", phase="final_answer")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 3 WHERE id = ?", (SESSION_ID,))
+    conn.commit()
+    conn.close()
+    _rewrite_pending_not_before(spool, time_mod.time() - 1)
+
+    recovered = _drain_once(spool, ingress)
+    assert recovered["status"] == "queued"
+    assert len(ingress.calls) == 1
+    assert "LATE_FINAL_ANSWER" in ingress.calls[0]["packed"].body
+    assert "IN_FLIGHT_USER_CONTEXT" in ingress.calls[0]["packed"].body
+    assert "IN_FLIGHT_TOOL_WORK" not in ingress.calls[0]["packed"].body
+
+
+def test_devin_incomplete_chain_backoff_grows_monotonically(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    delays = []
+    previous_due = 0.0
+    for attempt in range(1, 5):
+        _rewrite_pending_not_before(spool, 0.0) if attempt > 1 else None
+        tick = _drain_once(spool, ingress)
+        assert tick["status"] == "retry_pending"
+        failure = _pending_failure(spool)["last_failure"]
+        assert failure["retry_attempts"] == attempt
+        due = float(failure["retry_not_before"])
+        delays.append(due - time_mod.time())
+        assert due >= previous_due
+        previous_due = due
+    # spacing after the immediate first retry must widen the horizon:
+    # later gaps strictly larger than earlier gaps.
+    assert delays[1] < delays[2] < delays[3]
+
+
+def test_devin_deferred_entry_does_not_starve_independent_pending(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    _drain_once(spool, ingress)
+    _drain_once(spool, ingress)
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # A fresh independent capture for a healthy session must flow while the
+    # incomplete-chain entry sits deferred.
+    other_db = sessions_dir / "cli" / "sessions.db"
+    conn = sqlite3.connect(str(other_db))
+    conn.execute(
+        "INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", ("healthy-session", 0)
+    )
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        ("healthy-session", 0, None, _message("user", "HEALTHY_USER_CONTEXT", marked=True)),
+    )
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        ("healthy-session", 1, 0, _message("assistant", "HEALTHY_ANSWER", phase="final_answer")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 1 WHERE id = ?", ("healthy-session",))
+    conn.commit()
+    conn.close()
+    spool.enqueue(_capture_request(db, session_id="healthy-session"))
+
+    tick = _drain_once(spool, ingress)
+    assert tick["status"] == "queued"
+    assert len(ingress.calls) == 1
+    assert "HEALTHY_ANSWER" in ingress.calls[0]["packed"].body
+    # The deferred entry is untouched and still pending.
+    deferred = [p for p in (spool.root / "pending").glob("*.json")]
+    assert len(deferred) == 1
+    assert json.loads(deferred[0].read_text(encoding="utf-8"))["last_failure"]["retry_attempts"] == 2
+
+
+def test_devin_ingress_failure_retry_is_not_time_deferred(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [
+        (0, None, _message("user", "USER_CONTEXT", marked=True), None),
+        (1, 0, _message("assistant", "FINAL_ANSWER_READY"), None),
+    ], 1)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress(fail_call=1)
+
+    tick = _drain_once(spool, ingress)
+    assert tick["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["error_class"] == "ingress_unreachable"
+    # Only incomplete-chain parse shapes are time-spaced; delivery retries keep
+    # their existing cadence.
+    assert "retry_not_before" not in failure

@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from .capture_spool import TranscriptCaptureSpool
 from .hermes_cursor import HermesIncrementalCursorStore, default_cursor_db_path
 from .source_adapters.common import source_path as _source_path
@@ -24,6 +24,8 @@ from .transcript_outbox import LEGACY_SNAPSHOT_SCHEMA_VERSION, TranscriptOutbox
 from .drain_builder import PackedTranscriptDocument, queue_source
 from .drain_utils import classify_error as _classify_error
 from .drain_utils import failure_record as _failure_record
+from .drain_utils import INCOMPLETE_CHAIN_PARSE_REASONS as _INCOMPLETE_CHAIN_PARSE_REASONS
+from .drain_utils import incomplete_chain_retry_not_before as _incomplete_chain_retry_not_before
 from .drain_utils import is_recoverable_error_class as _is_recoverable_error_class
 from .drain_utils import now_iso as _now_iso
 from .drain_utils import sha256 as _sha256
@@ -162,12 +164,34 @@ def _delivery_claim_choice(candidates: list[_PendingDeliveryCandidate]) -> _Pend
     return min(choices, key=lambda choice: (choice[0], choice[1]))[2]
 
 
+def _retry_deferred(request: dict | None, now: float) -> bool:
+    if not isinstance(request, dict):
+        return False
+    failure = request.get("last_failure")
+    if not isinstance(failure, dict):
+        return False
+    not_before = failure.get("retry_not_before")
+    if isinstance(not_before, bool) or not isinstance(not_before, (int, float)):
+        return False
+    return float(not_before) > now
+
+
 def _claim_delivery_candidate(capture_spool: TranscriptCaptureSpool) -> Path:
     while True:
         pending = capture_spool.pending_files()
         if not pending:
             raise FileNotFoundError("no pending transcript capture requests")
-        choice = _delivery_claim_choice([_pending_delivery_candidate(path) for path in pending])
+        now = time()
+        candidates = [
+            candidate
+            for candidate in (_pending_delivery_candidate(path) for path in pending)
+            if not _retry_deferred(candidate.request, now)
+        ]
+        if not candidates:
+            # 매 후보가 아직 due가 아닌 time-deferred retry다. 대기는 실패가
+            # 아니므로 drain은 idle로 수렴한다.
+            raise FileNotFoundError("no due transcript capture requests")
+        choice = _delivery_claim_choice(candidates)
         try:
             return capture_spool.claim(choice.path)
         except FileNotFoundError:
@@ -561,6 +585,10 @@ def _drain_transcript_spool_once(
                         quarantined += 1
                         last_status = "quarantined"
                         continue
+                    if str(failure.get("parse_failure_reason") or "") in _INCOMPLETE_CHAIN_PARSE_REASONS:
+                        failure["retry_not_before"] = _incomplete_chain_retry_not_before(
+                            int(failure.get("retry_attempts") or 0), time()
+                        )
                     capture_spool.requeue_with_failure(claimed, failure)
                     retry_pending += 1
                     last_status = "retry_pending"
