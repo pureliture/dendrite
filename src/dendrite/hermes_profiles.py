@@ -33,6 +33,12 @@ def hermes_session_hash_seed(session_id: str, profile: object) -> str:
     return f"hermes:{slug_hermes_profile(profile)}:{session_id}"
 
 
+def hermes_profile_ops_project(profile: object) -> str:
+    """workspace evidence가 없는 Hermes session의 closed-vocabulary ops label."""
+    slug = slug_hermes_profile(profile)
+    return "ops-hermes" if slug == DEFAULT_HERMES_PROFILE else f"ops-{slug}"
+
+
 def hermes_profile_from_payload(payload: dict, *, locator: str = "") -> str:
     for key in ("hermes_profile", "profile", "profile_name", "HERMES_PROFILE"):
         value = payload.get(key)

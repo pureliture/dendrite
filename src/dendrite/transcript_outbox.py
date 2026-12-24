@@ -46,13 +46,25 @@ class TranscriptOutbox:
             raise ValueError("delivery_snapshot_invalid")
         return snapshot
 
-    def create(self, request_id: str, *, target_profile: str, documents: list[dict], source: dict | None = None) -> dict:
+    def create(
+        self,
+        request_id: str,
+        *,
+        target_profile: str,
+        documents: list[dict],
+        source: dict | None = None,
+        capture_key_rowids: list | None = None,
+    ) -> dict:
         snapshot = {
             "schema_version": LEGACY_SNAPSHOT_SCHEMA_VERSION,
             "request_id": request_id,
             "target_profile": target_profile,
             "documents": documents,
         }
+        if capture_key_rowids:
+            # shipped identity pin은 local-only control plane이다. server로 가는
+            # document metadata에 싣지 않고 hash로 보호되는 snapshot top-level에 둔다.
+            snapshot["capture_key_rowids"] = [[str(key), int(rowid)] for key, rowid in capture_key_rowids]
         if source is not None:
             if not _valid_transport_source(source):
                 raise ValueError("delivery_snapshot_invalid")

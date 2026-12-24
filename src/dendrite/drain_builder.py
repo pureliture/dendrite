@@ -30,18 +30,37 @@ class PackedTranscriptDocument:
     filename: str
 
 
-def build_drain_document(request: dict) -> PackedTranscriptDocument:
-    documents = build_drain_documents(request)
+def build_drain_document(request: dict, *, max_transcript_bytes: int | None = None) -> PackedTranscriptDocument:
+    documents = build_drain_documents(request, max_transcript_bytes=max_transcript_bytes)
     if len(documents) != 1:
         raise ValueError("transcript_requires_multiple_parts")
     return documents[0]
 
 
-def build_drain_documents(request: dict, *, progress_callback=None) -> list[PackedTranscriptDocument]:
+def build_drain_documents(
+    request: dict,
+    *,
+    progress_callback=None,
+    max_transcript_bytes: int | None = None,
+) -> list[PackedTranscriptDocument]:
     if str(request["provider"]) == "devin":
         request = _devin_project_derived_request(request)
+    capture_window = request.get("capture_window") if isinstance(request.get("capture_window"), dict) else None
+    if max_transcript_bytes is not None and capture_window is not None:
+        estimated = capture_window.get("estimated_transcript_bytes")
+        if isinstance(estimated, int) and estimated > max_transcript_bytes:
+            raise ValueError("transcript_bytes_exceeded")
+    adapter = adapter_for(str(request["provider"]))
+    capture_key_rowids = None
     with redact_progress_events(progress_callback):
-        redacted_source = adapter_for(str(request["provider"])).read_redacted_transcript(request)
+        identity_reader = getattr(adapter, "read_redacted_transcript_with_identity", None)
+        if callable(identity_reader):
+            redacted_source, capture_key_rowids = identity_reader(request)
+        else:  # pragma: no cover - 모든 registry adapter가 base implementation을 상속한다
+            redacted_source = adapter.read_redacted_transcript(request)
+    source_bytes = len(redacted_source.encode("utf-8"))
+    if max_transcript_bytes is not None and source_bytes > max_transcript_bytes:
+        raise ValueError("transcript_bytes_exceeded")
     observed_at = str(request.get("observed_at") or now_iso())
     source_hash = sha256(redacted_source)
     starts, ends = [], []
@@ -58,6 +77,7 @@ def build_drain_documents(request: dict, *, progress_callback=None) -> list[Pack
         char_start=len(redacted_source), char_end=len(redacted_source),
         part_index=ceiling, part_count=ceiling,
         turn_start=turn_count, turn_end=turn_count,
+        source_bytes=source_bytes,
     )
     budget = MAX_TRANSCRIPT_BODY_CHARS - len(json.dumps(envelope.body, ensure_ascii=True))
     if budget < 12:
@@ -71,12 +91,27 @@ def build_drain_documents(request: dict, *, progress_callback=None) -> list[Pack
             request, redacted_source[start:end], observed_at=observed_at, source_hash=source_hash,
             char_start=start, char_end=end, part_index=index, part_count=len(spans),
             turn_start=turn_start, turn_end=turn_end,
+            source_bytes=source_bytes,
         )
         if len(json.dumps(packed.body, ensure_ascii=True)) > MAX_TRANSCRIPT_BODY_CHARS:
             raise ValueError("document_part_too_large")
         documents.append(packed)
         if progress_callback is not None:
             progress_callback()
+    if capture_key_rowids and documents:
+        # shipped identity는 snapshot build에 사용된 exact rows에서만 온다.
+        # 첫 document의 metadata에 한 번만 실으면 outbox snapshot이 immutable하게
+        # 운반하고, resume path에서도 같은 값을 복원한다.
+        metadata = dict(documents[0].metadata)
+        metadata["capture_key_rowids"] = [[key, int(rowid)] for key, rowid in capture_key_rowids]
+        first = documents[0]
+        documents[0] = PackedTranscriptDocument(
+            kind=first.kind,
+            title=first.title,
+            body=first.body,
+            metadata=metadata,
+            filename=first.filename,
+        )
     return documents
 
 
@@ -118,7 +153,7 @@ def split_source(text: str, budget: int, *, progress_callback=None) -> list[tupl
 def pack_part(
     request: dict, source_part: str, *, observed_at: str, source_hash: str,
     char_start: int, char_end: int, part_index: int, part_count: int,
-    turn_start: int, turn_end: int,
+    turn_start: int, turn_end: int, source_bytes: int | None = None,
 ) -> PackedTranscriptDocument:
     from .drain_utils import hash_fragment, slug, compact_utc_timestamp, sha256
 
@@ -127,7 +162,15 @@ def pack_part(
     locator = request.get("source_locator") or {}
     session_id_hash = str(request["session_id_hash"])
     source_locator_hash = str(locator.get("locator_hash") or "")
-    identity = f"{session_id_hash}:{request['request_id']}:{source_hash}:{char_start}:{char_end}"
+    capture_window = request.get("capture_window") if isinstance(request.get("capture_window"), dict) else None
+    if provider == "hermes" and capture_window is not None:
+        # 증분 chunk는 request retry id가 아니라 논리 row 선택+내용으로 주소화한다.
+        # compaction clone이나 crash-retry가 같은 bytes를 다시 만들어도 server-side
+        # idempotency가 자연스럽게 collapse한다.
+        selection_digest = str(capture_window.get("selection_digest") or "")
+        identity = f"{provider}:{session_id_hash}:window:{selection_digest}:{source_hash}:{char_start}:{char_end}"
+    else:
+        identity = f"{session_id_hash}:{request['request_id']}:{source_hash}:{char_start}:{char_end}"
     chunk_id = f"conversation_{hash_fragment(sha256(identity), 40)}"
     agent_id = str(request.get("agent_id") or f"{slug(provider)}-transcript-capture")
     content = "\n".join([
@@ -175,6 +218,11 @@ def pack_part(
         "retention_policy": "private_indefinite_until_disabled",
         "supersedes": "",
     }
+    if source_bytes is not None:
+        metadata["capture_snapshot_bytes"] = int(source_bytes)
+    if provider == "hermes" and capture_window is not None:
+        metadata["capture_mode"] = "hermes_incremental_rowid"
+        metadata["capture_selection_digest"] = selection_digest
     if provider == "hermes" and request.get("hermes_profile"):
         metadata["hermes_profile"] = str(request["hermes_profile"])
     if request.get("project_provenance"):

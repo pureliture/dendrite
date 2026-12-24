@@ -1,11 +1,14 @@
 """Hermes SQLite source adapter (read-only, profile-local store)."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
 from .base import TranscriptSourceAdapter
 from .common import source_path
+from ..capture_window import validate_hermes_capture_window
+from ..hermes_cursor import logical_message_key
 from ..redaction import redact_public_ingress_text
 from ..transcript_source import readonly_wal_connection
 
@@ -16,11 +19,30 @@ class HermesSqliteSourceAdapter(TranscriptSourceAdapter):
     """hermes: one profile-local SQLite store; read-only, never written."""
 
     def read_redacted_transcript(self, request: dict) -> str:
+        text, _keys = self.read_redacted_transcript_with_identity(request)
+        return text
+
+    def read_redacted_transcript_with_identity(self, request: dict):
+        """text와 shipped identity를 같은 row 읽기에서 만든다.
+
+        mutable source를 다루는 핵심 ordering이다. upload 완료 후 live source를 다시
+        읽어 key를 계산하면 배송된 bytes가 아니라 그 시점의 현재 내용이 ledger에
+        기록되어 rewritten row가 영구히 빠진다. 여기서 고정된 key가 snapshot과 함께
+        이동하는 유일한 delivery identity 증거다.
+        """
         locator = request.get("source_locator") or {}
         path = source_path(locator.get("runtime_handle"))
         session_id = str(request.get("session_id") or "")
-        text = read_hermes_session_text(path, session_id)
-        return redact_public_ingress_text(text)
+        capture_window = request.get("capture_window") if isinstance(request.get("capture_window"), dict) else None
+        rows = read_hermes_session_rows(path, session_id, capture_window=capture_window)
+        lines = []
+        for row in rows:
+            content = row.get("content")
+            content = "" if content is None else str(content)
+            role = str(row["role"]) if row.get("role") is not None else ""
+            lines.append(f"{role}: {content}" if role else content)
+        key_rowids = [(logical_message_key(row), int(row["rowid"])) for row in rows]
+        return redact_public_ingress_text("\n".join(lines)), key_rowids
 
 
 def enumerate_hermes_sessions(db_path, *, limit: int | None = None) -> list[str]:
@@ -79,13 +101,16 @@ def count_hermes_sessions(db_path) -> int:
     return int(row[0]) if row is not None and row[0] is not None else 0
 
 
-def read_hermes_session_rows(path: Path, session_id: str) -> list[dict]:
+def read_hermes_session_rows(path: Path, session_id: str, *, capture_window: dict | None = None) -> list[dict]:
     """Raw messages rows for one session (all columns), timestamp/rowid order.
 
     Shared row selection for the redacted text lane and the raw bytes
     lane: same table/columns/order predicate, no redaction here. The
-    rowid tiebreak makes equal timestamps deterministic.
+    rowid tiebreak makes equal timestamps deterministic. 증분 capture_window가
+    있으면 물리 rowid 범위를 먼저 좁히고, logical duplicate로 표시된 rowid는
+    drain 시점에도 deterministic하게 제외한다.
     """
+    normalized_window = validate_hermes_capture_window(capture_window) if capture_window is not None else None
     conn = readonly_wal_connection(path)
     try:
         conn.row_factory = sqlite3.Row
@@ -93,28 +118,49 @@ def read_hermes_session_rows(path: Path, session_id: str) -> list[dict]:
         if "content" not in columns:
             raise ValueError("source_unreadable")
         order_by = "timestamp, rowid" if "timestamp" in columns else "rowid"
-        where, params = "", ()
+        clauses: list[str] = []
+        params: list[object] = []
         if "session_id" in columns:
             if not session_id:
                 raise ValueError("source_unreadable")
-            where, params = "WHERE session_id = ?", (session_id,)
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if normalized_window is not None:
+            clauses.append("rowid >= ?")
+            params.append(normalized_window["rowid_start"])
+            clauses.append("rowid <= ?")
+            params.append(normalized_window["rowid_end"])
+            # Compression clone은 drain에서 다시 본문을 읽지 않는 것이 기본이다.
+            # SQLite parameter limit은 statement 전체 기준이라 IN chunking으로는 우회할
+            # 수 없으므로 skip set은 JSON parameter 1개로 넘기고, 최종 Python filter도 유지한다.
+            skip_values = list(normalized_window["skip_rowids"])
+            if skip_values:
+                clauses.append("rowid NOT IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(skip_values, separators=(",", ":")))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"SELECT *, rowid AS _rowid FROM {HERMES_MESSAGES_TABLE} {where} ORDER BY {order_by}"
         rows = conn.execute(query, params).fetchall()
     except sqlite3.Error as exc:
         raise ValueError("source_unreadable") from exc
     finally:
         conn.close()
+    skip_rowids = set(normalized_window["skip_rowids"]) if normalized_window is not None else set()
     records = []
     for row in rows:
+        rowid = row["_rowid"]
+        if rowid in skip_rowids:
+            continue
         record = {key: row[key] for key in row.keys() if key != "_rowid"}
-        record["rowid"] = row["_rowid"]
+        record["rowid"] = rowid
         records.append(record)
+    if normalized_window is not None and len(records) != normalized_window["row_count"]:
+        raise ValueError("capture_window_mismatch")
     return records
 
 
-def read_hermes_session_text(path: Path, session_id: str) -> str:
+def read_hermes_session_text(path: Path, session_id: str, *, capture_window: dict | None = None) -> str:
     lines = []
-    for row in read_hermes_session_rows(path, session_id):
+    for row in read_hermes_session_rows(path, session_id, capture_window=capture_window):
         content = row.get("content")
         content = "" if content is None else str(content)
         role = str(row["role"]) if row.get("role") is not None else ""

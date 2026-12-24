@@ -43,6 +43,7 @@ def build_drain_once_argv(
     timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
     lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
     stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
+    max_transcript_bytes: int | None = None,
 ) -> list[str]:
     validated_url = validate_ingress_url(ingress_url)
     spool_str = str(capture_spool or "").strip()
@@ -94,6 +95,10 @@ def build_drain_once_argv(
             str(float(stale_warning_seconds)),
         ]
     )
+    if max_transcript_bytes is not None:
+        if isinstance(max_transcript_bytes, bool) or int(max_transcript_bytes) <= 0:
+            raise ValueError("max_transcript_bytes must be positive")
+        argv.extend(["--max-transcript-bytes", str(int(max_transcript_bytes))])
     return argv
 
 
@@ -107,6 +112,7 @@ def spawn_detached_drain(
     timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
     lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
     stale_warning_seconds: float = DEFAULT_STALE_WARNING_SECONDS,
+    max_transcript_bytes: int | None = None,
 ) -> bool:
     try:
         argv = build_drain_once_argv(
@@ -118,6 +124,7 @@ def spawn_detached_drain(
             timeout_seconds=timeout_seconds,
             lock_ttl_seconds=lock_ttl_seconds,
             stale_warning_seconds=stale_warning_seconds,
+            max_transcript_bytes=max_transcript_bytes,
         )
         subprocess.Popen(
             argv,

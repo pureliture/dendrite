@@ -1,9 +1,9 @@
 # 전사 분할 전송과 재시도
 
-긴 세션의 초과 내용을 버리지 않는다. source adapter는 전체 전사를 읽어
-비식별화하고, thin shipper가 이를 여러 `conversation_chunk`로 나누어 기존
-`POST /v1/ingest/enqueue` 계약으로 보낸다. provider별 의미 해석이나 서버 측
-세션 조립·색인 책임은 Neurons에 있다.
+긴 세션의 초과 내용을 버리지 않는다. source adapter는 capture 형태에 따라 전체 전사
+또는 Hermes incremental rowid window를 읽어 비식별화하고, thin shipper가 이를 여러
+`conversation_chunk`로 나누어 기존 `POST /v1/ingest/enqueue` 계약으로 보낸다.
+provider별 의미 해석이나 서버 측 세션 조립·색인 책임은 Neurons에 있다.
 
 ## 분할 기준
 
@@ -57,8 +57,25 @@ locator-only capture request만 만든다. 본문은 drain이 만든 별도 outb
 POST 시도 수를 제한한다. `--timeout-seconds`는 전체 drain process lifetime이 아니라
 각 ingress HTTP 요청의 timeout이다. part 예산을 다 쓰면 다음 조각 위치를 capture request에 원자적으로 기록하고 pending으로
 돌려놓는다. 전송 중 원본이 늘어나거나 삭제돼도 해당 capture의 조각은 바뀌지 않는다.
-새 hook으로 생긴 다음 capture는 그 시점의 전체 전사를 별도 snapshot으로 만든다.
-capture 사이의 delta 전송이나 서버 측 snapshot 선택 정책은 이번 변경에 포함하지 않는다.
+
+capture 형태는 둘로 나뉜다. 기존 hook capture는 그 시점의 전체 전사를 별도 snapshot으로
+만든다. 반면 `hermes-session-reconcile`이 만든 Hermes incremental capture는 monotonic
+rowid 범위와 logical duplicate skip set을 가진 disjoint window다. 따라서 Hermes live
+세션의 성장분은 전체를 다시 읽지 않고 새 row만 delta로 보낼 수 있다. incremental chunk의
+`chunk_id`는 request retry id가 아니라 window selection digest와 redacted source hash를
+포함한 content-addressed identity다. 같은 window를 재생성하는 crash-retry나 acked
+collision 재계획은 같은 identity로 collapse되며, 최종 중복 제거 authority는 여전히
+neurons다. 단 chunk id namespace는 capture 형태 사이에서 다르다. legacy full-snapshot
+chunk와 incremental window chunk는 같은 본문이어도 다른 chunk id를 가지므로 upgrade
+전환기의 legacy↔incremental overlap은 `ON CONFLICT(chunk_id)`로 collapse되지 않는다.
+이 방향의 실패는 loss가 아니라 bounded duplication이다.
+
+모든 capture에는 per-capture transcript byte circuit breaker가 있다. Hermes incremental
+window는 drain이 본문을 읽기 전에 scan 시점 byte 추정치로 먼저 거절할 수 있고, 모든
+capture는 redacted source를 만든 뒤 exact byte 수가 cap을 넘으면 outbox snapshot을 쓰기
+전에 `transcript_bytes_exceeded`로 quarantine한다. 이미 만들어진 snapshot을 재개할 때도
+현재 cap을 다시 검사하므로 runtime upgrade 전 큰 snapshot을 계속 POST하지 않는다. 기본값은
+32MiB이며 `--max-transcript-bytes` 또는 `DENDRITE_TRANSCRIPT_MAX_BYTES`로 조정한다.
 
 같은 provider session이면서 같은 source locator를 가리키는 pending capture가 여러 개면
 drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress가 없으면 가장 최신 capture를 먼저 전송하고, 이미
@@ -66,11 +83,14 @@ drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress
 끝낸다. 진행 중인 capture가 여러 개면 더 많은 조각을 보낸 capture를 우선한다. 이렇게
 계속 커지는 세션의 새 capture가 부분 전송을 계속 뒤로 미는 starvation을 막는다.
 
-전송이 **성공적으로 끝난 뒤에만**, 그 capture보다 오래된 같은 session의 pending 중복은
-`delivery_superseded` 메타데이터와 함께 `acked`로 정리하고 해당 stale snapshot을 제거한다.
-이 superseded ack는 오래된 capture 본문을 그대로 보냈다는 뜻이 아니라, 전체 전사 capture
-의미상 최신 완료본이 그 시점 capture를 대체했다는 뜻이다. 최신 전송이 실패하거나 더
-새로운 pending capture가 있거나 source locator가 다르면 supersede하지 않는다.
+전체 전사 capture가 **성공적으로 끝난 뒤에만**, 그 capture보다 오래된 같은 session의
+pending full-snapshot 중복은 `delivery_superseded` 메타데이터와 함께 `acked`로 정리하고
+해당 stale snapshot을 제거한다. 이 superseded ack는 오래된 capture 본문을 그대로 보냈다는
+뜻이 아니라, 전체 전사 capture 의미상 최신 완료본이 그 시점 capture를 대체했다는 뜻이다.
+최신 전송이 실패하거나 더 새로운 pending capture가 있거나 source locator가 다르면
+supersede하지 않는다. `capture_window`를 가진 Hermes incremental capture는 서로 겹치지
+않는 history 조각이므로 이 supersede 규칙에서 항상 제외된다. 최신 window가 먼저 끝나도
+이전 window를 대체하지 않고 각자 durable delivery를 완료해야 한다.
 
 각 조각 수락 직후 진행 위치를 기록한다. 중간 실패는 수락되지 않은 조각부터 재시도한다.
 서버 수락 뒤 응답이나 checkpoint 기록을 잃으면 같은 본문·idempotency key로 재전송해
@@ -80,6 +100,35 @@ drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress
 **모든 조각이 ingress에서 수락된 뒤에만 capture를 ack한다.** 이 ack는 서버 ingress
 수락을 뜻하며 최종 색인 완료를 뜻하지 않는다. ack 후 해당 snapshot은 제거한다.
 ack와 snapshot 제거 사이에서 프로세스가 죽으면 snapshot 파일이 남을 수 있다.
+
+Hermes incremental capture에는 ack 직전 단계가 하나 더 있다. 마지막 조각이 수락되면
+drain은 spool ack보다 먼저 그 window가 배송한 row의 logical key를 cursor
+DB(`<spool>/state/hermes-incremental-cursor.sqlite3`, durable delivery ledger)에 기록한다.
+reconcile은 enqueue 시점에 key를 쓰지 않으므로, ledger에 있는 key는 항상 server가
+durable하게 확인한 row만 가리킨다. ledger 기록이 실패하면 ack하지 않고 retry로 보낸다
+(`incremental_ledger_failed_count`로 보고) — acked인데 ledger가 없는 상태는 이
+ordering으로 구조적으로 봉쇄된다.
+
+key는 upload 완료 후 live source를 다시 읽은 값이 **아니라**, snapshot build에 사용된
+exact rows에서 계산돼 고정(pin)된 값이다. mutable source에서 upload 도중 row가 바뀌면
+post-upload 재독은 배송된 bytes가 아니라 그 시점의 현재 내용을 보게 되어 미배송 key를
+shipped로 잘못 기록한다. pin은 server로 가는 document metadata가 아니라 hash로 보호되는
+snapshot의 top-level local field에 둔다 — control-plane rowid/key 목록이 server에 노출되지
+않고 payload도 부풀지 않으며, resume path에서도 같은 값이 복원된다.
+
+pin 검증은 첫 POST보다 반드시 먼저다. pin이 없는 legacy snapshot이나 pin/window 불일치는
+`capture_pin_invalid`로 명시적 quarantine된다 — 끝까지 upload하고 나서야 실패하는 최악의
+순서를 피하기 위해서다. quarantine된 deterministic window는 scan coverage에 남아 재생성되지
+않는다. cover된 row의 회복 경로는: compression clone이 새 rowid로 나타나면 coverage 밖이라
+pin 있는 새 window로 capture되고 content-scoped ledger key가 원본 지점도 통과시키는 자연
+치유, operator의 entry 삭제(signature 변화로 재scan), operator requeue다. pinless legacy
+migration은 사실상 clone 치유나 entry 정리로 수렴한다. deadletter coverage row는 report의
+`deadletter_rows_skipped`로 in-flight와 구분돼 운영자가 영구 hole를 볼 수 있다.
+
+drain은 ledger 기록 없이 절대 ack하지 않는다. ledger 쓰기가 실패하면 ack 대신
+delivery_state_unavailable retry 경로로 보내고, checkpoint resume 덕분에 재시도는
+rePOST 없이 ledger만 수렴시킨다. 따라서 acked인데 ledger가 없는 상태는 발생하지 않으며,
+scan-time key 추정으로 key를 입양하는 경로도 없다.
 
 ## 로컬 terminal residue retention
 
@@ -166,9 +215,10 @@ retention이 오래된 `acked/` 파일을 지우면 이 로컬 idempotence 증�
 ## 적용 범위와 기존 누락
 
 이 변경은 새 runtime으로 처리되는 capture부터 적용된다. 예전 runtime이 잘라 보낸
-acked 항목을 자동으로 재전송하지 않는다. 진행 중인 세션의 다음 hook은 전체 전사를
-다시 읽으므로 그 요청부터 꼬리까지 분할해서 보낸다. 이미 종료된 세션의 누락 복구는
-별도로 범위를 정한 재수집이 필요하다.
+acked 항목을 자동으로 재전송하지 않는다. 진행 중인 세션의 다음 full-snapshot hook은
+전체 전사를 다시 읽으므로 그 요청부터 꼬리까지 분할해서 보낸다. Hermes incremental
+reconcile 경로는 예외로 cursor 뒤 row만 읽는다. 이미 종료된 세션의 누락 복구는 별도로
+범위를 정한 재수집이 필요하다.
 
 부분 전송 중에는 이 형식을 모르는 이전 drain과 같은 spool을 동시에 소비하게 해서는 안 된다.
 새 runtime은 저장된 snapshot과 checkpoint를 함께 읽어 재개해야 한다.

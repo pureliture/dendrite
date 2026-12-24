@@ -8,6 +8,7 @@ from .cli_handlers import (
     capture_event_from_fixture,
     capture_event_from_stdin,
     capture_from_stdin,
+    hermes_session_reconcile,
     print_json,
     transcript_catchup,
     transcript_migrate,
@@ -107,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "transcript-migrate":
         return transcript_migrate(args)
 
+    if args.command == "hermes-session-reconcile":
+        return hermes_session_reconcile(args)
+
     if args.command == "source-catalog":
         if args.source_catalog_command == "scan":
             report = scan_source_catalog(
@@ -166,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                 requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
                 lock_ttl_seconds=args.lock_ttl_seconds,
                 stale_warning_seconds=args.stale_warning_seconds,
+                max_transcript_bytes=args.max_transcript_bytes,
             )
         else:
             report = drain_transcript_spool_once(
@@ -176,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 requeue_recoverable_quarantine=args.requeue_recoverable_quarantine,
                 lock_ttl_seconds=args.lock_ttl_seconds,
                 stale_warning_seconds=args.stale_warning_seconds,
+                max_transcript_bytes=args.max_transcript_bytes,
             )
         retention_roots = []
         seen_retention_roots = set()
