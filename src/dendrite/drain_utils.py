@@ -13,6 +13,31 @@ RECOVERABLE_ERROR_CLASSES = {
     "delivery_state_unavailable",
 }
 
+# Incomplete-chain parse shapes are recoverable because the chain is still
+# flushing or the session resumes later. The measured completion timescale of
+# those chains is minutes to hours, while the drain cadence is event-driven
+# (one shot per hook fire, seconds apart on active sessions) — an unspaced
+# attempt budget of 8 burns out in about two minutes, two orders of magnitude
+# short of the horizon. Retries for these shapes are therefore time-spaced:
+# the first retry stays immediate (the flush-race recovery contract), later
+# retries back off geometrically to a multi-hour horizon. Entries deferred
+# this way are still superseded when a newer same-session snapshot ships.
+INCOMPLETE_CHAIN_PARSE_REASONS = frozenset({
+    "missing_terminal_assistant",
+    "compacted_chain_without_turns",
+})
+
+# Delay before retry attempt N+1 after failure N (index N-1), in seconds.
+# Covers MAX_DELIVERY_ATTEMPTS = 8: 0, 30s, 2m, 10m, 45m, 2h, 4h — the final
+# attempt fires about seven hours after the first, matching the measured
+# chain-completion timescale (1.2-6.7h) instead of the drain cadence.
+INCOMPLETE_CHAIN_RETRY_DELAYS_SECONDS = (0, 30, 120, 600, 2700, 7200, 14400)
+
+
+def incomplete_chain_retry_not_before(retry_attempts: int, now: float) -> float:
+    index = min(max(int(retry_attempts), 1), len(INCOMPLETE_CHAIN_RETRY_DELAYS_SECONDS)) - 1
+    return now + INCOMPLETE_CHAIN_RETRY_DELAYS_SECONDS[index]
+
 
 def classify_error(exc: Exception) -> str:
     message = str(exc)
@@ -82,10 +107,7 @@ def failure_record(
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             retry_attempts = 1
     reason = parse_failure_reason(message)
-    recoverable = error_class in RECOVERABLE_ERROR_CLASSES or reason in {
-        "missing_terminal_assistant",
-        "compacted_chain_without_turns",
-    }
+    recoverable = error_class in RECOVERABLE_ERROR_CLASSES or reason in INCOMPLETE_CHAIN_PARSE_REASONS
     record = {
         "error_class": error_class,
         "message": failure_message(error_class, message),

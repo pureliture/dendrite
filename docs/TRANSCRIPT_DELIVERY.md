@@ -83,6 +83,11 @@ drain은 이를 하나의 중복 그룹으로 다룬다. 아직 durable progress
 끝낸다. 진행 중인 capture가 여러 개면 더 많은 조각을 보낸 capture를 우선한다. 이렇게
 계속 커지는 세션의 새 capture가 부분 전송을 계속 뒤로 미는 starvation을 막는다.
 
+time-spaced retry가 있는 capture도 먼저 중복 그룹에 배치해 대표를 고른 뒤 deferred 여부를
+판단한다. 선택된 그룹 대표가 아직 due가 아니면 그룹 전체를 그 tick에서 건너뛰고, 절대
+같은 그룹의 더 오래된 member로 대체하지 않는다. 이 skip은 해당 그룹에만 적용되므로 서로
+독립적인 다른 그룹의 due capture는 계속 진행한다.
+
 전체 전사 capture가 **성공적으로 끝난 뒤에만**, 그 capture보다 오래된 같은 session의
 pending full-snapshot 중복은 `delivery_superseded` 메타데이터와 함께 `acked`로 정리하고
 해당 stale snapshot을 제거한다. 이 superseded ack는 오래된 capture 본문을 그대로 보냈다는

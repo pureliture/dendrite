@@ -146,6 +146,47 @@ def test_newest_duplicate_is_delivered_and_older_pending_captures_are_superseded
         assert acked[name]["delivery_superseded"]["superseded_by_request_id"] == "req-new"
 
 
+def test_deferred_newest_duplicate_group_does_not_starve_independent_entry(
+    tmp_path: Path, multipart_harness, monkeypatch
+) -> None:
+    from dendrite import transcript_drain as td
+
+    parts, _outbox = multipart_harness
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    monkeypatch.setattr(td, "time", lambda: 75.0)
+    _enqueue(
+        spool,
+        "req-old",
+        observed_at="2026-10-24T00:00:00+00:00",
+        last_failure={"retry_not_before": 50.0},
+    )
+    _enqueue(
+        spool,
+        "req-new",
+        observed_at="2026-10-24T00:01:00+00:00",
+        last_failure={"retry_not_before": 100.0},
+    )
+    _enqueue(
+        spool,
+        "req-independent",
+        observed_at="2026-10-24T00:02:00+00:00",
+        session_id="independent-session",
+    )
+    parts.update({"req-old": 1, "req-new": 1, "req-independent": 1})
+    ingress = _Ingress()
+
+    report = drain_transcript_spool_once(
+        capture_spool=spool,
+        ingress=ingress,
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+
+    assert report["queued_count"] == 1
+    assert [call["packed"].body for call in ingress.calls] == ["req-independent:0"]
+    assert spool.depth_counts() == {"pending": 2, "processing": 0, "acked": 1, "quarantine": 0}
+
+
 def test_partial_delivery_continues_before_newer_duplicate(tmp_path: Path, multipart_harness) -> None:
     parts, _outbox = multipart_harness
     spool = TranscriptCaptureSpool(tmp_path / "spool")

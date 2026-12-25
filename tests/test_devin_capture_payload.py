@@ -4,8 +4,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import stat
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -1056,3 +1060,371 @@ def test_devin_missing_terminal_assistant_retries_then_succeeds_after_flush(tmp_
     assert second["queued_count"] == 1
     assert len(ingress.calls) == 1
     assert "FLUSHED_FINAL_ANSWER" in ingress.calls[0]["packed"].body
+# --- incomplete-chain recovery horizon -------------------------------------
+
+
+def _pending_failure(spool) -> dict:
+    pending = list((spool.root / "pending").glob("*.json"))
+    assert len(pending) == 1
+    return json.loads(pending[0].read_text(encoding="utf-8"))
+
+
+def _rewrite_pending_not_before(spool, not_before: float) -> None:
+    pending = next((spool.root / "pending").glob("*.json"))
+    request = json.loads(pending.read_text(encoding="utf-8"))
+    request.setdefault("last_failure", {})["retry_not_before"] = not_before
+    pending.write_text(json.dumps(request), encoding="utf-8")
+
+
+def _mid_turn_chain(db: Path) -> None:
+    # Stop hook fired while the post-compaction turn is still in flight:
+    # summary + user input exist, but no terminal assistant yet.
+    _write_custom_chain(db, [
+        (0, None, _message("user", "IN_FLIGHT_USER_CONTEXT", marked=True), None),
+        (1, 0, _message("system", "COMPACTION_SUMMARY_CONTEXT"), None),
+        (2, 1, _message("assistant", "IN_FLIGHT_TOOL_WORK", tool_calls=[{"name": "exec"}]), None),
+    ], 2)
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE message_nodes SET metadata = ? WHERE session_id = ? AND node_id = 1",
+                 (json.dumps({"summarized_from": 42}), SESSION_ID))
+    conn.commit()
+    conn.close()
+
+
+def _drain_once(spool, ingress):
+    return drain_transcript_spool_once(
+        capture_spool=spool, ingress=ingress, target_profile="index-transcript-memory", max_items=1,
+    )
+
+
+_RESTART_PROBE_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import sys
+    from pathlib import Path
+
+    import dendrite.transcript_drain as td
+    from dendrite.capture_spool import TranscriptCaptureSpool
+
+    class Ingress:
+        def enqueue_document(self, **kwargs):
+            return {"status": "queued"}
+
+    root = Path(sys.argv[1])
+    now = float(sys.argv[2])
+    td.time = lambda: now
+    report = td.drain_transcript_spool_once(
+        capture_spool=TranscriptCaptureSpool(root),
+        ingress=Ingress(),
+        target_profile="index-transcript-memory",
+        max_items=1,
+    )
+    pending = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (root / "pending").glob("*.json")
+    ]
+    failure = pending[0].get("last_failure") if pending else {}
+    print(json.dumps({
+        "status": report["status"],
+        "attempted_count": report["attempted_count"],
+        "retry_attempts": failure.get("retry_attempts"),
+        "retry_not_before": failure.get("retry_not_before"),
+    }))
+    """
+)
+
+
+def _drain_in_fresh_process(spool_root: Path, now: float) -> dict:
+    env = dict(os.environ)
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        src_root if not existing_pythonpath else src_root + os.pathsep + existing_pythonpath
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", _RESTART_PROBE_SCRIPT, str(spool_root), str(now)],
+        check=True,
+        capture_output=True,
+        env=env,
+        text=True,
+    )
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_devin_incomplete_chain_retry_is_time_deferred_after_first_immediate_retry(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    first = _drain_once(spool, ingress)
+    assert first["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["retry_attempts"] == 1
+    assert failure["parse_failure_reason"] == "missing_terminal_assistant"
+    # The first retry stays immediate: the flush-race recovery contract is unchanged.
+    assert failure.get("retry_not_before") is not None
+    assert failure["retry_not_before"] <= time_mod.time() + 1
+
+    second = _drain_once(spool, ingress)
+    assert second["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["retry_attempts"] == 2
+    # Later retries are time-spaced: the chain-completion timescale is minutes
+    # to hours, so the horizon must not burn the budget at the drain cadence.
+    assert failure["retry_not_before"] > time_mod.time() + 5
+
+    third = _drain_once(spool, ingress)
+    assert third["status"] == "idle"
+    assert third["attempted_count"] == 0
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+
+def test_devin_deferred_retry_resumes_after_due_and_recovers_on_completion(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    _drain_once(spool, ingress)
+    _drain_once(spool, ingress)
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # Wall-clock passage: the entry stays deferred until due even across many ticks.
+    for _ in range(3):
+        tick = _drain_once(spool, ingress)
+        assert tick["status"] == "idle"
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # The session flushes its terminal answer hours later; the entry is now due.
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 3, 2, _message("assistant", "LATE_FINAL_ANSWER", phase="final_answer")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 3 WHERE id = ?", (SESSION_ID,))
+    conn.commit()
+    conn.close()
+    _rewrite_pending_not_before(spool, time_mod.time() - 1)
+
+    recovered = _drain_once(spool, ingress)
+    assert recovered["status"] == "queued"
+    assert len(ingress.calls) == 1
+    assert "LATE_FINAL_ANSWER" in ingress.calls[0]["packed"].body
+    assert "IN_FLIGHT_USER_CONTEXT" in ingress.calls[0]["packed"].body
+    assert "IN_FLIGHT_TOOL_WORK" not in ingress.calls[0]["packed"].body
+
+
+def test_devin_incomplete_chain_backoff_grows_monotonically(tmp_path, monkeypatch):
+    import time as time_mod
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    delays = []
+    previous_due = 0.0
+    for attempt in range(1, 5):
+        _rewrite_pending_not_before(spool, 0.0) if attempt > 1 else None
+        tick = _drain_once(spool, ingress)
+        assert tick["status"] == "retry_pending"
+        failure = _pending_failure(spool)["last_failure"]
+        assert failure["retry_attempts"] == attempt
+        due = float(failure["retry_not_before"])
+        delays.append(due - time_mod.time())
+        assert due >= previous_due
+        previous_due = due
+    # spacing after the immediate first retry must widen the horizon:
+    # later gaps strictly larger than earlier gaps.
+    assert delays[1] < delays[2] < delays[3]
+
+
+def test_devin_incomplete_chain_retry_state_survives_process_restart(tmp_path, monkeypatch):
+    from dendrite import transcript_drain as td
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    start = 1_700_000_000.0
+    now = [start]
+    monkeypatch.setattr(td, "time", lambda: now[0])
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    due = float(failure["retry_not_before"])
+    assert failure["retry_attempts"] == 2
+
+    before_due = _drain_in_fresh_process(spool.root, due - 1)
+    assert before_due["status"] == "idle"
+    assert before_due["attempted_count"] == 0
+    assert before_due["retry_attempts"] == 2
+    assert before_due["retry_not_before"] == pytest.approx(due)
+
+    after_due = _drain_in_fresh_process(spool.root, due + 1)
+    assert after_due["status"] == "retry_pending"
+    assert after_due["attempted_count"] == 1
+    assert after_due["retry_attempts"] == 3
+    assert after_due["retry_not_before"] == pytest.approx(due + 1 + 120)
+
+
+def test_devin_deferred_entry_does_not_starve_independent_pending(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress()
+
+    _drain_once(spool, ingress)
+    _drain_once(spool, ingress)
+    assert _pending_failure(spool)["last_failure"]["retry_attempts"] == 2
+
+    # A fresh independent capture for a healthy session must flow while the
+    # incomplete-chain entry sits deferred.
+    other_db = sessions_dir / "cli" / "sessions.db"
+    conn = sqlite3.connect(str(other_db))
+    conn.execute(
+        "INSERT INTO sessions(id,main_chain_id) VALUES (?,?)", ("healthy-session", 0)
+    )
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        ("healthy-session", 0, None, _message("user", "HEALTHY_USER_CONTEXT", marked=True)),
+    )
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        ("healthy-session", 1, 0, _message("assistant", "HEALTHY_ANSWER", phase="final_answer")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 1 WHERE id = ?", ("healthy-session",))
+    conn.commit()
+    conn.close()
+    spool.enqueue(_capture_request(db, session_id="healthy-session"))
+
+    tick = _drain_once(spool, ingress)
+    assert tick["status"] == "queued"
+    assert len(ingress.calls) == 1
+    assert "HEALTHY_ANSWER" in ingress.calls[0]["packed"].body
+    # The deferred entry is untouched and still pending.
+    deferred = [p for p in (spool.root / "pending").glob("*.json")]
+    assert len(deferred) == 1
+    assert json.loads(deferred[0].read_text(encoding="utf-8"))["last_failure"]["retry_attempts"] == 2
+
+
+def test_devin_older_due_capture_never_ships_before_newer_deferred_duplicate(tmp_path, monkeypatch):
+    from dendrite import transcript_drain as td
+
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _mid_turn_chain(db)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    ingress = _RecordingIngress()
+
+    start = 1_700_000_000.0
+    now = [start]
+    monkeypatch.setattr(td, "time", lambda: now[0])
+
+    old_request = _capture_request(db, prompt_id="prompt-old")
+    old_request["observed_at"] = "2026-01-01T00:00:00+00:00"
+    old_request["public_summary"]["observed_at"] = old_request["observed_at"]
+    old_request_id = old_request["request_id"]
+    spool.enqueue(old_request)
+
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    old_pending_path = spool.root / "pending" / f"{old_request_id}.json"
+    old_pending = json.loads(old_pending_path.read_text(encoding="utf-8"))
+    old_due = float(old_pending["last_failure"]["retry_not_before"])
+    assert old_due == pytest.approx(start + 30)
+
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 3, 2, _message("user", "PROMPT_TWO_CONTEXT", marked=True)),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 3 WHERE id = ?", (SESSION_ID,))
+    conn.commit()
+    conn.close()
+
+    new_request = _capture_request(db, prompt_id="prompt-new")
+    new_request["observed_at"] = "2026-01-01T00:02:00+00:00"
+    new_request["public_summary"]["observed_at"] = new_request["observed_at"]
+    new_request_id = new_request["request_id"]
+    assert new_request_id != old_request_id
+    spool.enqueue(new_request)
+
+    now[0] = start + 1
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    now[0] = start + 2
+    assert _drain_once(spool, ingress)["status"] == "retry_pending"
+    new_pending_path = spool.root / "pending" / f"{new_request_id}.json"
+    new_pending = json.loads(new_pending_path.read_text(encoding="utf-8"))
+    new_due = float(new_pending["last_failure"]["retry_not_before"])
+    assert new_due == pytest.approx(start + 32)
+    assert old_due < new_due
+
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message) VALUES (?,?,?,?)",
+        (SESSION_ID, 4, 3, _message("assistant", "PROMPT_TWO_FINAL_ANSWER", phase="final_answer")),
+    )
+    conn.execute("UPDATE sessions SET main_chain_id = 4 WHERE id = ?", (SESSION_ID,))
+    conn.commit()
+    conn.close()
+
+    now[0] = start + 31
+    before_new_due = _drain_once(spool, ingress)
+    assert before_new_due["status"] == "idle"
+    assert before_new_due["attempted_count"] == 0
+    assert ingress.calls == []
+
+    now[0] = start + 33
+    after_new_due = _drain_once(spool, ingress)
+    assert after_new_due["status"] == "queued"
+    assert after_new_due["superseded_pending_count"] == 1
+    assert len(ingress.calls) == 1
+    assert ingress.calls[0]["packed"].metadata["capture_request_id"] == new_request_id
+    assert len({call["idempotency_key"] for call in ingress.calls}) == 1
+
+    acked_old = json.loads((spool.root / "acked" / f"{old_request_id}.json").read_text(encoding="utf-8"))
+    assert acked_old["delivery_superseded"]["superseded_by_request_id"] == new_request_id
+
+
+def test_devin_ingress_failure_retry_is_not_time_deferred(tmp_path, monkeypatch):
+    sessions_dir = _sessions_dir(tmp_path)
+    monkeypatch.setenv("DEVIN_SESSIONS_DIR", str(sessions_dir))
+    db = sessions_dir / "cli" / "sessions.db"
+    _write_custom_chain(db, [
+        (0, None, _message("user", "USER_CONTEXT", marked=True), None),
+        (1, 0, _message("assistant", "FINAL_ANSWER_READY"), None),
+    ], 1)
+    spool = TranscriptCaptureSpool(tmp_path / "spool")
+    spool.enqueue(_capture_request(db))
+    ingress = _RecordingIngress(fail_call=1)
+
+    tick = _drain_once(spool, ingress)
+    assert tick["status"] == "retry_pending"
+    failure = _pending_failure(spool)["last_failure"]
+    assert failure["error_class"] == "ingress_unreachable"
+    # Only incomplete-chain parse shapes are time-spaced; delivery retries keep
+    # their existing cadence.
+    assert "retry_not_before" not in failure
