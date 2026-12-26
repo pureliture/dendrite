@@ -15,7 +15,6 @@ from pathlib import Path
 from time import monotonic, time
 from .capture_spool import TranscriptCaptureSpool
 from .hermes_cursor import HermesIncrementalCursorStore, default_cursor_db_path
-from .source_adapters.common import source_path as _source_path
 from .drain_lock import DEFAULT_LOCK_TTL_SECONDS, DrainLock
 from .providers.normalize import validate_capture_request
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS, evaluate_stale_spool_warning
