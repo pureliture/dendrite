@@ -608,7 +608,6 @@ def _reconcile_session(
     # 새 row(max_rowid), delivery(key 통계), in-flight 변화, cap 변경은 모두 signature를
     # 바꾸므로 즉시 scan이 재개된다. reset 직후에는 항상 scan한다.
     stored_signature = str(state.get("scan_signature") or "") if state else ""
-    scan_skipped = False
     plan = None
     if (
         state
@@ -617,7 +616,6 @@ def _reconcile_session(
         and stored_signature
         and stored_signature == signature
     ):
-        scan_skipped = True
         scan_skip_remaining -= 1
         outcome["scan_backoff_skipped_count"] = 1
     elif scan.max_rowid > cursor_rowid:
