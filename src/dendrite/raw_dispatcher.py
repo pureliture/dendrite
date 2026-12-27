@@ -27,6 +27,14 @@ from pathlib import Path
 
 from .cli_handlers import print_json
 from .providers.registry import supported_names
+from .raw_capture_classification import detect_provider_runtime, normalize_provider_runtime
+from .raw_capture_witness import (
+    DISPATCH_INPUT_INVALID,
+    DISPATCH_LAUNCH_FAILED,
+    DISPATCH_TIMEOUT,
+    RAW_DRAIN_TRIGGER_FAILED,
+    try_append_capture_witness,
+)
 from .raw_spool import safe_error_token
 
 DISPATCH_PLAN_SCHEMA_VERSION = "dendrite_capture_dispatch_plan.v1"
@@ -54,6 +62,27 @@ class DispatchInputError(ValueError):
 
 Runner = Callable[..., subprocess.CompletedProcess]
 DrainSpawner = Callable[[Sequence[str]], bool]
+
+
+def _append_dispatch_witness(root, *, event: str, provider: str = "", error_class: str = "") -> None:
+    if not root:
+        return
+    try_append_capture_witness(
+        root,
+        event=event,
+        provider=provider,
+        error_class=error_class,
+    )
+
+
+def _payload_provider_token(payload_bytes: bytes) -> str:
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8", errors="replace"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return safe_error_token(payload.get("provider") or "", "")
 
 
 def _resolve_child_command(
@@ -163,6 +192,7 @@ def build_capture_dispatch_plan(
     credential_backend: str = "",
     no_raw_drain: bool = False,
     allowed_roots: Iterable[str] = (),
+    provider_runtime: str = "",
 ) -> dict:
     """Plan both capture calls for one hook payload (no execution, no payload reads).
 
@@ -203,6 +233,9 @@ def build_capture_dispatch_plan(
         "--stdin-json",
         "--non-fatal",
     ]
+    runtime_token = normalize_provider_runtime(provider_runtime)
+    if runtime_token != "unknown":
+        raw_argv.extend(["--provider-runtime", runtime_token])
     if str(machine_id or "").strip():
         raw_argv.extend(["--machine-id", str(machine_id).strip()])
     if str(credential_file or "").strip():
@@ -224,6 +257,8 @@ def build_capture_dispatch_plan(
             str(raw_spool),
             "--ingress-url",
             ingress,
+            "--provider",
+            resolved_provider,
         ]
         if str(credential_file or "").strip():
             drain_argv.extend(["--credential-file", str(credential_file).strip()])
@@ -287,6 +322,7 @@ def run_capture_dispatch(
     *,
     runner: Runner | None = None,
     timeout_seconds: float = 30.0,
+    witness_root: str | None = None,
 ) -> dict:
     """Invoke both planned captures with the same payload bytes.
 
@@ -301,12 +337,26 @@ def run_capture_dispatch(
         try:
             completed = invoke(argv, input_bytes=payload_bytes, timeout_seconds=timeout_seconds)
         except subprocess.TimeoutExpired:
+            if name == RAW_CAPTURE_NAME:
+                _append_dispatch_witness(
+                    witness_root,
+                    event=DISPATCH_TIMEOUT,
+                    provider=str(plan.get("provider") or ""),
+                    error_class="dispatch_timeout",
+                )
             calls.append(
                 {"name": name, "returncode": 1, "status": "error", "error_class": "dispatch_timeout"}
             )
             outcomes.append(False)
             continue
         except OSError:
+            if name == RAW_CAPTURE_NAME:
+                _append_dispatch_witness(
+                    witness_root,
+                    event=DISPATCH_LAUNCH_FAILED,
+                    provider=str(plan.get("provider") or ""),
+                    error_class="dispatch_launch_failed",
+                )
             calls.append(
                 {"name": name, "returncode": 1, "status": "error", "error_class": "dispatch_launch_failed"}
             )
@@ -353,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--credential-file", default="", help="credential file forwarded to raw-archive-capture (machine_id resolution) and the raw drain trigger")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"], help="credential backend forwarded to raw-archive-capture and the raw drain trigger")
     parser.add_argument("--no-raw-drain", action="store_true", help="do not spawn the detached raw-archive-drain trigger")
+    parser.add_argument("--provider-runtime", default="", help="positive runtime-origin token; default is best-effort parent-process detection")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="per-child timeout")
     parser.add_argument("--dry-run", action="store_true", help="print the dispatch plan only; call neither capture")
     parser.add_argument("--strict", action="store_true", help="exit 1 unless both captures succeed (default: hook-safe exit 0)")
@@ -370,6 +421,9 @@ def main(
     data = stdin_bytes if stdin_bytes is not None else sys.stdin.buffer.read()
     try:
         payload = parse_hook_payload(data)
+        provider_runtime = normalize_provider_runtime(args.provider_runtime)
+        if provider_runtime == "unknown":
+            provider_runtime = detect_provider_runtime()
         plan = build_capture_dispatch_plan(
             payload,
             provider=args.provider,
@@ -386,13 +440,21 @@ def main(
             credential_file=args.credential_file,
             credential_backend=args.credential_backend,
             no_raw_drain=args.no_raw_drain,
+            provider_runtime=provider_runtime,
         )
     except DispatchInputError as exc:
+        error_class = safe_error_token(str(exc), "dispatch_input_invalid")
+        _append_dispatch_witness(
+            args.raw_spool,
+            event=DISPATCH_INPUT_INVALID,
+            provider=str(args.provider or "") or _payload_provider_token(data),
+            error_class=error_class,
+        )
         print_json(
             {
                 "schema_version": DISPATCH_RESULT_SCHEMA_VERSION,
                 "status": "error",
-                "error_class": safe_error_token(str(exc), "dispatch_input_invalid"),
+                "error_class": error_class,
             }
         )
         return 2
@@ -404,6 +466,7 @@ def main(
         plan,
         runner=runner,
         timeout_seconds=args.timeout_seconds,
+        witness_root=args.raw_spool,
     )
     # Event-style raw drain trigger after both captures were attempted.
     # Hook-safe: spawn failure only flips the flag, never status/exit.
@@ -415,6 +478,13 @@ def main(
             triggered = bool((drain_spawner or spawn_detached_raw_drain)(drain_argv))
         except Exception:  # noqa: BLE001 - hook-safe boundary
             triggered = False
+    if drain_argv and not triggered:
+        _append_dispatch_witness(
+            args.raw_spool,
+            event=RAW_DRAIN_TRIGGER_FAILED,
+            provider=str(plan.get("provider") or ""),
+            error_class="raw_drain_trigger_failed",
+        )
     report["raw_drain_triggered"] = triggered
     print_json(report)
     if args.strict and report["status"] != "ok":

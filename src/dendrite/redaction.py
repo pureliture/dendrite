@@ -1,4 +1,24 @@
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_REDACTION_PROGRESS_CALLBACK = ContextVar("dendrite_redaction_progress_callback", default=None)
+
+
+@contextmanager
+def redact_progress_events(callback):
+    token = _REDACTION_PROGRESS_CALLBACK.set(callback)
+    try:
+        yield
+    finally:
+        _REDACTION_PROGRESS_CALLBACK.reset(token)
+
+
+def _redaction_progress() -> None:
+    callback = _REDACTION_PROGRESS_CALLBACK.get()
+    if callback is not None:
+        callback()
 
 
 PRIVATE_PATH_RE = re.compile(r"/Users/[^ \n\t'\"]+/\.[^/ \n\t'\"]+/private/[^ \n\t'\"]+")
@@ -103,6 +123,22 @@ SECRET_TOKEN_FORMAT_RES = (
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
 )
+_SECRET_TOKEN_FORMAT_MARKERS = (
+    ("sk-",),
+    ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    ("github_pat_",),
+    ("AKIA", "ASIA"),
+    ("xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-"),
+    ("AIza",),
+    ("eyJ",),
+)
+_SECRET_ASSIGNMENT_LOCATOR_RE = re.compile(
+    r"(?:token|secret|api[_-]?key|password|passwd)[a-z0-9_]*(?:\\*[\"'])?\s*[:=]"
+)
+_SPACED_SECRET_LOCATOR_RE = re.compile(
+    r"(?:access[_-]?token|api[_-]?key|token|secret|password|passwd)[a-z0-9_]*"
+    r"[\"'\\:=\s]{1,8}[a-z0-9._/+\-]{20,}"
+)
 _TOKEN_COUNT_VALUE_RE = re.compile(r"\d+")
 _JSON_LITERAL_VALUES = frozenset({"null", "true", "false"})
 # Closing brackets plus trailing punctuation, Markdown, CR or closing tags
@@ -156,6 +192,8 @@ _SWALLOWED_KEY_WINDOW = 256
 
 
 def _redact_secret_assignments(text: str, pattern: re.Pattern, escaped_pattern: re.Pattern) -> str:
+    if not _SECRET_ASSIGNMENT_LOCATOR_RE.search(text.lower()):
+        return text
     patterns = (pattern, escaped_pattern) if "\\'" in text else (pattern,)
     spans = []
     for pat in patterns:
@@ -186,9 +224,12 @@ def _redact_secret_assignments(text: str, pattern: re.Pattern, escaped_pattern: 
 
 
 def _redact_secret_formats(text: str) -> str:
-    redacted = PRIVATE_KEY_BLOCK_RE.sub("<redacted:secret>", text)
-    for pat in SECRET_TOKEN_FORMAT_RES:
-        redacted = pat.sub("<redacted:secret>", redacted)
+    redacted = text
+    if "-----BEGIN" in redacted:
+        redacted = PRIVATE_KEY_BLOCK_RE.sub("<redacted:secret>", redacted)
+    for pat, markers in zip(SECRET_TOKEN_FORMAT_RES, _SECRET_TOKEN_FORMAT_MARKERS):
+        if any(marker in redacted for marker in markers):
+            redacted = pat.sub("<redacted:secret>", redacted)
     return redacted
 
 
@@ -197,9 +238,13 @@ def redact_text(text: str, *, private_path_patterns=None) -> str:
     redacted = text
     for pat in patterns:
         redacted = pat.sub("<redacted:private-path>", redacted)
+        _redaction_progress()
     redacted = _redact_secret_formats(redacted)
+    _redaction_progress()
     redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
+    _redaction_progress()
     redacted = _redact_secret_assignments(redacted, SECRET_ASSIGNMENT_RE, SECRET_ASSIGNMENT_ESCAPED_RE)
+    _redaction_progress()
     return redacted
 
 
@@ -208,16 +253,36 @@ def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
     redacted = text
     for pat in patterns:
         redacted = pat.sub("<redacted:private-path>", redacted)
-    redacted = CREDENTIAL_URL_RE.sub("://<redacted:secret>@", redacted)
+        _redaction_progress()
+    if "://" in redacted and "@" in redacted:
+        redacted = CREDENTIAL_URL_RE.sub("://<redacted:secret>@", redacted)
+    _redaction_progress()
     redacted = _redact_secret_formats(redacted)
-    redacted = SERIALIZED_COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}{match.group(2)}<redacted:secret>{match.group(4)}", redacted)
-    redacted = COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
-    redacted = AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
-    redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
-    redacted = BASIC_AUTH_RE.sub("Basic <redacted:secret>", redacted)
+    _redaction_progress()
+    lowered = redacted.lower()
+    has_cookie_header = "cookie" in lowered
+    if has_cookie_header:
+        redacted = SERIALIZED_COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}{match.group(2)}<redacted:secret>{match.group(4)}", redacted)
+    _redaction_progress()
+    if has_cookie_header:
+        redacted = COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
+    _redaction_progress()
+    if has_cookie_header or "authorization" in lowered or "api-key" in lowered:
+        redacted = AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted:secret>", redacted)
+    _redaction_progress()
+    if "bearer" in lowered:
+        redacted = BEARER_RE.sub("Bearer <redacted:secret>", redacted)
+    _redaction_progress()
+    if "basic" in lowered:
+        redacted = BASIC_AUTH_RE.sub("Basic <redacted:secret>", redacted)
+    _redaction_progress()
     redacted = _redact_secret_assignments(redacted, SECRET_ASSIGNMENT_RE, SECRET_ASSIGNMENT_ESCAPED_RE)
+    _redaction_progress()
     redacted = _redact_secret_assignments(redacted, LOWER_SECRET_ASSIGNMENT_RE, LOWER_SECRET_ASSIGNMENT_ESCAPED_RE)
-    redacted = SPACED_SECRET_VALUE_RE.sub("<redacted:secret>", redacted)
+    _redaction_progress()
+    if _SPACED_SECRET_LOCATOR_RE.search(lowered):
+        redacted = SPACED_SECRET_VALUE_RE.sub("<redacted:secret>", redacted)
+    _redaction_progress()
     return redacted
 
 
@@ -238,6 +303,7 @@ def redact_public_ingress_text(text: str, *, private_path_patterns=None) -> str:
     redacted = DOCUMENT_ID_TERM_RE.sub("document_ref", redacted)
     redacted = PRIVATE_LOCATOR_TERM_RE.sub("redacted_locator", redacted)
     redacted = RAW_TRANSCRIPT_TERM_RE.sub("redacted transcript", redacted)
+    _redaction_progress()
     # The term substitutions above can synthesize credential-shaped text from
     # benign prose ("Basic token" -> "Basic credential"). Re-run the credential
     # scrubs so the output is a fixed point of redact_text_v2; the worker

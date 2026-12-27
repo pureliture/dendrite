@@ -348,6 +348,7 @@ def test_dispatch_plan_includes_raw_drain_when_ingress_given():
     assert "--once" in argv
     assert "--spool" in argv and "/tmp/raw-spool" in argv
     assert "--ingress-url" in argv and "http://127.0.0.1:18080" in argv
+    assert "--provider" in argv and argv[argv.index("--provider") + 1] == "claude"
     assert "--credential-file" in argv and "/tmp/cred.json" in argv
     assert "--credential-backend" in argv and "keychain" in argv
     assert "--machine-id" in argv and "machine-1" in argv
@@ -379,6 +380,7 @@ def test_dispatch_main_spawns_raw_drain_with_ingress(capsys):
     argv = spawner.calls[0]
     assert argv[0] == "raw-archive-drain" and "--once" in argv
     assert "--spool" in argv and "/tmp/raw-spool" in argv
+    assert "--provider" in argv and argv[argv.index("--provider") + 1] == "claude"
     assert "--machine-id" in argv and "machine-1" in argv
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "ok"
@@ -536,3 +538,15 @@ def test_dispatch_missing_siblings_fall_back_to_bare(tmp_path, monkeypatch):
     assert bare_transcript_argv[0] == "dendrite"
     assert bare_raw_argv[0] == "raw-archive-capture"
     assert bare_plan["raw_drain"]["argv"][0] == "raw-archive-drain"
+
+
+def test_dispatch_plan_forwards_only_valid_provider_runtime_token():
+    plan = _plan(provider_runtime="devin_acp")
+    raw_argv = next(call["argv"] for call in plan["calls"] if call["name"] == "raw-archive-capture")
+    assert "--provider-runtime" in raw_argv
+    assert raw_argv[raw_argv.index("--provider-runtime") + 1] == "devin_acp"
+
+    plan = _plan(provider_runtime="not-a-runtime")
+    raw_argv = next(call["argv"] for call in plan["calls"] if call["name"] == "raw-archive-capture")
+    assert "--provider-runtime" not in raw_argv
+    assert "not-a-runtime" not in raw_argv

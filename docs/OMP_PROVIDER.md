@@ -47,22 +47,46 @@ omp는 `~/.omp/agent/extensions/*.ts` 아래 TypeScript extension으로 이벤�
 
 ### 1) Extension 설치 (operator 수동)
 
-`~/.omp/agent/extensions/dendrite-capture.ts` (in-process extension,
-`pi.on(event, handler)`):
+저장소의 참조 구현은 `assets/omp/dendrite-capture.ts`다. operator가 이 파일을
+`~/.omp/agent/extensions/dendrite-capture.ts`에 복사해 설치한다. extension은
+in-process로 `pi.on(event, handler)`를 등록하며 session 본문을 읽지 않는다.
 
 ```typescript
 // omp extension (개념형)
-pi.on("agent_end", async (event) => {
-  if (!event.isTerminal) return
-  const payload = JSON.stringify({
-    hook_event_name: "agent_end",
-    session_id: ctx.sessionId,
-    transcript_path: ctx.sessionFile,
-  })
-  // spawn capture CLI (stdin)
-  // uv run python -m dendrite transcript-capture --provider omp --project <project> --spool ... --stdin-json --non-fatal
+pi.on("agent_end", async (event, ctx) => {
+  if (event.isTerminal !== true) return
+  // dispatch("agent_end", ...)
+})
+pi.on("session_shutdown", async (event, ctx) => {
+  // dispatch("session_shutdown", ...)
 })
 ```
+
+payload는 locator와 capture 분류용 discriminator만 포함한다:
+
+- `hook_event_name`: 실제 이벤트 이름(`agent_end` 또는 `session_shutdown`).
+  `session_shutdown`을 `agent_end`로 잘못 기록하지 않는다.
+- `session_id`, `transcript_path`: capture locator 계약. session 파일이 없으면
+  `transcript_path`는 빈 문자열로 둬서 부재와 필드 누락을 구분한다.
+- `agent_kind`: `main`/`sub`
+- `invocation_mode`: `tui`/`rpc`/`json`/`print`
+- `session_persistence`: runtime이 positive하게 확인한 `durable`/`in_memory`
+- `session_file_exists_at_emit`, `zero_turn`, `terminal`: boolean discriminator
+
+omp session persistence는 lazy다. `getSessionFile()`은 아직 materialize되지
+않은 경로를 돌려줄 수 있으므로 파일 경로 존재 여부만으로 noise를 판단하지
+않는다. 참조 구현은 runtime의 `isSessionConfirmedOnDisk()`/`isSessionOnDisk()`
+와 message entry 유무를 사용해 zero-turn/in-memory invocation을 positive
+evidence로만 분류한다. 이 discriminator가 없는 예전 hook payload는 fail-closed
+`unclassified`로 남는다.
+
+현재 upstream OMP 타입의 `AgentEndEvent`는 `willContinue`/`awaitingAsyncWork`를
+노출하고 예전 확장이 기대한 `isTerminal` 필드를 계약에 포함하지 않는다. 이번
+참조 구현은 지시된 “dispatch 자체는 유지” 범위를 지키기 위해 `agent_end` 발화
+조건을 재해석해 넓히지 않는다. 따라서 `isTerminal`이 없는 OMP 버전에서는
+`agent_end` 경로가 발화하지 않고 `session_shutdown` 경로만 capture를 시도할
+수 있다. 턴 종료 시점 capture로 넓힐지는 dispatch 빈도와 drain 부하가 바뀌는
+별도 운영 결정이다.
 
 현재 contract가 `source_locator_unverified`/`deferred_not_installed` 상태이므로
 `provider hook-plan`은 `blocked_source_unproven`을 반환한다. 자동 설치는

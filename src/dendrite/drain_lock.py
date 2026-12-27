@@ -341,6 +341,13 @@ class DrainLock:
         finally:
             os.close(fd)
 
+    def refresh(self) -> None:
+        """Renew the held lock lease after observed forward progress."""
+        fd = self._fd
+        if fd is None:
+            return
+        self._write_metadata(fd, float(self._now_fn()))
+
     def __enter__(self) -> LockAcquisitionResult:
         return self.acquire()
 

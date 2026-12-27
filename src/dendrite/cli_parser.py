@@ -4,10 +4,24 @@ from __future__ import annotations
 from argparse import SUPPRESS, ArgumentParser, BooleanOptionalAction
 
 from .drain_lock import DEFAULT_LOCK_TTL_SECONDS
+from .hermes_reconcile import (
+    DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_MAX_CAPTURES,
+    DEFAULT_MAX_PENDING_BYTES,
+    DEFAULT_MAX_RANGE_BYTES,
+    DEFAULT_STARVATION_SECONDS,
+)
 from .providers.registry import supported_names
 from .migrate_runner import MIGRATION_PROVIDERS
 from .spool_health import DEFAULT_STALE_WARNING_SECONDS
+from .spool_retention import (
+    DEFAULT_ACKED_MAX_AGE_SECONDS,
+    DEFAULT_ACKED_MAX_ITEMS,
+    DEFAULT_ORPHAN_SNAPSHOT_MIN_AGE_SECONDS,
+    DEFAULT_REAP_MAX_ITEMS,
+)
 from .raw_drain import default_max_attempts, default_max_bytes, default_timeout_seconds
+from .transcript_drain import default_max_transcript_bytes
 
 
 def _add_capture_args(parser: ArgumentParser, *, enforce_provider_choices: bool = False) -> None:
@@ -18,6 +32,7 @@ def _add_capture_args(parser: ArgumentParser, *, enforce_provider_choices: bool 
     )
     parser.add_argument("--source-path", default="")
     parser.add_argument("--session-id", default="")
+    parser.add_argument("--provider-runtime", default="", help="positive runtime-origin token supplied by a trusted dispatcher")
     parser.add_argument("--machine-id", default="")
     parser.add_argument("--credential-file", default="")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
@@ -31,6 +46,7 @@ def _add_drain_args(parser: ArgumentParser) -> None:
     parser.add_argument("--once", action="store_true", help="run one bounded drain tick")
     parser.add_argument("--spool", required=True)
     parser.add_argument("--ingress-url", required=True)
+    parser.add_argument("--provider", default="", help="drain only entries for this provider")
     parser.add_argument("--credential-file", default="")
     parser.add_argument("--credential-backend", default="file", choices=["file", "keychain"])
     parser.add_argument("--machine-id", default="")
@@ -120,10 +136,62 @@ def build_parser() -> ArgumentParser:
     drain.add_argument("--ingress-url", required=True)
     drain.add_argument("--target-profile", default="index-transcript-memory")
     drain.add_argument("--max-items", type=int, default=20, help="maximum capture requests per tick; multipart POSTs use the internal bounded part budget")
+    drain.add_argument("--max-transcript-bytes", type=int, default=default_max_transcript_bytes(), help="per-capture transcript circuit breaker before an outbox snapshot is written")
     drain.add_argument("--timeout-seconds", type=float, default=10.0)
     drain.add_argument("--requeue-recoverable-quarantine", action="store_true")
     drain.add_argument("--lock-ttl-seconds", type=float, default=DEFAULT_LOCK_TTL_SECONDS)
     drain.add_argument("--stale-warning-seconds", type=float, default=DEFAULT_STALE_WARNING_SECONDS)
+    drain.add_argument(
+        "--spool-retention",
+        action=BooleanOptionalAction,
+        default=True,
+        help="run bounded local terminal-residue retention after the drain tick",
+    )
+    drain.add_argument(
+        "--spool-retention-acked-max-age-seconds",
+        type=float,
+        default=DEFAULT_ACKED_MAX_AGE_SECONDS,
+        help="maximum terminal-state age for acked capture residue",
+    )
+    drain.add_argument(
+        "--spool-retention-acked-max-items",
+        type=int,
+        default=DEFAULT_ACKED_MAX_ITEMS,
+        help="maximum acked capture residue files retained per spool",
+    )
+    drain.add_argument(
+        "--spool-retention-orphan-snapshot-min-age-seconds",
+        type=float,
+        default=DEFAULT_ORPHAN_SNAPSHOT_MIN_AGE_SECONDS,
+        help="minimum age before an unreachable delivery snapshot may be reaped",
+    )
+    drain.add_argument(
+        "--spool-retention-max-items",
+        type=int,
+        default=DEFAULT_REAP_MAX_ITEMS,
+        help="maximum residue mutation attempts per spool in one drain tick",
+    )
+
+    reconcile = subparsers.add_parser("hermes-session-reconcile", help="enqueue cursor-incremental Hermes session capture windows")
+    reconcile.add_argument("--spool", required=True)
+    reconcile.add_argument("--hermes-home", default="", help="Hermes home or one state.db; defaults to ~/.hermes")
+    reconcile.add_argument("--hermes-profile", action="append", default=[], help="limit to this Hermes profile; repeatable")
+    reconcile.add_argument("--adopt-current", action="store_true", help="operator opt-in: treat current store as already delivered without backfilling history")
+    reconcile.add_argument("--debounce-seconds", type=float, default=DEFAULT_DEBOUNCE_SECONDS)
+    reconcile.add_argument("--starvation-seconds", type=float, default=DEFAULT_STARVATION_SECONDS,
+                           help="maximum time a debounce-skipped hot profile may go unscanned before the debounce is overridden")
+    reconcile.add_argument("--max-captures", type=int, default=DEFAULT_MAX_CAPTURES)
+    reconcile.add_argument("--max-range-bytes", type=int, default=DEFAULT_MAX_RANGE_BYTES)
+    reconcile.add_argument("--max-pending-bytes", type=int, default=DEFAULT_MAX_PENDING_BYTES)
+    reconcile.add_argument("--max-transcript-bytes", type=int, default=default_max_transcript_bytes())
+    reconcile.add_argument("--dry-run", action="store_true")
+    reconcile.add_argument("--non-fatal", action="store_true")
+    reconcile.add_argument("--ingress-url", default="", help="optional approved ingress URL for detached one-shot drain; falls back to DENDRITE_INGRESS_URL")
+    reconcile.add_argument("--no-drain", action="store_true")
+    reconcile.add_argument("--drain-max-items", type=int, default=20)
+    reconcile.add_argument("--drain-timeout-seconds", type=float, default=10.0)
+    reconcile.add_argument("--target-profile", default="index-transcript-memory")
+    reconcile.add_argument("--extra-spool-dir", action="append", default=[], help="additional spool root for detached drain; repeatable")
 
     catchup = subparsers.add_parser("transcript-catchup", help="check pending/processing spools on session start and trigger drain if needed")
     catchup.add_argument("--spool", "--capture-spool", dest="capture_spool", default="", help="primary capture spool root")

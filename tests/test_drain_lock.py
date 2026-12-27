@@ -78,6 +78,24 @@ def test_acquire_writes_metadata_0600(tmp_path: Path):
         lock.release()
 
 
+def test_refresh_renews_lock_lease(tmp_path: Path):
+    now = [NOW]
+    lock = DrainLock(
+        tmp_path,
+        ttl_seconds=600.0,
+        now_fn=lambda: now[0],
+        pid_alive_fn=lambda pid: True,
+    )
+    assert lock.acquire().acquired
+    try:
+        assert _read_metadata(lock.lock_path)["acquired_epoch"] == NOW
+        now[0] = NOW + 120.0
+        lock.refresh()
+        assert _read_metadata(lock.lock_path)["acquired_epoch"] == NOW + 120.0
+    finally:
+        lock.release()
+
+
 def test_active_lock_already_running(tmp_path: Path):
     first = _lock(tmp_path)
     assert first.acquire().acquired

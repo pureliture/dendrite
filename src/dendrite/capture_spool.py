@@ -34,8 +34,28 @@ class TranscriptCaptureSpool:
     def claim_next(self) -> Path:
         return self._spool.claim_next(empty_message="no pending transcript capture requests")
 
+    def pending_files(self) -> list[Path]:
+        return self._spool.files("pending")
+
+    def claim(self, pending_path: Path | str) -> Path:
+        source = Path(pending_path)
+        if source.parent != self.root / "pending":
+            raise ValueError("capture claim path must be inside pending")
+        return self._spool.move_to(source, "processing")
+
     def ack(self, processing_path: Path | str) -> Path:
         return self._spool.ack(processing_path)
+
+    def ack_pending_with_fields(self, pending_path: Path | str, fields: dict) -> Path:
+        source = Path(pending_path)
+        if source.parent != self.root / "pending":
+            raise ValueError("capture ack path must be inside pending")
+        request = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError("capture request must be a JSON object")
+        request.update(dict(fields))
+        self._spool.replace_json(source, request)
+        return self._spool.move_to(source, "acked")
 
     def checkpoint_delivery(self, processing_path: Path | str, *, snapshot_hash: str, next_part: int) -> None:
         source = Path(processing_path)

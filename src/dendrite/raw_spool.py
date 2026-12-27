@@ -89,6 +89,16 @@ def _absolute(path: Path) -> Path:
     return raw if raw.is_absolute() else Path.cwd() / raw
 
 
+def _source_path_and_roots(
+    provider: str,
+    source_path: str | Path,
+    allowed_roots: list[Path | str] | None,
+) -> tuple[Path, list[Path]]:
+    raw = _absolute(Path(str(source_path)))
+    roots = [_absolute(Path(str(r))) for r in (allowed_roots or default_allowed_roots(provider))]
+    return raw, roots
+
+
 def validate_source_path(
     provider: str,
     source_path: str | Path,
@@ -101,10 +111,9 @@ def validate_source_path(
     """
     if not str(source_path or "").strip():
         raise RawSourceRejected("source_path_required")
-    raw = _absolute(Path(str(source_path)))
+    raw, roots = _source_path_and_roots(provider, source_path, allowed_roots)
     if raw.is_symlink():
         raise RawSourceRejected("source_symlink")
-    roots = [_absolute(Path(str(r))) for r in (allowed_roots or default_allowed_roots(provider))]
     if not roots:
         raise RawSourceRejected("source_unproven")
     # Intermediate symlink check for components below a lexically matching
@@ -124,6 +133,35 @@ def validate_source_path(
         if resolved == resolved_root or resolved_root in resolved.parents:
             return resolved
     raise RawSourceRejected("source_outside_allowed_root")
+
+
+def source_path_within_allowed_roots(
+    provider: str,
+    source_path: str | Path,
+    *,
+    allowed_roots: list[Path | str] | None = None,
+) -> bool:
+    """Return root-scope candidacy only; validate_source_path remains the policy gate."""
+    if not str(source_path or "").strip():
+        return False
+    raw, roots = _source_path_and_roots(provider, source_path, allowed_roots)
+    if not roots:
+        return False
+    for root in roots:
+        if raw == root or root in raw.parents:
+            return True
+    try:
+        resolved = raw.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for root in roots:
+        try:
+            resolved_root = root.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved == resolved_root or resolved_root in resolved.parents:
+            return True
+    return False
 
 
 def build_capture_request(

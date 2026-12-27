@@ -28,6 +28,15 @@ from .providers.locators import (
     validate_trusted_devin_store_path,
 )
 from .providers.normalize import resolve_provider_source_locator
+from .providers.registry import is_known_provider
+from .raw_capture_classification import build_rejection_observability
+from .raw_capture_witness import (
+    CAPTURE_DEDUPLICATED,
+    CAPTURE_REJECTED,
+    CAPTURE_SPOOL_FAILED,
+    CAPTURE_SPOOLED,
+    try_append_capture_witness,
+)
 from .raw_credential import CredentialMissing, RawCredentialStore
 from .raw_drain import drain_raw_archive_spool_once
 from .raw_spool import (
@@ -69,12 +78,18 @@ def _payload_source_path(provider: str, fields: dict) -> str:
     return resolve_provider_source_locator(provider, fields)
 
 
-def _capture_payload_from_args(args) -> dict:
+def _read_capture_fields(args) -> dict:
     fields: dict = {}
     if getattr(args, "stdin_json", False):
         fields = json.loads(sys.stdin.read() or "{}")
         if not isinstance(fields, dict):
             raise ValueError("invalid_capture_request")
+    return fields
+
+
+def _capture_payload_from_args(args, fields: dict | None = None) -> dict:
+    if fields is None:
+        fields = _read_capture_fields(args)
     provider = getattr(args, "provider", "") or str(fields.get("provider") or "")
     session_id = getattr(args, "session_id", "") or _stdin_session_id(provider, fields)
     source_path = getattr(args, "source_path", "") or ""
@@ -102,25 +117,97 @@ def _capture_payload_from_args(args) -> dict:
     )
 
 
+def _capture_source_candidate(provider: str, fields: dict, explicit_source_path: str) -> str:
+    if str(explicit_source_path or "").strip():
+        return str(explicit_source_path)
+    try:
+        if provider == "devin":
+            return _devin_raw_source_path("")
+        return _payload_source_path(provider, fields)
+    except Exception:  # noqa: BLE001 - observability must not alter capture control flow
+        direct = fields.get("source_path")
+        if isinstance(direct, str) and direct:
+            return direct
+        explicit = explicit_provider_session_locator(provider, fields)
+        return explicit if isinstance(explicit, str) else ""
+
+
+def _rejection_observability_from_args(args, fields: dict, *, error_class: str = "") -> dict:
+    provider = str(getattr(args, "provider", "") or fields.get("provider") or "")
+    session_id = str(getattr(args, "session_id", "") or "") or _stdin_session_id(provider, fields)
+    source_candidate = _capture_source_candidate(provider, fields, str(getattr(args, "source_path", "") or ""))
+    return build_rejection_observability(
+        provider,
+        fields,
+        source_path=source_candidate,
+        session_id=session_id,
+        provider_runtime=str(getattr(args, "provider_runtime", "") or ""),
+        error_class=error_class,
+        allowed_roots=list(getattr(args, "allowed_root", None) or []),
+    )
+
+
 def raw_capture_command(args) -> int:
     non_fatal = bool(getattr(args, "non_fatal", False))
+    fields: dict = {}
+    input_error: Exception | None = None
     try:
-        request = _capture_payload_from_args(args)
+        fields = _read_capture_fields(args)
+    except Exception as exc:  # noqa: BLE001 - metadata parsing shares the CLI failure boundary
+        input_error = exc
+    try:
+        if input_error is not None:
+            raise input_error
+        request = _capture_payload_from_args(args, fields=fields)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
+        error_class = _error_class(exc)
+        try:
+            observability = _rejection_observability_from_args(args, fields, error_class=error_class)
+        except Exception:  # noqa: BLE001 - witness enrichment must never block capture failure recording
+            observability = {}
+        try_append_capture_witness(
+            getattr(args, "spool", ""),
+            event=CAPTURE_REJECTED,
+            provider=str(getattr(args, "provider", "") or fields.get("provider") or ""),
+            error_class=error_class,
+            session_id_hash=str(observability.get("session_id_hash") or ""),
+            source_locator_hash=str(observability.get("source_locator_hash") or ""),
+            capture_context=observability,
+        )
+        print_json({"status": "error", "error_class": error_class})
+        return 0 if non_fatal else 1
+    try:
         spool = RawArchiveSpool(args.spool)
         path, deduplicated = spool.enqueue(request)
-        print_json(
-            {
-                "status": "deduplicated" if deduplicated else "spooled",
-                "provider": request["provider"],
-                "source_locator_hash": request["source_locator_hash"],
-                "session_id_hash": request["session_id_hash"],
-                "entry_name": path.name,
-            }
-        )
-        return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
-        print_json({"status": "error", "error_class": _error_class(exc)})
+        error_class = _error_class(exc)
+        try_append_capture_witness(
+            getattr(args, "spool", ""),
+            event=CAPTURE_SPOOL_FAILED,
+            provider=str(request.get("provider") or ""),
+            error_class=error_class,
+            session_id_hash=str(request.get("session_id_hash") or ""),
+            source_locator_hash=str(request.get("source_locator_hash") or ""),
+        )
+        print_json({"status": "error", "error_class": error_class})
         return 0 if non_fatal else 1
+    try_append_capture_witness(
+        args.spool,
+        event=CAPTURE_DEDUPLICATED if deduplicated else CAPTURE_SPOOLED,
+        provider=str(request.get("provider") or ""),
+        session_id_hash=str(request.get("session_id_hash") or ""),
+        source_locator_hash=str(request.get("source_locator_hash") or ""),
+    )
+    print_json(
+        {
+            "status": "deduplicated" if deduplicated else "spooled",
+            "provider": request["provider"],
+            "source_locator_hash": request["source_locator_hash"],
+            "session_id_hash": request["session_id_hash"],
+            "entry_name": path.name,
+        }
+    )
+    return 0
 
 
 RAW_CATCHUP_SCHEMA_VERSION = "dendrite_raw_archive_catchup_result.v1"
@@ -254,6 +341,9 @@ def raw_drain_command(args) -> int:
         print_json({"status": "error", "error_class": "once_required"})
         return 2
     try:
+        provider = str(getattr(args, "provider", "") or "").strip()
+        if provider and not is_known_provider(provider):
+            raise ValueError("unknown_provider")
         spool = RawArchiveSpool(args.spool)
         store = RawCredentialStore(
             getattr(args, "credential_file", "") or None,
@@ -268,6 +358,7 @@ def raw_drain_command(args) -> int:
             max_items=args.max_items,
             max_attempts=args.max_attempts,
             max_bytes=args.max_bytes,
+            provider=provider,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary: token-only output
         print_json({"status": "error", "error_class": safe_error_token(str(exc), "drain_failed")})

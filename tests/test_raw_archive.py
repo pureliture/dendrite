@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import dendrite.raw_spool
 from dendrite import cli as dendrite_cli
 from dendrite import raw_cli
 from dendrite.cli_parser import build_parser
@@ -808,7 +809,7 @@ def test_cli_capture_and_drain_and_log_hygiene(env, fake_ingress, capsys, caplog
         rc = dendrite_cli.main([
             "raw-archive-drain", "--once", "--spool", spool_dir,
             "--ingress-url", base_url, "--credential-file", str(tmp_cred(env)),
-            "--allowed-root", str(env["source_root"]),
+            "--allowed-root", str(env["source_root"]), "--provider", "omp",
         ])
         assert rc == 0
     out = capsys.readouterr().out
@@ -850,6 +851,7 @@ def test_standalone_drain_main_and_quarantine_cli(env, fake_ingress, capsys):
     rc = drain_main([
         "--once", "--spool", str(env["spool_root"]), "--ingress-url", base_url,
         "--credential-file", str(tmp_cred(env)), "--allowed-root", str(env["source_root"]),
+        "--provider", "omp",
     ])
     assert rc == 1
     out = capsys.readouterr().out
@@ -984,3 +986,247 @@ def test_capture_via_dispatcher_resolves_credential_machine_id(env, monkeypatch,
     assert len(payloads) == 1
     assert payloads[0]["machine_id"] == "machine-1"
     assert TOKEN not in capsys.readouterr().out
+
+
+def _enqueue_file_capture(env, provider, root, filename, session_id):
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / filename
+    source.write_text(f"{provider}:{filename}\n", encoding="utf-8")
+    request = build_capture_request(
+        provider=provider,
+        source_path=str(source),
+        session_id=session_id,
+        machine_id="machine-1",
+        allowed_roots=[root],
+    )
+    entry, deduplicated = env["spool"].enqueue(request)
+    assert deduplicated is False
+    return source, entry
+
+
+def test_scoped_drain_skips_other_provider_even_when_it_is_queue_head(env, fake_ingress):
+    base_url, state = fake_ingress
+    claude_source, claude_entry = _enqueue_file_capture(
+        env, "claude", env["source_root"] / "claude", "claude.jsonl", "claude-session"
+    )
+    omp_source, omp_entry = _enqueue_file_capture(
+        env, "omp", env["source_root"] / "omp", "omp.jsonl", "omp-session"
+    )
+    os.utime(claude_entry, (1_700_000_000, 1_700_000_000))
+    os.utime(omp_entry, (1_700_000_001, 1_700_000_001))
+    assert env["spool"].files("pending")[0] == claude_entry
+
+    report = drain(env, base_url, provider="omp", max_items=1)
+
+    assert report["status"] == "acked"
+    assert report["attempted"] == 1
+    assert report["acked"] == 1
+    assert len(state["requests"]) == 1
+    assert state["requests"][0]["headers"]["x-provider"] == "omp"
+    assert state["requests"][0]["body"] == omp_source.read_bytes()
+    assert env["spool"].files("pending") == [claude_entry]
+    pending = pending_payloads(env)
+    assert len(pending) == 1
+    assert pending[0]["provider"] == "claude"
+    assert pending[0]["attempts"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 0
+    assert env["spool"].read_notifications() == []
+    assert claude_source.exists()
+
+
+def test_scoped_drain_leaves_malformed_entries_untouched(env, fake_ingress):
+    base_url, state = fake_ingress
+    bad = env["spool_root"] / "pending" / "bad.json"
+    bad.write_text("{corrupt", encoding="utf-8")
+    os.utime(bad, (1_700_000_000, 1_700_000_000))
+    _source, good_entry = _enqueue_file_capture(
+        env, "omp", env["source_root"] / "omp", "omp.jsonl", "omp-session"
+    )
+    os.utime(good_entry, (1_700_000_001, 1_700_000_001))
+    assert env["spool"].files("pending")[0] == bad
+
+    report = drain(env, base_url, provider="omp")
+
+    assert report["status"] == "acked"
+    assert report["attempted"] == 1
+    assert len(state["requests"]) == 1
+    assert bad in env["spool"].files("pending")
+    assert env["spool"].depth_counts()["quarantine"] == 0
+    assert env["spool"].read_notifications() == []
+
+
+def test_scoped_drain_respects_custom_root_scope_without_quarantining_other_root(env, fake_ingress):
+    base_url, state = fake_ingress
+    root_a = env["tmp"] / "root-a"
+    root_b = env["tmp"] / "root-b"
+    source_a, entry_a = _enqueue_file_capture(env, "omp", root_a, "a.jsonl", "session-a")
+    source_b, entry_b = _enqueue_file_capture(env, "omp", root_b, "b.jsonl", "session-b")
+    os.utime(entry_a, (1_700_000_000, 1_700_000_000))
+    os.utime(entry_b, (1_700_000_001, 1_700_000_001))
+
+    report_a = drain(env, base_url, provider="omp", allowed_roots=[root_a])
+
+    assert report_a["status"] == "acked"
+    assert report_a["attempted"] == 1
+    assert len(state["requests"]) == 1
+    assert state["requests"][0]["body"] == source_a.read_bytes()
+    assert env["spool"].files("pending") == [entry_b]
+    pending = pending_payloads(env)
+    assert len(pending) == 1
+    assert pending[0]["attempts"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 0
+    assert env["spool"].read_notifications() == []
+
+    report_b = drain(env, base_url, provider="omp", allowed_roots=[root_b])
+
+    assert report_b["status"] == "acked"
+    assert report_b["attempted"] == 1
+    assert len(state["requests"]) == 2
+    assert state["requests"][1]["body"] == source_b.read_bytes()
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["acked"] == 2
+    assert env["spool"].depth_counts()["quarantine"] == 0
+
+
+def test_scoped_drain_without_explicit_roots_uses_provider_default_scope(env, fake_ingress, monkeypatch):
+    base_url, state = fake_ingress
+    root_a = env["tmp"] / "root-a"
+    root_b = env["tmp"] / "root-b"
+    source_a, entry_a = _enqueue_file_capture(env, "omp", root_a, "a.jsonl", "session-a")
+    source_b, entry_b = _enqueue_file_capture(env, "omp", root_b, "b.jsonl", "session-b")
+    os.utime(entry_a, (1_700_000_000, 1_700_000_000))
+    os.utime(entry_b, (1_700_000_001, 1_700_000_001))
+    monkeypatch.setattr(dendrite.raw_spool, "default_allowed_roots", lambda _provider: [root_a])
+
+    report_a = drain_raw_archive_spool_once(
+        spool=env["spool"],
+        base_url=base_url,
+        credential_store=env["credential"],
+        provider="omp",
+        allowed_roots=None,
+    )
+
+    assert report_a["status"] == "acked"
+    assert report_a["attempted"] == 1
+    assert len(state["requests"]) == 1
+    assert state["requests"][0]["body"] == source_a.read_bytes()
+    assert env["spool"].files("pending") == [entry_b]
+    pending = pending_payloads(env)
+    assert len(pending) == 1
+    assert pending[0]["attempts"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 0
+    assert env["spool"].read_notifications() == []
+
+    report_b = drain(env, base_url, provider="omp", allowed_roots=[root_b])
+
+    assert report_b["status"] == "acked"
+    assert report_b["attempted"] == 1
+    assert len(state["requests"]) == 2
+    assert state["requests"][1]["body"] == source_b.read_bytes()
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["acked"] == 2
+    assert env["spool"].depth_counts()["quarantine"] == 0
+
+
+def test_scoped_drain_rejects_in_scope_symlink_without_post(env, fake_ingress):
+    base_url, state = fake_ingress
+    root = env["tmp"] / "root-scope"
+    source, _entry = _enqueue_file_capture(env, "omp", root, "scoped.jsonl", "session-scoped")
+    target = env["tmp"] / "outside-target.jsonl"
+    target.write_text("outside\n", encoding="utf-8")
+    source.unlink()
+    source.symlink_to(target)
+
+    report = drain(env, base_url, provider="omp", allowed_roots=[root])
+
+    assert report["status"] == "quarantined"
+    assert report["items"][0]["reason"] == "source_symlink"
+    assert state["requests"] == []
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "source_symlink"
+
+
+def test_unscoped_drain_still_rejects_explicit_root_escape_without_post(env, fake_ingress):
+    base_url, state = fake_ingress
+    root = env["tmp"] / "root-scope"
+    _source, entry = _enqueue_file_capture(env, "omp", root, "scoped.jsonl", "session-scoped")
+    outside = env["tmp"] / "outside.jsonl"
+    outside.write_text("outside\n", encoding="utf-8")
+    payload = json.loads(entry.read_text(encoding="utf-8"))
+    payload["source_path"] = str(outside)
+    env["spool"].update(entry, payload)
+
+    report = drain(env, base_url, provider="", allowed_roots=[root])
+
+    assert report["status"] == "quarantined"
+    assert report["items"][0]["reason"] == "source_outside_allowed_root"
+    assert state["requests"] == []
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    assert env["spool"].list_quarantine()[0]["reason"] == "source_outside_allowed_root"
+
+
+def test_machine_id_credential_mismatch_quarantines_before_post_and_matching_still_acks(env, fake_ingress):
+    base_url, state = fake_ingress
+    request = build_capture_request(
+        provider="omp",
+        source_path=str(env["source"]),
+        session_id=SESSION_ID,
+        machine_id="machine-2",
+        allowed_roots=[env["source_root"]],
+    )
+    env["spool"].enqueue(request)
+
+    report = drain(env, base_url)
+
+    assert report["status"] == "quarantined"
+    assert report["items"][0]["reason"] == "machine_id_credential_mismatch"
+    assert report["items"][0]["http_status"] is None
+    assert state["requests"] == []
+    assert env["spool"].depth_counts()["pending"] == 0
+    assert env["spool"].depth_counts()["quarantine"] == 1
+    entries = env["spool"].list_quarantine()
+    assert entries[0]["reason"] == "machine_id_credential_mismatch"
+    assert entries[0]["http_status"] is None
+    assert entries[0]["attempts"] == 0
+    notes = env["spool"].read_notifications()
+    assert any(
+        note["reason"] == "machine_id_credential_mismatch" and note["http_status"] is None
+        for note in notes
+    )
+    exposed = json.dumps({"report": report, "entries": entries, "notes": notes})
+    assert "machine-1" not in exposed
+    assert "machine-2" not in exposed
+    assert TOKEN not in exposed
+    assert SECRET_BODY not in exposed
+    assert SESSION_ID not in exposed
+
+    capture(env)
+    matching = drain(env, base_url)
+    assert matching["status"] == "acked"
+    assert len(state["requests"]) == 1
+    assert state["requests"][0]["headers"]["x-machine-id"] == "machine-1"
+
+
+def test_raw_drain_provider_argument_and_unknown_provider_json(tmp_path, capsys):
+    argv = [
+        "raw-archive-drain", "--once", "--spool", str(tmp_path / "spool"),
+        "--ingress-url", "http://127.0.0.1:9", "--provider", "omp",
+    ]
+    assert build_parser().parse_args(argv).provider == "omp"
+    with pytest.raises(ValueError, match="unknown_provider"):
+        drain_raw_archive_spool_once(
+            spool=RawArchiveSpool(tmp_path / "direct-spool"),
+            credential_store=RawCredentialStore(tmp_path / "missing-credential.json"),
+            provider="unknown",
+        )
+
+    rc = drain_main([
+        "--once", "--spool", str(tmp_path / "spool"),
+        "--ingress-url", "http://127.0.0.1:9", "--provider", "unknown",
+    ])
+
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "error"
+    assert out["error_class"] == "unknown_provider"
