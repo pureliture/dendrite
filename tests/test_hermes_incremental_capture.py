@@ -16,6 +16,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.drain_builder import build_drain_documents
 from dendrite.hermes_cursor import default_cursor_db_path
@@ -27,6 +29,11 @@ from dendrite.transcript_drain import drain_transcript_spool_once
 SESSION_ID = "hermes-incremental-test-session"
 OTHER_SESSION_ID = "hermes-incremental-other-session"
 WINDOW_DIGEST = "sha256:" + ("a" * 64)
+
+
+@pytest.fixture(autouse=True)
+def _trusted_hermes_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
 
 
 class _RecordingIngress:
@@ -1528,7 +1535,7 @@ def test_drain_transcript_byte_cap_quarantines_before_outbox_snapshot(tmp_path):
 
 
 def test_incremental_request_identity_ignores_store_mtime_but_tracks_window(tmp_path):
-    db = _default_store(tmp_path / "home", [_row("user", "synthetic stable", "uid-stable", timestamp=10)])
+    db = _default_store(tmp_path / "hermes-home", [_row("user", "synthetic stable", "uid-stable", timestamp=10)])
     first = _window_request(db, _window(1, 1), observed_at="2026-01-01T00:00:00+00:00")
     os.utime(db, None)
     second = _window_request(db, _window(1, 1), observed_at="2026-01-01T00:05:00+00:00")
@@ -1540,7 +1547,7 @@ def test_incremental_request_identity_ignores_store_mtime_but_tracks_window(tmp_
 
 
 def test_incremental_chunk_identity_is_content_addressed_across_request_retries(tmp_path):
-    db = _default_store(tmp_path / "home", [_row("user", "synthetic stable", "uid-stable", timestamp=10)])
+    db = _default_store(tmp_path / "hermes-home", [_row("user", "synthetic stable", "uid-stable", timestamp=10)])
     first = _window_request(db, _window(1, 1), observed_at="2026-01-01T00:00:00+00:00")
     retry = dict(first)
     retry["request_id"] = "req_manual_retry"
@@ -1555,7 +1562,7 @@ def test_incremental_chunk_identity_is_content_addressed_across_request_retries(
 def test_incremental_requests_are_not_superseded_as_disjoint_history(tmp_path):
     spool = tmp_path / "spool"
     db = _default_store(
-        tmp_path / "home",
+        tmp_path / "hermes-home",
         [
             _row("user", "synthetic disjoint one", "uid-one", timestamp=10),
             _row("assistant", "synthetic disjoint two", "uid-two", timestamp=20),

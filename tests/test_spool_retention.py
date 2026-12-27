@@ -295,6 +295,7 @@ def test_retention_lock_wrapper_skips_while_drain_lock_is_held(tmp_path):
 
 
 def _capture_request(source: Path) -> dict:
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     return normalize_provider_capture_request(
         "codex",
@@ -314,7 +315,8 @@ class _Ingress:
 
 
 def test_transcript_drain_cli_runs_retention_after_delivery_tick(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "session.jsonl"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    source = tmp_path / ".codex" / "sessions" / "session.jsonl"
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
     base = time.time()
@@ -361,7 +363,8 @@ def test_transcript_drain_cli_runs_retention_after_delivery_tick(tmp_path, monke
 
 
 def test_transcript_drain_cli_can_disable_retention(tmp_path, monkeypatch, capsys):
-    source = tmp_path / "session.jsonl"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    source = tmp_path / ".codex" / "sessions" / "session.jsonl"
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     spool.enqueue(_capture_request(source))
     old_acked = _write_file(spool.root / "acked" / "old-terminal.json")
