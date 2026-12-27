@@ -16,6 +16,12 @@ from dendrite.spool_maintenance import requeue_quarantine
 PROJECT = "dendrite"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _make_spool(root: Path) -> None:
     for state in ("pending", "processing", "quarantine", "acked"):
         (root / state).mkdir(parents=True, exist_ok=True)
@@ -30,6 +36,9 @@ def _codex_capture(
     observed_at: str = "2026-01-01T00:00:00+00:00",
     content: str = '{"role":"user","content":"hello"}\n',
 ) -> dict:
+    if source.parent.name != "sessions":
+        source = source.parent / "sessions" / source.name
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(content, encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",
@@ -156,7 +165,7 @@ def test_quarantine_requeue_selects_only_parse_ok_and_project_evidence(tmp_path)
     root = tmp_path / "spool"
     _make_spool(root)
     good = _codex_capture(tmp_path / "good.jsonl", "good-session")
-    missing_source = tmp_path / "missing.jsonl"
+    missing_source = tmp_path / "sessions/missing.jsonl"
     parse_fail = _codex_capture(missing_source, "parse-fail-session")
     missing_source.unlink()
     fallback = _codex_capture(tmp_path / "fallback.jsonl", "fallback-session", with_cwd=False)
@@ -310,7 +319,7 @@ def test_quarantine_requeue_provider_and_error_filters_are_selective(tmp_path):
 def test_quarantine_requeue_operator_can_disable_requirements_explicitly(tmp_path):
     root = tmp_path / "spool"
     _make_spool(root)
-    missing_source = tmp_path / "missing.jsonl"
+    missing_source = tmp_path / "sessions/missing.jsonl"
     request = _codex_capture(missing_source, "override-session", with_cwd=False)
     missing_source.unlink()
     _write_quarantine(root, "override.json", request)

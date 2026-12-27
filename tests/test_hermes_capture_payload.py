@@ -31,6 +31,13 @@ OTHER_CONTENT = "this belongs to a different session beta"
 SECRET_PATH = "/Users/example/private/secret-token-path"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_hermes_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _hermes_session_payload(state_db_path: str) -> dict:
     """Hermes session-end payload with an explicit SQLite store locator."""
     return {
@@ -415,7 +422,7 @@ def test_hermes_drain_quarantines_unreadable_store(tmp_path):
 
 
 def test_non_hermes_drain_still_packs_redacted_body(tmp_path):
-    transcript = tmp_path / "codex-session.jsonl"
+    transcript = tmp_path / "sessions/codex-session.jsonl"
     transcript.write_text("turn one content\nturn two content\n", encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",

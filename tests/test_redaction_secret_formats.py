@@ -108,7 +108,8 @@ def test_usage_token_counters_and_benign_text_are_preserved():
     assert redacted == line
 
 
-def test_jsonl_adapter_redacts_env_file_tool_output(tmp_path):
+def test_jsonl_adapter_redacts_env_file_tool_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     transcript = tmp_path / "session.jsonl"
     entries = [
         {"type": "user", "message": {"content": "debug my script"}},
@@ -121,7 +122,7 @@ def test_jsonl_adapter_redacts_env_file_tool_output(tmp_path):
     transcript.write_text("\n".join(json.dumps(entry) for entry in entries), encoding="utf-8")
 
     redacted = JsonlSourceAdapter().read_redacted_transcript(
-        {"source_locator": {"runtime_handle": str(transcript)}}
+        {"provider": "claude", "source_locator": {"runtime_handle": str(transcript)}}
     )
 
     _assert_redacted(redacted, OPENAI_KEY, GITHUB_TOKEN, ANTHROPIC_KEY)

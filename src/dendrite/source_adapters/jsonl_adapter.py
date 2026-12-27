@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .base import TranscriptSourceAdapter
-from .common import read_source_text, source_path
+from .common import read_source_text, trusted_source_path
 from ..redaction import redact_public_ingress_text
 
 
@@ -13,7 +13,8 @@ class JsonlSourceAdapter(TranscriptSourceAdapter):
 
     def read_redacted_transcript(self, request: dict) -> str:
         locator = request.get("source_locator") or {}
-        path = source_path(locator.get("runtime_handle"))
+        provider = str(request.get("provider") or "")
+        path = trusted_source_path(provider, locator.get("runtime_handle"))
         return redact_public_ingress_text(read_source_text(path))
 
 
@@ -22,7 +23,8 @@ class OmpJsonlSourceAdapter(TranscriptSourceAdapter):
 
     def read_redacted_transcript(self, request: dict) -> str:
         locator = request.get("source_locator") or {}
-        path = source_path(locator.get("runtime_handle"))
+        provider = str(request.get("provider") or "")
+        path = trusted_source_path(provider, locator.get("runtime_handle"))
         text = read_omp_session_text(path)
         return redact_public_ingress_text(text)
 

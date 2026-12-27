@@ -57,6 +57,7 @@ def test_multipart_part_budget_defers_instead_of_quarantining(tmp_path: Path, mo
     capture = _capture_spool(tmp_path)
     pending_dir = capture.root / "pending"
     pending_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     source = tmp_path / "session.jsonl"
     source.write_text("hello transcript\n", encoding="utf-8")
     from dendrite.providers.normalize import normalize_provider_capture_request

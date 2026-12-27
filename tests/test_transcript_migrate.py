@@ -19,6 +19,15 @@ from dendrite.migrate_runner import (
 from dendrite.source_adapters.hermes import count_hermes_sessions, enumerate_hermes_sessions
 
 
+@pytest.fixture(autouse=True)
+def _trusted_migration_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("GEMINI_HOME", str(tmp_path))
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+
 def _make_session(root: Path, rel: str) -> Path:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +37,7 @@ def _make_session(root: Path, rel: str) -> Path:
 
 
 def _roots(tmp_path: Path) -> dict[str, Path]:
-    codex = tmp_path / "codex"
+    codex = tmp_path / "sessions"
     claude = tmp_path / "claude"
     _make_session(codex, "2026/06/sess-a.jsonl")
     _make_session(codex, "2026/06/sess-b.jsonl")
@@ -116,7 +125,7 @@ def test_default_antigravity_root_is_brain(tmp_path, monkeypatch):
     cli_brain = tmp_path / "antigravity-cli" / "brain"
     monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(cli_brain))
     assert default_source_roots()["antigravity"] == cli_brain
-    monkeypatch.delenv("ANTIGRAVITY_BRAIN_ROOT")
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(cli_brain))
     overridden = parse_source_root_overrides([f"antigravity={cli_brain}"])
     assert overridden["antigravity"] == cli_brain
 
@@ -195,7 +204,7 @@ def test_unsupported_provider_reported(tmp_path):
 
 
 def test_build_migration_request_is_valid_locator_only(tmp_path):
-    path = _make_session(tmp_path / "codex", "s.jsonl")
+    path = _make_session(tmp_path / "sessions", "s.jsonl")
     req = build_migration_request("codex", path, project="neurons")
     assert req["provider"] == "codex"
     assert req["content_policy"] == "locator_only"

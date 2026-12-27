@@ -3,12 +3,20 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.providers.normalize import (
     normalize_provider_capture_request,
     validate_capture_request,
 )
 from dendrite.transcript_drain import _drain_transcript_spool_once
+
+
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
 
 
 def _legacy_request(source: Path) -> dict:
@@ -36,8 +44,8 @@ def _legacy_request(source: Path) -> dict:
     return request
 
 
-def test_validate_legacy_request_supplies_canonical_fields() -> None:
-    legacy = _legacy_request(Path("/tmp/legacy-session.jsonl"))
+def test_validate_legacy_request_supplies_canonical_fields(tmp_path) -> None:
+    legacy = _legacy_request(tmp_path / "sessions/legacy-session.jsonl")
 
     validated = validate_capture_request(legacy)
 
@@ -47,7 +55,7 @@ def test_validate_legacy_request_supplies_canonical_fields() -> None:
 
 
 def test_legacy_quarantine_request_drains_without_attributeerror(tmp_path: Path) -> None:
-    source = tmp_path / "legacy-session.jsonl"
+    source = tmp_path / "sessions/legacy-session.jsonl"
     source.write_text('{"role":"user","content":"hello"}\n', encoding="utf-8")
     spool = TranscriptCaptureSpool(tmp_path / "spool")
     request = _legacy_request(source)

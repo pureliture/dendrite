@@ -10,6 +10,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from dendrite.providers.contracts_def import build_default_provider_source_contracts
 from dendrite.providers.doctor import build_provider_doctor_report
 from dendrite.providers.hook_plan import build_provider_hook_plan
@@ -26,6 +28,11 @@ from dendrite.migrate_runner import (
 
 PROJECT = "dendrite"
 SESSION_ID = "019f4633-2e2b-7671-a2b9-80b160bf0a74"
+
+
+@pytest.fixture(autouse=True)
+def _trusted_grok_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
 
 
 def _write_updates(path: Path, body: str = '{"method":"session/update"}\n') -> Path:
@@ -268,7 +275,7 @@ def test_migrate_grok_spools_same_schema(tmp_path):
 
 
 def test_build_grok_migration_request(tmp_path):
-    path = _write_updates(tmp_path / "grp" / SESSION_ID / "updates.jsonl")
+    path = _write_updates(tmp_path / "sessions" / "grp" / SESSION_ID / "updates.jsonl")
     req = build_grok_migration_request(path, project=PROJECT)
     assert req["provider"] == "grok"
     assert req["session_id"] == SESSION_ID

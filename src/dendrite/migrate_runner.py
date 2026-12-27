@@ -21,6 +21,7 @@ from .migrate_requests import (
     build_devin_migration_request,
 )
 from .migrate_roots import default_source_roots
+from .source_policy import validate_trusted_source_root
 
 SESSION_GLOB = "**/*.jsonl"
 SESSION_ZST_GLOB = "**/*.jsonl.zst"
@@ -393,5 +394,7 @@ def parse_source_root_overrides(values: list[str] | None) -> dict[str, Path]:
         provider = provider.strip()
         if provider not in MIGRATION_PROVIDERS:
             raise ValueError(f"unknown provider in --source-root: {provider}")
-        roots[provider] = Path(path.strip()).expanduser()
+        source_root = Path(path.strip()).expanduser()
+        validate_trusted_source_root(provider, source_root)
+        roots[provider] = source_root
     return roots

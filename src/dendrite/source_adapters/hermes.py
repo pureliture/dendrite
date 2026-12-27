@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from .base import TranscriptSourceAdapter
-from .common import source_path
+from .common import trusted_source_path
 from ..capture_window import validate_hermes_capture_window
 from ..hermes_cursor import logical_message_key
 from ..redaction import redact_public_ingress_text
@@ -31,7 +31,8 @@ class HermesSqliteSourceAdapter(TranscriptSourceAdapter):
         이동하는 유일한 delivery identity 증거다.
         """
         locator = request.get("source_locator") or {}
-        path = source_path(locator.get("runtime_handle"))
+        provider = str(request.get("provider") or "")
+        path = trusted_source_path(provider, locator.get("runtime_handle"))
         session_id = str(request.get("session_id") or "")
         capture_window = request.get("capture_window") if isinstance(request.get("capture_window"), dict) else None
         rows = read_hermes_session_rows(path, session_id, capture_window=capture_window)

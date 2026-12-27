@@ -7,6 +7,8 @@ import stat
 import time
 from pathlib import Path
 
+import pytest
+
 from dendrite.capture_spool import TranscriptCaptureSpool
 from dendrite.drain_builder import MAX_TRANSCRIPT_BODY_CHARS
 from dendrite.cli import main
@@ -15,7 +17,15 @@ from dendrite.spool_maintenance import build_hook_doctor_report, coalesce_spool_
 from dendrite.transcript_drain import drain_transcript_spools_once
 
 
+@pytest.fixture(autouse=True)
+def _trusted_codex_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _codex_request(source: Path, session: str = "codex-session", *, content: str = '{"role":"user","content":"hello"}\n') -> dict:
+    source = source.parent / "sessions" / source.name
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(content, encoding="utf-8")
     return normalize_provider_capture_request(
         "codex",

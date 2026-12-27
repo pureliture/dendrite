@@ -105,11 +105,13 @@ def _codex_root() -> Path:
 
 
 def _claude_root() -> Path:
-    return Path.home() / ".claude" / "projects"
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
+    return base / "projects"
 
 
 def _gemini_root() -> Path:
-    return Path.home() / ".gemini"
+    return Path(os.environ.get("GEMINI_HOME") or Path.home() / ".gemini").expanduser()
 
 
 def _antigravity_root() -> Path:
@@ -198,10 +200,17 @@ def _devin_allowed_roots() -> list[Path]:
 
 
 def _antigravity_allowed_roots() -> list[Path]:
-    roots = [Path.home() / ".gemini" / "antigravity"]
-    configured = _antigravity_root()
-    if configured not in roots:
-        roots.append(configured)
+    roots = [
+        Path.home() / ".gemini" / "antigravity",
+        Path.home() / ".gemini" / "antigravity-cli" / "brain",
+    ]
+    configured_roots = [_antigravity_root()]
+    ak_brain = os.environ.get("AK_BRAIN")
+    if ak_brain:
+        configured_roots.append(Path(ak_brain).expanduser())
+    for configured in configured_roots:
+        if configured not in roots:
+            roots.append(configured)
     return roots
 
 

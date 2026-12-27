@@ -20,6 +20,13 @@ PROJECT = "dendrite"
 CONVERSATION_ID = "ffeb1faf-78d2-4c12-803e-684d6148b1ec"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_capture_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+
+
 def _antigravity_stop_payload(transcript_path: str) -> dict:
     """Antigravity `Stop` hook stdin contract (camelCase).
 
@@ -564,7 +571,7 @@ def test_antigravity_metadata_store_is_opened_read_only_and_immutable(tmp_path, 
 
 
 def test_project_derived_from_scalar_workspace_path_before_fallback(tmp_path):
-    transcript = tmp_path / "transcript.jsonl"
+    transcript = tmp_path / "sessions/transcript.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = _antigravity_stop_payload(str(transcript))
     payload.pop("workspacePaths", None)
@@ -577,7 +584,7 @@ def test_project_derived_from_scalar_workspace_path_before_fallback(tmp_path):
 
 
 def test_codex_project_derived_from_cwd_before_hardcoded_fallback(tmp_path):
-    transcript = tmp_path / "codex-session.jsonl"
+    transcript = tmp_path / "sessions/codex-session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",
@@ -593,7 +600,7 @@ def test_codex_project_derived_from_cwd_before_hardcoded_fallback(tmp_path):
 
 
 def test_codex_project_derived_from_worktree_cwd_uses_repo_slug(tmp_path):
-    transcript = tmp_path / "codex-session.jsonl"
+    transcript = tmp_path / "sessions/codex-session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",
@@ -609,7 +616,7 @@ def test_codex_project_derived_from_worktree_cwd_uses_repo_slug(tmp_path):
 
 
 def test_provider_storage_path_is_not_used_as_project_slug(tmp_path):
-    transcript = tmp_path / "codex-session.jsonl"
+    transcript = tmp_path / "sessions/codex-session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",
@@ -625,7 +632,7 @@ def test_provider_storage_path_is_not_used_as_project_slug(tmp_path):
 
 
 def test_provider_storage_path_does_not_override_valid_cwd(tmp_path):
-    transcript = tmp_path / "codex-session.jsonl"
+    transcript = tmp_path / "sessions/codex-session.jsonl"
     transcript.write_text("{}\n", encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",

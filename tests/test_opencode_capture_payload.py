@@ -42,6 +42,11 @@ OTHER_CONTENT = "this belongs to a different session beta"
 SECRET_PATH = "/Users/example/private/secret-token-path"
 
 
+@pytest.fixture(autouse=True)
+def _trusted_opencode_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENCODE_HOME", str(tmp_path))
+
+
 def _opencode_session_payload(state_db_path: str) -> dict:
     """OpenCode session.idle payload with an explicit SQLite store locator."""
     return {

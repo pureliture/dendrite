@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from .base import TranscriptSourceAdapter
-from .common import source_path
+from .common import trusted_source_path
 from ..redaction import redact_public_ingress_text
 from ..transcript_source import readonly_wal_connection
 
@@ -18,7 +18,8 @@ class OpenCodeSqliteSourceAdapter(TranscriptSourceAdapter):
 
     def read_redacted_transcript(self, request: dict) -> str:
         locator = request.get("source_locator") or {}
-        path = source_path(locator.get("runtime_handle"))
+        provider = str(request.get("provider") or "")
+        path = trusted_source_path(provider, locator.get("runtime_handle"))
         session_id = str(request.get("session_id") or "")
         text = read_opencode_session_text(path, session_id)
         return redact_public_ingress_text(text)

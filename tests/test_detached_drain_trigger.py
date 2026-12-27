@@ -251,7 +251,9 @@ def test_cli_transcript_capture_detached_drain_options_and_skips(tmp_path, monke
     import json
     from dendrite.cli import main
 
-    transcript = tmp_path / "session.jsonl"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    transcript = tmp_path / "sessions/session.jsonl"
+    transcript.parent.mkdir()
     transcript.write_text('{"role":"user","content":"hi"}\n', encoding="utf-8")
     payload = {
         "hook_event_name": "Stop",
